@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build Windows, Linux, and macOS binaries (ReleaseFast)
+        run: |
+          mkdir -p dist
+          zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast
+          cp zig-out/bin/p3.exe dist/p3-win64.exe
+
+          zig build -Dtarget=x86_64-linux -Doptimize=ReleaseFast
+          tar -C zig-out/bin -czf dist/ZiVRA-linux-x86_64.tar.gz p3
+
+          zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
+          tar -C zig-out/bin -czf dist/ZiVRA-macos-arm64.tar.gz p3
+
+          zig build -Dtarget=x86_64-macos -Doptimize=ReleaseFast
+          tar -C zig-out/bin -czf dist/ZiVRA-macos-x86_64.tar.gz p3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: dist/*
+
+  package-windows-installer:
+    needs: build-cross
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: Stage Windows binaries and bundled LGPL ffmpeg.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\win64 | Out-Null
+          Copy-Item dist\p3-win64.exe dist\win64\p3.exe
+          # Download LGPL/shared-free essentials ffmpeg build (no GPL libx264/x265) if desired,
+          # or replace with custom tools/ffmpeg/build.sh artifact.
+          $ffUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri $ffUrl -OutFile dist\ffmpeg.zip
+          Expand-Archive -Path dist\ffmpeg.zip -DestinationPath dist\ff_tmp -Force
+          $ffExe = Get-ChildItem -Path dist\ff_tmp -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if ($ffExe) {
+            Copy-Item $ffExe.FullName dist\win64\ffmpeg.exe
+          }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}"
+          if ($ver -like "v*") { $ver = $ver.Substring(1) }
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ github.event.inputs.version }}"
+          }
+          iscc "/DAppVersion=$ver" "/DStagingDir=..\..\dist\win64" packaging\windows\zivra.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist\ZiVRA-Setup-*-win64.exe
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-cross, package-windows-installer]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/ZiVRA-Setup-*-win64.exe
+            artifacts/ZiVRA-linux-x86_64.tar.gz
+            artifacts/ZiVRA-macos-arm64.tar.gz
+            artifacts/ZiVRA-macos-x86_64.tar.gz
+          generate_release_notes: true
