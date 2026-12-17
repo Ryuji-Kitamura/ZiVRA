@@ -1,0 +1,9 @@
+# Pinned sources for the bundled ffmpeg (PLAT-006).
+# Format: <file name> <sha256> <url>
+# The FFmpeg tarball was also checked against its .asc with the FFmpeg release
+# signing key (FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8) on 2026-12-12.
+# The other sha256 values were recorded from the first download on 2026-12-12.
+ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+libvpx-1.17.0.tar.gz 1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
+libaom-3.15.3.tar.gz 12c01dc731ed7b5a999e28120b45bf58a002ba3435a4ba2cfbc1e084a27c9c04 https://storage.googleapis.com/aom-releases/libaom-3.15.3.tar.gz
+SVT-AV1-v4.3.0.tar.gz 95ce8fc2381ba707e65ac8b9b2e165915bfbe9cd4d2f7b0f58d64ce31bd98f6d https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v4.3.0/SVT-AV1-v4.3.0.tar.gz

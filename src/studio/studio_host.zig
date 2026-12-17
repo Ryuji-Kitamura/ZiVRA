@@ -1,0 +1,7581 @@
+//! The interactive 3D Studio window host: worker, progress, keys, UI actions,
+//! GUI exports, and their tests (moved from `src/render/vk_context.zig` in refactor step S5).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const soa = @import("data").soa_mesh;
+const camera = @import("render").camera;
+const plane_slice = @import("mesh").plane_slice;
+const dataset_sequence = @import("mesh").dataset_sequence;
+const playback_controller = @import("mesh").playback_controller;
+const glyph_atlas = @import("font").glyph_atlas;
+const studio_overlay = @import("ui").studio_overlay;
+const video_exporter = @import("media").video_exporter;
+const ffmpeg_locator = @import("export").ffmpeg_locator;
+const window = @import("platform").window;
+const menu_model = @import("ui").menu_model;
+const dialog = @import("platform").dialog;
+const layer_manager = @import("mesh").layer_manager;
+const ui_scale = @import("base").ui_scale;
+const shell_layout = @import("base").shell_layout;
+const process_memory = @import("platform").process_memory;
+const vk_context = @import("render").vk_context;
+
+const DisplayConfig = vk_context.DisplayConfig;
+const PushConstants = vk_context.PushConstants;
+const RenderParams = vk_context.RenderParams;
+const SwapchainState = vk_context.SwapchainState;
+const VkContext = vk_context.VkContext;
+const c = vk_context.c;
+const countNonBackgroundPixels = vk_context.countNonBackgroundPixels;
+const default_font_bytes = vk_context.default_font_bytes;
+const testSaveOptionalScreenshot = vk_context.testSaveOptionalScreenshot;
+const testT039Camera = vk_context.testT039Camera;
+const testT039CubeMesh = vk_context.testT039CubeMesh;
+const testT039DiffCount = vk_context.testT039DiffCount;
+const testT039Inside = vk_context.testT039Inside;
+const testWriteTriangleVtk = vk_context.testWriteTriangleVtk;
+
+/// Options for launching the interactive 3D Studio window.
+pub const StudioWindowOptions = struct {
+    title: [*:0]const u8 = "P3 3D Studio",
+    initial_slice_enabled: bool = false,
+    initial_slice_axis: plane_slice.Axis = .z,
+    initial_slice_pos: f32 = 0.5,
+    initial_fps: f32 = 15.0,
+    max_frames: ?u32 = null,
+    prefer_software: bool = false,
+    font_bytes: ?[]const u8 = null,
+    /// Initial coloring scalar for `initial_path` (`name` / `point:name` / `cell:name`,
+    /// `view --scalar`). Resolved on the first rendered step; unknown names show a toast.
+    initial_scalar: ?[]const u8 = null,
+    /// Initial time variable for `initial_path` (`DatasetSequence.findTimeAxis` spec,
+    /// `view --time-var`). Scans time sources on the worker when not found right after open.
+    initial_time_var: ?[]const u8 = null,
+    /// Positional dataset paths. Two or more open as ONE sequential layer
+    /// (`DatasetSequence.openPaths`, natural-sorted) and replace `initial_path`;
+    /// with fewer, `initial_path` is opened as before.
+    initial_paths: []const []const u8 = &.{},
+    /// `--layer <path>` entries, each opened as one extra overlay layer
+    /// (`LayerManager.addFromPaths`) after the primary dataset.
+    layer_paths: []const []const u8 = &.{},
+    /// `--layout` / `--color-scale` / `--compare-hud` (FR-015).
+    initial_comparison: layer_manager.ComparisonConfig = .{},
+    /// Appearance per layer index (0 = positional paths, 1.. = each `--layer`);
+    /// empty keeps the `LayerManager.addLayer` defaults.
+    initial_layer_appearances: []const layer_manager.LayerAppearance = &.{},
+    /// `--auto-space-x`: `autoSpaceLayersX` runs once the worker has loaded the first step.
+    initial_auto_space_x: bool = false,
+    /// Where GUI video exports look for ffmpeg (`ffmpeg_locator.resolve`, `EXP-014`).
+    ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
+};
+
+/// Summary metrics returned when `runStudioWindow` exits.
+pub const StudioRunStats = struct {
+    frames_rendered: u32,
+    validation_errors: u32,
+    final_step: u32,
+};
+
+const WorkerGpuKey = struct {
+    local_step: u32,
+    slice_enabled: bool,
+    local_plane: [4]f32,
+    scalar_idx: ?usize,
+
+    fn eql(a: WorkerGpuKey, b: WorkerGpuKey) bool {
+        const sc_same = if (a.scalar_idx) |av|
+            (if (b.scalar_idx) |bv| av == bv else false)
+        else
+            b.scalar_idx == null;
+        if (a.local_step != b.local_step or a.slice_enabled != b.slice_enabled or !sc_same) return false;
+        if (!a.slice_enabled) return true;
+        return std.mem.eql(f32, &a.local_plane, &b.local_plane);
+    }
+};
+
+const LayerCommitEntry = struct {
+    layer_id: u32,
+    visible: bool = false,
+    local_step: u32 = 0,
+    key: WorkerGpuKey = .{ .local_step = 0, .slice_enabled = false, .local_plane = .{ 0, 0, 0, 0 }, .scalar_idx = null },
+    has_mesh: bool = false,
+    already_on_gpu: bool = false,
+    failed: bool = false,
+    mesh: soa.SoaMesh = .empty,
+    /// Range of the step's mesh before the CPU slice that made `mesh`
+    /// (`VkContext.setSlotGuideBBox`); `null` when `mesh` was not cut.
+    guide_bbox: ?soa.BoundingBox = null,
+    stats: layer_manager.LayerStats = .{},
+};
+
+/// `StudioHost.loading_layer` is no longer waited for once the worker commits
+/// `layer_id` with a mesh, as already on the GPU, or as failed.
+fn loadingLayerCommitted(loading_layer: ?u32, layer_id: u32, entry: *const LayerCommitEntry) bool {
+    return loading_layer == layer_id and (entry.has_mesh or entry.already_on_gpu or entry.failed);
+}
+
+/// `StudioHost.loading_layer` is no longer waited for when the layer `id`
+/// being added is gone from `layers` or hidden.
+fn loadingLayerAbandoned(layers: *const layer_manager.LayerManager, id: u32) bool {
+    const i = layers.findIndexById(id);
+    return i == null or !layers.layers.items[i.?].visible;
+}
+
+/// Uploads the mesh of a worker entry to `slot_index`, with the range before
+/// its CPU slice for the scene guides (`setSlotGuideBBox`).
+fn uploadStudioEntry(vk: *VkContext, gpa: std.mem.Allocator, slot_index: usize, entry: *const LayerCommitEntry) !void {
+    try vk.uploadSoaMeshToSlot(gpa, slot_index, &entry.mesh);
+    try vk.setSlotGuideBBox(slot_index, entry.guide_bbox);
+}
+
+const StudioStepPayload = struct {
+    entries: []LayerCommitEntry = &.{},
+    union_shifted_bbox: soa.BoundingBox = .empty,
+    slice_plane_world: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 },
+    slice_enabled: bool = false,
+    gpa: std.mem.Allocator,
+
+    fn deinit(self: *StudioStepPayload) void {
+        for (self.entries) |*e| {
+            if (e.has_mesh) e.mesh.deinit(self.gpa);
+        }
+        if (self.entries.len > 0) self.gpa.free(self.entries);
+        self.entries = &.{};
+    }
+
+    fn deinitFn(p: StudioStepPayload) void {
+        var copy = p;
+        copy.deinit();
+    }
+};
+
+const StudioCtrl = playback_controller.PlaybackController(StudioStepPayload);
+
+const StudioLoader = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    /// Multi-layer manager (`FR-003`, `FR-004`, `FR-010`..`FR-014`). Every layer
+    /// owns its own `LayerStepCache` (`step_cache`) so both primary and extra
+    /// layers are cached and sliced asynchronously by `studioWorkerMain` and
+    /// committed atomically in one `StudioStepPayload` (`atomicMultiLayerSyncInv`).
+    layers: layer_manager.LayerManager = .{},
+    /// Confirmed GPU upload keys per `layer.id` (set by UI thread after upload succeeds).
+    gpu_keys: std.AutoHashMapUnmanaged(u32, WorkerGpuKey) = .empty,
+    /// Set by the UI thread; the worker runs `scanTimeSources` on its next request.
+    scan_requested: bool = false,
+    /// Set by the worker when a scan finished; cleared by the UI thread (toast).
+    scan_done: bool = false,
+    /// `scanTimeSources` has run for the current dataset.
+    time_scanned: bool = false,
+    /// Scalar field / time axis counts last given to `StudioCtrl.resetDatasetShape`.
+    shape_scalar_count: usize = 0,
+    shape_time_count: u32 = 1,
+    pending_scalar: ?[]const u8 = null,
+    pending_time_var: ?[]const u8 = null,
+    /// `--auto-space-x`: the worker runs `autoSpaceLayersX` once after the first
+    /// step has filled each layer's `raw_bbox`.
+    pending_auto_space_x: bool = false,
+
+    fn deinit(self: *StudioLoader) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.gpu_keys.deinit(self.gpa);
+        self.layers.deinit(self.gpa);
+    }
+
+    fn hasDataset(self: *StudioLoader) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.layers.layerCount() > 0;
+    }
+
+    fn primarySeq(self: *StudioLoader) ?*dataset_sequence.DatasetSequence {
+        if (self.layers.layers.items.len == 0) return null;
+        return &self.layers.layers.items[0].seq;
+    }
+
+    fn primaryCachedMeshLocked(self: *StudioLoader) ?*const soa.SoaMesh {
+        if (self.layers.layers.items.len == 0) return null;
+        if (self.layers.layers.items[0].step_cache.mesh) |*m| return m;
+        return null;
+    }
+
+    fn confirmGpuKey(self: *StudioLoader, io: std.Io, layer_id: u32, key: WorkerGpuKey) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.gpu_keys.put(self.gpa, layer_id, key) catch {};
+    }
+
+    fn invalidateGpuKey(self: *StudioLoader, io: std.Io, layer_id: u32) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        _ = self.gpu_keys.remove(layer_id);
+    }
+
+    fn clearAllGpuKeys(self: *StudioLoader, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.gpu_keys.clearRetainingCapacity();
+    }
+
+    /// Drops primary scan/pending state and confirmed GPU keys. Caller holds `mutex`.
+    fn resetPrimaryCacheLocked(self: *StudioLoader) void {
+        self.gpu_keys.clearRetainingCapacity();
+        self.scan_requested = false;
+        self.scan_done = false;
+        self.time_scanned = false;
+        self.pending_scalar = null;
+        self.pending_time_var = null;
+    }
+
+    fn loadDatasetPath(
+        self: *StudioLoader,
+        path: []const u8,
+        ctrl: *StudioCtrl,
+        slice_cfg: StudioCtrl.SliceConfig,
+    ) !void {
+        var new_seq = try dataset_sequence.DatasetSequence.open(self.io, self.gpa, path);
+        errdefer new_seq.deinit();
+        try self.replaceAllLayers(new_seq, path, ctrl, slice_cfg);
+    }
+
+    fn loadDatasetPaths(
+        self: *StudioLoader,
+        paths: []const []const u8,
+        ctrl: *StudioCtrl,
+        slice_cfg: StudioCtrl.SliceConfig,
+    ) !void {
+        if (paths.len == 1) return self.loadDatasetPath(paths[0], ctrl, slice_cfg);
+        var new_seq = try dataset_sequence.DatasetSequence.openPaths(self.io, self.gpa, paths);
+        errdefer new_seq.deinit();
+        try self.replaceAllLayers(new_seq, paths[0], ctrl, slice_cfg);
+    }
+
+    fn replaceAllLayers(
+        self: *StudioLoader,
+        new_seq: dataset_sequence.DatasetSequence,
+        source_path: []const u8,
+        ctrl: *StudioCtrl,
+        slice_cfg: StudioCtrl.SliceConfig,
+    ) !void {
+        var new_layers: layer_manager.LayerManager = .{};
+        _ = try new_layers.addLayer(self.gpa, new_seq, std.fs.path.basename(source_path), source_path);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const prev_cmp = self.layers.comparison;
+        self.resetPrimaryCacheLocked();
+        self.layers.deinit(self.gpa);
+        self.layers = new_layers;
+        self.layers.comparison = prev_cmp;
+        self.shape_scalar_count = 0;
+        self.shape_time_count = self.primarySeq().?.timeAxisCount();
+        const representation = ctrl.latestParams().representation;
+        _ = ctrl.resetDatasetShape(.{
+            .total_steps = self.layers.globalTotalSteps(),
+            .scalar_field_count = 0,
+            .time_axis_count = self.shape_time_count,
+        }, .{
+            .step = 0,
+            .slice = slice_cfg,
+            .representation = representation,
+        });
+    }
+
+    /// Opens `paths` OUTSIDE `self.mutex` (`FR-004` / 案 13: inflating a 2 GiB
+    /// `.tar.gz` never stalls the worker or UI lock), then appends the layer under
+    /// `self.mutex` and wakes the worker to load and commit the new layer atomically.
+    fn addLayerFromPaths(self: *StudioLoader, paths: []const []const u8, ctrl: *StudioCtrl) !usize {
+        std.debug.assert(paths.len > 0);
+        var new_seq = if (paths.len == 1)
+            try dataset_sequence.DatasetSequence.open(self.io, self.gpa, paths[0])
+        else
+            try dataset_sequence.DatasetSequence.openPaths(self.io, self.gpa, paths);
+        errdefer new_seq.deinit();
+
+        const base_name = std.fs.path.basename(paths[0]);
+        const layer_name = if (base_name.len > 0) base_name else paths[0];
+
+        var new_index: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            _ = try self.layers.addLayer(self.gpa, new_seq, layer_name, paths[0]);
+            new_index = self.layers.layerCount() - 1;
+            self.syncTimelineShapeLocked(ctrl);
+        }
+        // Wake worker even if `globalTotalSteps` did not change (e.g. adding a 1-step layer).
+        _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+        return new_index;
+    }
+
+    /// Removes the layer at `index`. With `stash`, the layer is moved into it
+    /// (kept alive for `restoreLayer`, `FR-015`) instead of being released.
+    fn removeLayerAt(
+        self: *StudioLoader,
+        index: usize,
+        ctrl: *StudioCtrl,
+        slice_cfg: StudioCtrl.SliceConfig,
+        stash: ?*layer_manager.LayerManager,
+    ) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (index < self.layers.layerCount()) {
+            _ = self.gpu_keys.remove(self.layers.layers.items[index].id);
+        }
+        if (stash) |st| {
+            try detachLayerInto(&self.layers, self.gpa, index, st);
+        } else {
+            try self.layers.removeAt(self.gpa, index);
+        }
+        if (index != 0) {
+            self.syncTimelineShapeLocked(ctrl);
+            _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            return;
+        }
+        self.resetPrimaryShapeLocked(ctrl, slice_cfg);
+    }
+
+    /// Puts the layer stashed by `removeLayerAt` back at list position `index`
+    /// (clamped), focused again when `make_active`. Slots follow list positions,
+    /// so every GPU key and upload record is dropped and the worker commits all
+    /// visible layers again. Returns the restored position.
+    fn restoreLayer(
+        self: *StudioLoader,
+        stash: *layer_manager.LayerManager,
+        index: usize,
+        make_active: bool,
+        ctrl: *StudioCtrl,
+        slice_cfg: StudioCtrl.SliceConfig,
+    ) !usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const pos = try reinsertStashedLayer(&self.layers, self.gpa, stash, index, make_active);
+        self.gpu_keys.clearRetainingCapacity();
+        self.layers.invalidateAllUploads();
+        if (pos != 0) {
+            self.syncTimelineShapeLocked(ctrl);
+            _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            return pos;
+        }
+        self.resetPrimaryShapeLocked(ctrl, slice_cfg);
+        return pos;
+    }
+
+    /// Layer 0 changed (removed or put back): primary scan state and the
+    /// controller's dataset shape start over. Caller holds `mutex`.
+    fn resetPrimaryShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl, slice_cfg: StudioCtrl.SliceConfig) void {
+        self.resetPrimaryCacheLocked();
+        self.shape_scalar_count = 0;
+        const latest = ctrl.latestParams();
+        if (self.primarySeq()) |seq| {
+            self.shape_time_count = seq.timeAxisCount();
+            _ = ctrl.resetDatasetShape(.{
+                .total_steps = self.layers.globalTotalSteps(),
+                .scalar_field_count = 0,
+                .time_axis_count = self.shape_time_count,
+            }, .{
+                .step = latest.step,
+                .slice = latest.slice,
+                .representation = latest.representation,
+            });
+        } else {
+            self.shape_time_count = 1;
+            _ = ctrl.resetDataset(1, slice_cfg);
+        }
+    }
+
+    fn syncTimelineShape(self: *StudioLoader, ctrl: *StudioCtrl) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.syncTimelineShapeLocked(ctrl);
+    }
+
+    fn syncTimelineShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl) void {
+        if (self.layers.layerCount() == 0) return;
+        const total = self.layers.globalTotalSteps();
+        if (ctrl.playbackSnapshot().total_steps == total) return;
+        _ = ctrl.resetDatasetShape(.{
+            .total_steps = total,
+            .scalar_field_count = self.shape_scalar_count,
+            .time_axis_count = self.shape_time_count,
+        }, ctrl.latestParams());
+    }
+};
+
+/// UI-thread copy of the scalar field and time axis names shown in the variable card.
+/// Fixed storage so `UiSnapshotState` slices stay valid for a whole event batch.
+const StudioCatalog = struct {
+    const max_items = 32;
+    const name_cap = 64;
+
+    scalar_names: [max_items][name_cap]u8 = undefined,
+    scalar_items: [max_items]studio_overlay.ScalarChoice = undefined,
+    scalar_len: usize = 0,
+    /// Real field count of the listed mesh (may exceed `max_items`).
+    scalar_field_count: usize = 0,
+    /// Real field count of layer 0's cached mesh (the controller's scalar shape).
+    primary_scalar_count: usize = 0,
+    time_names: [max_items][name_cap]u8 = undefined,
+    time_items: [max_items]studio_overlay.TimeAxisChoice = undefined,
+    time_len: usize = 0,
+    time_axis_count: u32 = 1,
+    total_steps: u32 = 1,
+    scanned: bool = false,
+
+    fn scalars(self: *const StudioCatalog) []const studio_overlay.ScalarChoice {
+        return self.scalar_items[0..self.scalar_len];
+    }
+
+    fn timeAxes(self: *const StudioCatalog) []const studio_overlay.TimeAxisChoice {
+        return self.time_items[0..self.time_len];
+    }
+
+    /// Copies at most `name_cap` bytes of `name`, cut on a UTF-8 boundary.
+    fn copyName(dst: *[name_cap]u8, name: []const u8) []const u8 {
+        var n = @min(name.len, name_cap);
+        if (n < name.len) {
+            while (n > 0 and (name[n] & 0xC0) == 0x80) n -= 1;
+        }
+        @memcpy(dst[0..n], name[0..n]);
+        return dst[0..n];
+    }
+
+    /// Refreshes the copy from `loader`. The caller holds `loader.mutex`.
+    /// Reads scalar choices directly from the active layer's in-memory `LayerStepCache`.
+    fn refreshLocked(self: *StudioCatalog, loader: *StudioLoader, list_active_scalars: bool) void {
+        self.primary_scalar_count = 0;
+        if (loader.primaryCachedMeshLocked()) |m| {
+            self.primary_scalar_count = m.scalar_fields.fields.items.len;
+        }
+
+        if (list_active_scalars) {
+            const active_idx = loader.layers.active_layer_index;
+            if (active_idx < loader.layers.layerCount()) {
+                const al = &loader.layers.layers.items[active_idx];
+                if (al.visible and al.step_cache.mesh != null) {
+                    self.setScalarsFromMesh(&al.step_cache.mesh.?);
+                } else {
+                    self.clearScalars();
+                }
+            } else {
+                self.clearScalars();
+            }
+        }
+
+        self.time_len = 0;
+        self.time_axis_count = 1;
+        self.scanned = loader.time_scanned;
+        if (loader.primarySeq()) |seq| {
+            // Shared timeline of every layer (`globalTotalSteps`).
+            self.total_steps = loader.layers.globalTotalSteps();
+            self.time_axis_count = seq.timeAxisCount();
+            for (seq.timeAxis().available_sources) |src| {
+                if (self.time_len >= max_items) break;
+                const name = copyName(&self.time_names[self.time_len], src.name);
+                self.time_items[self.time_len] = .{ .kind = src.kind, .name = name };
+                self.time_len += 1;
+            }
+        }
+    }
+
+    /// Lists the scalar fields of `mesh` (the active layer's latest step).
+    fn setScalarsFromMesh(self: *StudioCatalog, mesh: *const soa.SoaMesh) void {
+        self.scalar_len = 0;
+        const fields = mesh.scalar_fields.fields.items;
+        self.scalar_field_count = fields.len;
+        for (fields) |field| {
+            if (self.scalar_len >= max_items) break;
+            const name = copyName(&self.scalar_names[self.scalar_len], field.name);
+            self.scalar_items[self.scalar_len] = .{ .domain = field.domain, .name = name };
+            self.scalar_len += 1;
+        }
+    }
+
+    fn clearScalars(self: *StudioCatalog) void {
+        self.scalar_len = 0;
+        self.scalar_field_count = 0;
+    }
+};
+
+/// CLI comparison settings (FR-015), applied before the worker starts.
+/// Appearance indices follow registration order, so a layer that failed to
+/// load shifts the later indices. `initial_auto_space_x` arms
+/// `pending_auto_space_x`, consumed by the worker after its first pass.
+fn applyStudioStartupComparison(loader: *StudioLoader, opts: StudioWindowOptions) void {
+    loader.mutex.lockUncancelable(loader.io);
+    defer loader.mutex.unlock(loader.io);
+    loader.layers.comparison = opts.initial_comparison;
+    for (opts.initial_layer_appearances, 0..) |app, k| {
+        if (k >= loader.layers.layers.items.len) break;
+        loader.layers.layers.items[k].appearance = app;
+    }
+    loader.pending_auto_space_x = opts.initial_auto_space_x;
+}
+
+const StudioWorkerCtx = struct {
+    ctrl: *StudioCtrl,
+    loader: *StudioLoader,
+};
+
+fn studioWorkerMain(ctx: *const StudioWorkerCtx) void {
+    const CancelCtx = struct {
+        ctrl: *StudioCtrl,
+        epoch: u64,
+        fn isCancelled(ptr: *const anyopaque) bool {
+            const c_ctx: *const @This() = @ptrCast(@alignCast(ptr));
+            return c_ctx.ctrl.workerShouldAbort(c_ctx.epoch);
+        }
+    };
+
+    while (ctx.ctrl.workerWaitAndStart()) |req| {
+        if (ctx.ctrl.workerShouldAbort(req.epoch)) {
+            ctx.ctrl.workerAbortStale();
+            continue;
+        }
+
+        ctx.loader.mutex.lockUncancelable(ctx.loader.io);
+        const n_layers = ctx.loader.layers.layerCount();
+        const maybe_seq = ctx.loader.primarySeq();
+        if (n_layers == 0 or maybe_seq == null or maybe_seq.?.stepCount() == 0) {
+            ctx.loader.mutex.unlock(ctx.loader.io);
+            ctx.ctrl.workerAbortStale();
+            continue;
+        }
+
+        const seq0 = maybe_seq.?;
+        if (ctx.loader.scan_requested) {
+            ctx.loader.scan_requested = false;
+            seq0.scanTimeSources(ctx.loader.io) catch {};
+            ctx.loader.time_scanned = true;
+            ctx.loader.scan_done = true;
+        }
+        if (req.time_axis_id != seq0.activeTimeAxis()) {
+            seq0.selectTimeAxis(req.time_axis_id) catch {};
+        }
+
+        // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
+        ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
+        ctx.loader.layers.setGlobalStep(req.step);
+
+        // Pass 1: Ensure every visible layer's clamped local step is parsed in its
+        // per-layer `LayerStepCache` (0 disk reads / 0 `.gz` inflations on cache hit!).
+        var load_failed: [StudioCatalog.max_items]bool = @splat(false);
+        var aborted = false;
+        for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
+            if (ctx.ctrl.workerShouldAbort(req.epoch)) {
+                aborted = true;
+                break;
+            }
+            if (!layer.visible) continue;
+            const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
+            _ = layer.step_cache.ensureStepLoaded(
+                ctx.loader.io,
+                ctx.loader.gpa,
+                &layer.seq,
+                local_step,
+                layer.active_scalar_idx,
+            ) catch {
+                if (i < load_failed.len) load_failed[i] = true;
+                continue;
+            };
+            layer.raw_bbox = layer.step_cache.raw_bbox;
+            layer.stats = layer.step_cache.stats;
+        }
+
+        if (aborted or ctx.ctrl.workerShouldAbort(req.epoch)) {
+            ctx.loader.mutex.unlock(ctx.loader.io);
+            ctx.ctrl.workerAbortStale();
+            continue;
+        }
+
+        if (ctx.loader.pending_auto_space_x) {
+            ctx.loader.pending_auto_space_x = false;
+            ctx.loader.layers.autoSpaceLayersX();
+        }
+
+        // Shared world-space slice reference across all visible offset-shifted layers (`planSlotSync`).
+        const union_bbox = ctx.loader.layers.unionVisibleShiftedBBox();
+        var world_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
+        if (req.slice.enabled and union_bbox.isValid()) {
+            const ax_idx: usize = switch (req.slice.axis) {
+                .x => 0,
+                .y => 1,
+                .z => 2,
+            };
+            const min_v = union_bbox.min[ax_idx];
+            const max_v = union_bbox.max[ax_idx];
+            const world_pos = if (max_v > min_v)
+                min_v + (max_v - min_v) * req.slice.normalized_pos
+            else
+                0.0;
+            const pl = plane_slice.Plane.fromAxisPos(req.slice.axis, world_pos);
+            world_plane = .{ pl.a, pl.b, pl.c, pl.d };
+        }
+
+        const entries = ctx.loader.gpa.alloc(LayerCommitEntry, n_layers) catch {
+            ctx.loader.mutex.unlock(ctx.loader.io);
+            ctx.ctrl.workerAbortStale();
+            continue;
+        };
+        for (entries) |*e| e.* = .{ .layer_id = 0 };
+
+        for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
+            entries[i].layer_id = layer.id;
+            entries[i].visible = layer.visible;
+            entries[i].stats = layer.stats;
+
+            if (ctx.ctrl.workerShouldAbort(req.epoch)) {
+                aborted = true;
+                break;
+            }
+            if (!layer.visible) continue;
+            if ((i < load_failed.len and load_failed[i]) or layer.step_cache.mesh == null) {
+                entries[i].failed = true;
+                continue;
+            }
+
+            const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
+            const local_pl = layer_manager.localSlicePlane(world_plane, layer.appearance.offset);
+            const next_key = WorkerGpuKey{
+                .local_step = local_step,
+                .slice_enabled = req.slice.enabled,
+                .local_plane = if (req.slice.enabled) local_pl else .{ 0, 0, 0, 0 },
+                .scalar_idx = layer.active_scalar_idx,
+            };
+            entries[i].local_step = local_step;
+            entries[i].key = next_key;
+
+            // Skip CPU cloning/slicing AND GPU buffer recreation if this exact mesh key is already on the GPU!
+            if (layer.uploaded_step != null) {
+                if (ctx.loader.gpu_keys.get(layer.id)) |confirmed| {
+                    if (WorkerGpuKey.eql(confirmed, next_key)) {
+                        entries[i].already_on_gpu = true;
+                        continue;
+                    }
+                }
+            }
+
+            const src_mesh = &layer.step_cache.mesh.?;
+            if (req.slice.enabled) {
+                const cancel_ctx = CancelCtx{ .ctrl = ctx.ctrl, .epoch = req.epoch };
+                var sliced = plane_slice.sliceMesh(
+                    ctx.loader.gpa,
+                    src_mesh,
+                    .{ .a = local_pl[0], .b = local_pl[1], .c = local_pl[2], .d = local_pl[3] },
+                    .{
+                        .cancel_ctx = &cancel_ctx,
+                        .is_cancelled = CancelCtx.isCancelled,
+                        .active_scalar = layer.active_scalar_idx,
+                    },
+                ) catch {
+                    aborted = true;
+                    break;
+                };
+                entries[i].mesh = sliced.mesh;
+                entries[i].has_mesh = true;
+                // `ensureStepLoaded` boxed this mesh when it parsed it (pass 1).
+                entries[i].guide_bbox = layer.step_cache.raw_bbox;
+                sliced.mesh = .empty;
+            } else {
+                entries[i].mesh = cloneSoaMesh(ctx.loader.gpa, src_mesh) catch {
+                    aborted = true;
+                    break;
+                };
+                entries[i].has_mesh = true;
+            }
+        }
+        ctx.loader.mutex.unlock(ctx.loader.io);
+
+        var payload = StudioStepPayload{
+            .entries = entries,
+            .union_shifted_bbox = union_bbox,
+            .slice_plane_world = world_plane,
+            .slice_enabled = req.slice.enabled,
+            .gpa = ctx.loader.gpa,
+        };
+        if (aborted or !ctx.ctrl.workerFinishCommit(req, payload)) {
+            payload.deinit();
+            if (aborted) ctx.ctrl.workerAbortStale();
+        }
+    }
+}
+
+fn cloneSoaMesh(gpa: std.mem.Allocator, src: *const soa.SoaMesh) !soa.SoaMesh {
+    var dst = soa.SoaMesh{ .has_scalar = src.has_scalar };
+    errdefer dst.deinit(gpa);
+
+    const v_count = src.vertexCount();
+    try dst.reserveVertices(gpa, v_count);
+    const xs = src.xs();
+    const ys = src.ys();
+    const zs = src.zs();
+    const scs = src.scalars();
+    for (0..v_count) |i| {
+        try dst.appendVertex(gpa, .{
+            .x = xs[i],
+            .y = ys[i],
+            .z = zs[i],
+            .scalar = scs[i],
+        });
+    }
+
+    const c_count = src.cellCount();
+    try dst.reserveCells(gpa, c_count, src.cell_connectivity.items.len);
+    for (0..c_count) |ci| {
+        try dst.appendCell(gpa, src.cell_types.items[ci], src.cellIndices(ci));
+    }
+    return dst;
+}
+
+/// Dataset label and toast storage of the Studio window, shared by the event
+/// loop and the action helpers.
+const StudioText = struct {
+    label_buf: *[256]u8,
+    label_len: *usize,
+    toast_buf: *[160]u8,
+    toast_len: *usize,
+    toast_remaining_ns: *i96,
+
+    fn toast(self: StudioText, comptime fmt: []const u8, args: anytype) void {
+        self.toast_len.* = formatToast(self.toast_buf, fmt, args);
+        self.toast_remaining_ns.* = 3 * std.time.ns_per_s;
+    }
+
+    /// Like `toast`, but shown for `seconds` (the Undo toast stays longer).
+    fn toastFor(self: StudioText, seconds: u8, comptime fmt: []const u8, args: anytype) void {
+        self.toast_len.* = formatToast(self.toast_buf, fmt, args);
+        self.toast_remaining_ns.* = @as(i96, seconds) * std.time.ns_per_s;
+    }
+
+    fn clearToast(self: StudioText) void {
+        self.toast_len.* = 0;
+        self.toast_remaining_ns.* = 0;
+    }
+
+    /// Toast text currently on screen (empty when none).
+    fn shown(self: StudioText) []const u8 {
+        return self.toast_buf[0..self.toast_len.*];
+    }
+
+    fn setLabel(self: StudioText, name: []const u8) void {
+        self.label_len.* = @min(name.len, self.label_buf.len);
+        @memcpy(self.label_buf[0..self.label_len.*], name[0..self.label_len.*]);
+    }
+};
+
+/// What GPU slot 0 holds from the worker's layer 0 results. A result with the
+/// same key is not uploaded again (static layer 0 under a longer timeline).
+const Slot0Key = struct {
+    local_step: u32,
+    slice: StudioCtrl.SliceConfig,
+    scalar_idx: ?usize,
+
+    fn eql(a: Slot0Key, b: Slot0Key) bool {
+        const scalar_same = if (a.scalar_idx) |av|
+            (if (b.scalar_idx) |bv| av == bv else false)
+        else
+            b.scalar_idx == null;
+        return a.local_step == b.local_step and StudioCtrl.SliceConfig.eql(a.slice, b.slice) and scalar_same;
+    }
+};
+
+/// Takes the window's raw content scale `raw` (FR-007). When it differs from
+/// `cur.*` after `clampUiScale`, stores it, switches the glyph atlas to
+/// `atlasDim` of it, and returns `true` (the screen must be redrawn). On an
+/// atlas failure the atlas keeps its side; a full atlas is rebuilt within one
+/// vertex build (`GlyphAtlas.generation`).
+fn applyUiScaleChange(overlay: *studio_overlay.StudioOverlay, cur: *f32, raw: f32) bool {
+    const new_scale = ui_scale.clampUiScale(raw);
+    if (new_scale == cur.*) return false;
+    cur.* = new_scale;
+    const dim = ui_scale.atlasDim(new_scale);
+    overlay.setAtlasDim(dim) catch |err| std.log.warn(
+        "ui scale {d}: glyph atlas stays at its old side, resizing to {d} failed: {s}",
+        .{ new_scale, dim, @errorName(err) },
+    );
+    return true;
+}
+
+/// `true` when a layer 0 result with key `next` must be uploaded into slot 0:
+/// nothing known is on the GPU (`prev == null`), the key changed, or the slot
+/// still lacks the wireframe edge buffer (`needs_edges`).
+fn slot0UploadNeeded(prev: ?Slot0Key, next: Slot0Key, needs_edges: bool) bool {
+    const p = prev orelse return true;
+    return needs_edges or !Slot0Key.eql(p, next);
+}
+
+/// Shortest gap between two progress-card redraws during a GUI export: 1/30 s,
+/// rounded up (FR-004, `data-model.md` 1.6).
+pub const min_redraw_interval_ns: i128 = 33_333_334;
+
+/// Whether the progress card may be drawn again at `now_ns` (FR-004). `null`
+/// (nothing drawn yet) is due. A clock that went backwards is not due.
+pub fn progressRedrawDue(last_redraw_ns: ?i128, now_ns: i128) bool {
+    const last = last_redraw_ns orelse return true;
+    if (now_ns < last) return false;
+    return now_ns - last >= min_redraw_interval_ns;
+}
+
+/// Clock used while presenting export progress (`data-model.md` 1.6). Has no
+/// default because the real clock needs an `io` (see `IoProgressClock`); a test
+/// clock advances its own time in `sleep_ns` instead of waiting.
+pub const ProgressClock = struct {
+    ctx: *anyopaque,
+    now_ns: *const fn (ctx: *anyopaque) i128,
+    sleep_ns: *const fn (ctx: *anyopaque, ns: u64) void,
+};
+
+/// The real `ProgressClock`: the `.awake` clock of `io`, like the Studio event
+/// loop. Must outlive every `ProgressClock` made from it.
+pub const IoProgressClock = struct {
+    io: std.Io,
+
+    pub fn clock(self: *IoProgressClock) ProgressClock {
+        return .{ .ctx = self, .now_ns = nowNs, .sleep_ns = sleepNs };
+    }
+
+    fn nowNs(ctx: *anyopaque) i128 {
+        const self: *IoProgressClock = @ptrCast(@alignCast(ctx));
+        return std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;
+    }
+
+    fn sleepNs(ctx: *anyopaque, ns: u64) void {
+        const self: *IoProgressClock = @ptrCast(@alignCast(ctx));
+        // A canceled sleep only shortens the wait before the next redraw.
+        std.Io.sleep(self.io, .fromNanoseconds(ns), .awake) catch {};
+    }
+};
+
+/// Window events taken during a GUI export, folded by `exportEventAction`.
+pub const ExportEventDrain = struct {
+    close_requested: bool = false,
+    resized: bool = false,
+
+    /// Folds one event; `false` when it is dropped (FR-002).
+    pub fn add(self: *ExportEventDrain, ev: window.InputEvent) bool {
+        switch (exportEventAction(ev)) {
+            .discard => return false,
+            .remember_close => self.close_requested = true,
+            .resize => self.resized = true,
+        }
+        return true;
+    }
+};
+
+/// Body of the GUI progress hook (`data-model.md` 1.8). Kept out of
+/// `exportFromStudioModal` so it can be tested without a window: tests replace
+/// `clock`, `draw`, and `drain`.
+pub const ProgressPresenter = struct {
+    clock: ProgressClock,
+    /// Draws the card once (the GUI default uploads it and presents it).
+    draw: *const fn (self: *ProgressPresenter, view: studio_overlay.ExportProgressView) void,
+    /// Takes every pending window event (the GUI default reads the window).
+    drain: *const fn (self: *ProgressPresenter) ExportEventDrain,
+    /// What `draw` and `drain` work on (the GUI default: `GuiProgressTarget`).
+    ctx: *anyopaque,
+    last_redraw_ns: ?i128 = null,
+    /// Last progress drawn on the card; `draw` sets it to `null` when the card
+    /// did not reach the screen (minimized, out of date, or a failure).
+    last_drawn: ?video_exporter.ExportProgress = null,
+    close_requested: bool = false,
+    /// Set by `draw` when the swapchain cannot be drawn to; events are still taken.
+    drawing_disabled: bool = false,
+
+    pub fn hook(self: *ProgressPresenter) video_exporter.ProgressHook {
+        return .{ .ctx = self, .func = onProgress };
+    }
+
+    /// Every hook call: take the window events, then redraw when due (FR-004).
+    fn onProgress(ctx: *anyopaque, progress: video_exporter.ExportProgress) void {
+        const self: *ProgressPresenter = @ptrCast(@alignCast(ctx));
+        if (self.drain(self).close_requested) self.close_requested = true;
+        if (self.drawing_disabled) return;
+        const now = self.clock.now_ns(self.clock.ctx);
+        if (progressRedrawDue(self.last_redraw_ns, now)) self.drawAt(progress, now);
+    }
+
+    /// Records the redraw first, so `draw` can clear `last_drawn` when the
+    /// card did not reach the screen (`contracts/export-progress.md` 2.5).
+    fn drawAt(self: *ProgressPresenter, progress: video_exporter.ExportProgress, now_ns: i128) void {
+        self.last_redraw_ns = now_ns;
+        self.last_drawn = progress;
+        self.draw(self, .{
+            .frames_done = progress.frames_done,
+            .frames_total = progress.frames_total,
+            .stage = progress.stage,
+            .spinner_tick = spinnerTick(now_ns),
+        });
+    }
+
+    /// Before a successful export returns: makes sure 「total / total」 was
+    /// drawn, waiting out the redraw interval on `clock` when needed.
+    pub fn finish(self: *ProgressPresenter, frames_total: u32) void {
+        if (self.drawing_disabled) return;
+        if (self.last_drawn) |d| {
+            if (d.frames_done == frames_total) return;
+        }
+        var now = self.clock.now_ns(self.clock.ctx);
+        if (self.last_redraw_ns) |last| {
+            if (!progressRedrawDue(last, now)) {
+                const wait: i128 = @max(0, last + min_redraw_interval_ns - now);
+                self.clock.sleep_ns(self.clock.ctx, @intCast(wait));
+                now = self.clock.now_ns(self.clock.ctx);
+            }
+        }
+        self.drawAt(.{ .frames_done = frames_total, .frames_total = frames_total, .stage = .finishing }, now);
+    }
+
+    /// Leaving the export: drains the window once more so clicks and keys
+    /// queued during the export are dropped, and returns whether a close was
+    /// requested at any time during the export.
+    pub fn leave(self: *ProgressPresenter) bool {
+        if (self.drain(self).close_requested) self.close_requested = true;
+        return self.close_requested;
+    }
+};
+
+/// Spinner position: one step every 100 ms of `now_ns`.
+fn spinnerTick(now_ns: i128) u32 {
+    return @truncate(@as(u128, @bitCast(@divFloor(now_ns, 100_000_000))));
+}
+
+/// Takes every pending event from `win` during a GUI export and folds them
+/// with `exportEventAction`. Never touches `StudioLoader.mutex`; a dropped
+/// file path is released by the next `pollEvent`.
+fn drainWindowEventsDuringExport(win: *window.PlatformWindow) ExportEventDrain {
+    var out: ExportEventDrain = .{};
+    while (win.pollEvent()) |ev| _ = out.add(ev);
+    return out;
+}
+
+/// What the GUI `ProgressPresenter` draws on and reads from: the card is
+/// uploaded with `uploadUiOverlay` and presented once on the swapchain, with
+/// no 3D (`RenderParams.skip_mesh`). The exported file is never resized.
+const GuiProgressTarget = struct {
+    vk: *VkContext,
+    sw: *SwapchainState,
+    surface: c.VkSurfaceKHR,
+    win: *window.PlatformWindow,
+    overlay: *studio_overlay.StudioOverlay,
+    /// The screen taken when the export began (`studioExportScreenState`);
+    /// `null` draws the card over the bare minimal state (`progressCardState`).
+    screen: ?studio_overlay.UiSnapshotState = null,
+    /// The event loop's memory value, read again while the export runs (FR-009).
+    memory: ?*StudioMemoryMeter = null,
+    /// The window changed size: rebuild the swapchain before drawing.
+    needs_recreate: bool = false,
+
+    fn presenter(self: *GuiProgressTarget, clock: ProgressClock) ProgressPresenter {
+        return .{ .clock = clock, .draw = drawCard, .drain = drainEvents, .ctx = self };
+    }
+
+    fn drainEvents(p: *ProgressPresenter) ExportEventDrain {
+        const self: *GuiProgressTarget = @ptrCast(@alignCast(p.ctx));
+        const out = drainWindowEventsDuringExport(self.win);
+        if (out.resized) self.needs_recreate = true;
+        return out;
+    }
+
+    /// Rebuilds the swapchain after a resize event or `error.OutOfDate`, like
+    /// the event loop. `false` when the window is minimized (size 0): nothing
+    /// is drawn then.
+    fn fitSwapchain(self: *GuiProgressTarget) !bool {
+        const fb = self.win.framebufferSize();
+        if (fb.w == 0 or fb.h == 0) return false;
+        if (self.needs_recreate) {
+            // Stays set when the rebuild fails, so the event loop rebuilds it.
+            try self.sw.recreate(self.vk, self.surface, fb.w, fb.h);
+            self.needs_recreate = false;
+        }
+        return true;
+    }
+
+    /// Draws the card once. A card that did not reach the screen is not
+    /// counted as drawn (`last_drawn = null`). Any failure stops drawing for
+    /// the rest of the export (`drawing_disabled`); events are still taken.
+    fn drawCard(p: *ProgressPresenter, view: studio_overlay.ExportProgressView) void {
+        const self: *GuiProgressTarget = @ptrCast(@alignCast(p.ctx));
+        if (self.memory) |m| _ = m.tick(@intCast(p.clock.now_ns(p.clock.ctx)));
+        const shown = self.drawCardOrFail(view) catch |err| blk: {
+            std.log.warn("export: the progress card is no longer drawn: {s}", .{@errorName(err)});
+            p.drawing_disabled = true;
+            break :blk false;
+        };
+        if (!shown) p.last_drawn = null;
+    }
+
+    fn cardState(self: *const GuiProgressTarget, width: u32, height: u32, scale: f32) studio_overlay.UiSnapshotState {
+        const mb = if (self.memory) |m| m.mb else null;
+        return progressScreenState(self.vk, self.screen, mb, width, height, scale);
+    }
+
+    /// `true` when the card was presented.
+    fn drawCardOrFail(self: *GuiProgressTarget, view: studio_overlay.ExportProgressView) !bool {
+        if (!try self.fitSwapchain()) return false;
+        // Read again on every redraw: the window may have moved to another screen.
+        const scale = ui_scale.clampUiScale(self.win.contentScale());
+        const state = self.cardState(self.sw.extent.width, self.sw.extent.height, scale);
+        const verts = try self.overlay.buildExportProgressVertices(state, view);
+        try self.vk.uploadUiOverlay(self.overlay.atlasPtr(), verts);
+        self.sw.drawFrame(self.vk, studioProgressRenderParams(self.overlay, scale)) catch |err| switch (err) {
+            // Rebuilt before the next redraw.
+            error.OutOfDate => {
+                self.needs_recreate = true;
+                return false;
+            },
+            else => return err,
+        };
+        return true;
+    }
+};
+
+/// State of one progress screen: the copy taken when the export began with
+/// the swapchain's current size and scale, the current memory and
+/// `activity = .exporting` (FR-009), or `progressCardState` without a copy.
+fn progressScreenState(
+    vk: *const VkContext,
+    screen: ?studio_overlay.UiSnapshotState,
+    memory_mb: ?u32,
+    width: u32,
+    height: u32,
+    scale: f32,
+) studio_overlay.UiSnapshotState {
+    var state = screen orelse return progressCardState(vk, width, height, scale);
+    state.width = width;
+    state.height = height;
+    state.ui_scale = scale;
+    state.activity = .exporting;
+    state.memory_mb = memory_mb;
+    return state;
+}
+
+/// Overlay state the progress card is built from: a `width` x `height`
+/// swapchain (physical pixels), never the export size (`FR-005`, `EXP-017`).
+fn progressCardState(vk: *const VkContext, width: u32, height: u32, scale: f32) studio_overlay.UiSnapshotState {
+    return .{
+        .width = width,
+        .height = height,
+        .has_dataset = true,
+        .dataset_label = "",
+        .vertex_count = 0,
+        .cell_count = 0,
+        .scalar_min = 0.0,
+        .scalar_max = 1.0,
+        .step_index = 0,
+        .total_steps = 1,
+        .step_time = 0.0,
+        .is_playing = false,
+        .loop_enabled = false,
+        .fps = 0.0,
+        .slice_enabled = false,
+        .slice_axis = .z,
+        .slice_pos = 0.0,
+        .cam_basis = (camera.OrbitCamera{}).basisVectors(),
+        .display = vk.display,
+        .wide_lines_supported = vk.supportsWideLines(),
+        .ui_scale = scale,
+    };
+}
+
+/// What a GUI export does with one window event (`contracts/export-progress.md` 3).
+pub const ExportEventAction = enum {
+    /// Clicks, keys, wheel, pointer moves, and drops are not export operations (FR-002).
+    discard,
+    /// Handled after the export returns (`closeDeferredInv`).
+    remember_close,
+    /// Rebuild the swapchain and draw the card at the new size; the exported
+    /// file keeps its size.
+    resize,
+};
+
+/// Classifies one event taken from the window during a GUI export. Pure, so it
+/// is testable without a window. Never touches `StudioLoader.mutex`.
+pub fn exportEventAction(ev: window.InputEvent) ExportEventAction {
+    return switch (ev) {
+        .close_requested => .remember_close,
+        .resize => .resize,
+        .pointer_move, .pointer_down, .pointer_up, .wheel, .file_drop, .file_drop_batch, .key_down, .key_up => .discard,
+    };
+}
+
+/// What the event loop does with a stored export request after a frame
+/// (`layer_sync.qnt` `exportProgressFlushInv`).
+const PendingExportStep = enum {
+    /// Keep the request; draw (another) frame first.
+    wait,
+    /// The 「書き出し中...」 card was built and presented: run the blocking export.
+    run,
+    /// The overlay left `exporting_progress` without an export: drop the request.
+    drop,
+};
+
+/// Decides `PendingExportStep`. `presented` is `true` only right after
+/// `drawFrame` returned without error for a vertex buffer built in this phase
+/// (`painted`, `StudioOverlay.isExportProgressPainted`).
+fn pendingExportStep(phase: studio_overlay.ExportModalPhase, painted: bool, presented: bool) PendingExportStep {
+    if (phase != .exporting_progress) return .drop;
+    return if (painted and presented) .run else .wait;
+}
+
+/// What a bare `Escape` (no text field focused) closes in the Studio window.
+const StudioEscapeTarget = enum {
+    export_result,
+    fps_popup,
+    file_picker,
+    export_modal,
+    /// Nothing open (or the undismissable progress card): Escape is ignored and
+    /// never exits the app (`FR-009`).
+    nothing,
+};
+
+/// Top-most dismissable modal / popup for `Escape`, in the order the user sees them.
+fn studioEscapeTarget(
+    phase: studio_overlay.ExportModalPhase,
+    fps_popup_open: bool,
+    file_picker_open: bool,
+    export_modal_open: bool,
+) StudioEscapeTarget {
+    if (phase == .completed or phase == .failed) return .export_result;
+    // The progress card cannot be dismissed.
+    if (phase == .exporting_progress) return .nothing;
+    if (fps_popup_open) return .fps_popup;
+    if (file_picker_open) return .file_picker;
+    if (export_modal_open) return .export_modal;
+    return .nothing;
+}
+
+/// What a key press does in the Studio window (`studioKeyAction`).
+const StudioKeyAction = union(enum) {
+    none,
+    /// Into the export modal's file-name field (`StudioOverlay.handleTextKey`).
+    text_key: studio_overlay.TextKey,
+    /// Closes the top-most modal / popup (`studioEscapeTarget`).
+    escape,
+    toggle_play,
+    /// `OrbitCamera.orbitDrag(dx, dy)`.
+    orbit: [2]f32,
+    /// Ctrl+Z: same as clicking the layer-removal toast (`FR-015`).
+    undo_layer_change,
+    /// Moves the slice by this much of the range and turns it on.
+    slice_step: f32,
+    /// A menu command by its shortcut (`menu_model.commandForKey`, `FR-020`).
+    command: menu_model.Command,
+};
+
+/// Inputs of `studioKeyAction`.
+const StudioKeyInput = struct {
+    key: window.KeyEvent,
+    mods: window.Modifiers = .{},
+    os: std.Target.Os.Tag = builtin.os.tag,
+    /// A modal or popup is open.
+    modal_open: bool = false,
+    /// The export modal's file-name field takes keys (`isTextInputActive`).
+    text_input: bool = false,
+    /// The export progress card is up.
+    exporting: bool = false,
+};
+
+/// Action for one key press (011 `T064`・`T074`). While typing, keys go to
+/// the file-name field. Otherwise the menu shortcuts (`commandForKey`,
+/// `FR-020`) come first, only with nothing modal and no export; then the
+/// existing keys (`FR-013`), which act with a modal open too. `q` alone does
+/// not quit (`FR-029`).
+fn studioKeyAction(in: StudioKeyInput) StudioKeyAction {
+    const k = in.key;
+    if (in.text_input) {
+        // The export modal's file-name field takes keys before the shortcuts.
+        return switch (k.key) {
+            .character => if (k.codepoint != 0) .{ .text_key = .{ .char = k.codepoint } } else .none,
+            .space => .{ .text_key = .{ .char = ' ' } },
+            .backspace => .{ .text_key = .backspace },
+            .enter => .{ .text_key = .enter },
+            .escape => .{ .text_key = .escape },
+            else => .none,
+        };
+    }
+    if (!in.modal_open and !in.exporting) {
+        if (menu_model.commandForKey(k.key, k.codepoint, in.mods, menu_model.osOf(in.os))) |cmd| {
+            // Ctrl+Z (and Command+Z) stays the existing undo below.
+            if (cmd != .undo_layer_removal) return .{ .command = cmd };
+        }
+    }
+    // macOS: Command+Z undoes like Ctrl+Z (`FR-013`).
+    const undo_mod = in.mods.ctrl or (in.os == .macos and in.mods.super);
+    return switch (k.key) {
+        .escape => .escape,
+        .space => .toggle_play,
+        .left => .{ .orbit = .{ -15.0, 0.0 } },
+        .right => .{ .orbit = .{ 15.0, 0.0 } },
+        .up => .{ .orbit = .{ 0.0, -15.0 } },
+        .down => .{ .orbit = .{ 0.0, 15.0 } },
+        .character => switch (k.codepoint) {
+            'z', 'Z' => if (undo_mod) .undo_layer_change else .none,
+            '[' => .{ .slice_step = -0.05 },
+            ']' => .{ .slice_step = 0.05 },
+            else => .none,
+        },
+        else => .none,
+    };
+}
+
+/// Left and right panel state after Ctrl+B (`FR-020`, 表 2): both close
+/// when either is open, both open when both are closed.
+fn studioSidePanelsToggled(view: studio_overlay.ShellView) [2]bool {
+    const any_open = view.left_open or view.right_open;
+    return .{ !any_open, !any_open };
+}
+
+/// A modal is open (spec: the in-app picker, the export settings, and the
+/// exporting / completed / failed cards). Menus, popups and cards are not.
+fn studioModalOpen(overlay: *const studio_overlay.StudioOverlay) bool {
+    // `isExportModalOpen` is false on the exporting / completed / failed
+    // cards, so the phase covers those.
+    return overlay.isFilePickerOpen() or overlay.isExportModalOpen() or overlay.exportModalPhase() != .closed;
+}
+
+/// Result of `studioMemoryPoll`.
+const StudioMemoryPoll = struct {
+    /// Ask the OS for the resident memory now (once a second).
+    query: bool = false,
+    /// The status bar's value changed: draw again.
+    redraw: bool = false,
+};
+
+/// Whether to read the process memory and redraw the status bar (011
+/// `T086`・`T089`): `last_query_ns` is when it was last read (`null` = never),
+/// `prev_mb` the shown value and `cur_mb` the value just read (`prev_mb`
+/// when not read).
+fn studioMemoryPoll(last_query_ns: ?i96, now_ns: i96, prev_mb: ?u64, cur_mb: ?u64) StudioMemoryPoll {
+    const query = if (last_query_ns) |last| now_ns - last >= std.time.ns_per_s else true;
+    return .{ .query = query, .redraw = prev_mb != cur_mb };
+}
+
+/// The status bar's memory value, read through `studioMemoryPoll` by the
+/// event loop and by the export progress screen (FR-009: at least every 2 s).
+const StudioMemoryMeter = struct {
+    last_query_ns: ?i96 = null,
+    mb: ?u32 = null,
+
+    /// Reads the memory when it is due; `true` when the shown value changed.
+    fn tick(self: *StudioMemoryMeter, now_ns: i96) bool {
+        const prev: ?u64 = if (self.mb) |v| v else null;
+        if (!studioMemoryPoll(self.last_query_ns, now_ns, prev, prev).query) return false;
+        self.last_query_ns = now_ns;
+        self.mb = process_memory.residentMegabytes(process_memory.residentBytes());
+        const cur: ?u64 = if (self.mb) |v| v else null;
+        return studioMemoryPoll(self.last_query_ns, now_ns, prev, cur).redraw;
+    }
+};
+
+/// Status bar activity (011 `T086`・`T089`, `data-model.md` 7, `research.md`
+/// 7): 「書き出し中」 while the export runs, 「読み込み中」 while the worker is
+/// busy with a layer or a layer is being added, else 「準備完了」. With no
+/// layer the worker is busy only while it drops its request, which loads
+/// nothing (T094 finding 1).
+fn studioActivity(exporting: bool, worker_busy: bool, layer_count: usize, adding_layer: bool) studio_overlay.UiSnapshotState.Activity {
+    if (exporting) return .exporting;
+    if ((worker_busy and layer_count > 0) or adding_layer) return .loading;
+    return .ready;
+}
+
+/// Toast when the OS did not accept full screen (spec Edge Cases).
+const fullscreen_refused_toast = "全画面にできませんでした";
+
+/// F11 / 「表示」>「全画面表示」 (011 `T086`・`T089`, `FR-016`): asks `win`
+/// (`PlatformWindow` or a test double with `setFullscreen(on) bool`) for the
+/// other state, writes `ShellView.fullscreen` only when it accepted, and
+/// otherwise shows `fullscreen_refused_toast`. Not remembered: the next
+/// start is a window again.
+fn studioToggleFullscreen(win: anytype, overlay: *studio_overlay.StudioOverlay, text: StudioText) void {
+    const on = !overlay.shellView().fullscreen;
+    if (win.setFullscreen(on)) {
+        overlay.setFullscreen(on);
+    } else {
+        text.toast("{s}", .{fullscreen_refused_toast});
+    }
+}
+
+/// Copy of `state` the exporting screen is drawn from (011 `T086`・`T089`,
+/// `FR-009`, `research.md` 7): `activity = .exporting`, and the names and
+/// lists copied into `arena` (one per export), so a time-series export that
+/// reads other steps does not change the bands and panels under the scrim.
+/// Each draw puts the current size, scale and memory on it
+/// (`GuiProgressTarget.cardState`).
+fn studioExportScreenState(arena: std.mem.Allocator, state: studio_overlay.UiSnapshotState) !studio_overlay.UiSnapshotState {
+    var out = state;
+    out.activity = .exporting;
+    out.dataset_label = try arena.dupe(u8, state.dataset_label);
+    out.toast_text = if (state.toast_text) |t| try arena.dupe(u8, t) else null;
+    out.gpu_name = try arena.dupe(u8, state.gpu_name);
+    const scalars = try arena.dupe(studio_overlay.ScalarChoice, state.scalar_choices);
+    for (scalars) |*sc| sc.name = try arena.dupe(u8, sc.name);
+    out.scalar_choices = scalars;
+    const axes = try arena.dupe(studio_overlay.TimeAxisChoice, state.time_axis_choices);
+    for (axes) |*ax| ax.name = try arena.dupe(u8, ax.name);
+    out.time_axis_choices = axes;
+    const rows = try arena.dupe(studio_overlay.LayerRowView, state.layers);
+    for (rows) |*row| row.name = try arena.dupe(u8, row.name);
+    out.layers = rows;
+    return out;
+}
+
+/// Frame parameters of the export progress screen (011 `T086`・`T089`,
+/// `FR-009`): no 3D, drawn in the overlay's segments of the last build (the
+/// panels are clipped as in the event loop).
+fn studioProgressRenderParams(overlay: *const studio_overlay.StudioOverlay, scale: f32) RenderParams {
+    return .{ .skip_mesh = true, .ui_scale = scale, .ui_segments = overlay.drawSegments() };
+}
+
+/// Aspect (`w / h`) the camera fit uses for the area `rect` (`data-model.md`
+/// 10): the smallest pane's in a side-by-side comparison of two or more
+/// visible layers, otherwise `rect`'s. A GUI export passes its size as `rect`.
+fn studioFitAspect(rect: shell_layout.PixelRect, side_by_side: bool, visible_count: usize) f32 {
+    const w: f32 = @floatFromInt(@max(rect.w, 1));
+    const h: f32 = @floatFromInt(@max(rect.h, 1));
+    if (!side_by_side or visible_count < 2) return w / h;
+    const grid = layer_manager.computeComparisonPanes(w, h, visible_count);
+    var smallest: f32 = std.math.inf(f32);
+    for (grid.slice()) |pane| smallest = @min(smallest, @max(pane.rect.w, 1.0) / @max(pane.rect.h, 1.0));
+    return smallest;
+}
+
+/// Physical rect of the 3D scene area of the screen `state` (`sceneRectPx`,
+/// `FR-001`): the viewport, scissor, aspect, panes, pan height, and the
+/// 「3D 表示の大きさ」 export size all use it. Only the left panel moves it.
+/// The overlay's `shellLayout` is the one place the regions are computed
+/// (plan Design 1).
+fn studioSceneRect(overlay: *const studio_overlay.StudioOverlay, state: studio_overlay.UiSnapshotState) shell_layout.PixelRect {
+    return shell_layout.sceneRectPx(overlay.shellLayout(state), state.ui_scale);
+}
+
+/// Viewport height (physical px) a pan drag scales by (`OrbitCamera.panDrag`):
+/// the scene rect's (`research.md` 2), the window's without one.
+fn studioPanViewportH(window_h: u32, scene_rect: ?shell_layout.PixelRect) f32 {
+    const h = if (scene_rect) |r| r.h else window_h;
+    return @floatFromInt(@max(h, 1));
+}
+
+/// Factor on the screen camera's distance for a GUI export of `export_w` x
+/// `export_h` (011 `T087`・`T090`, plan Design 1.1):
+/// `fitScale(export aspect) / fitScale(fit_aspect)` at the camera's
+/// `fov_y_rad`; 1.0 for a camera never fitted (`fit_aspect == null`), and
+/// when both aspects are 0.9626 or wider.
+fn studioExportFitFactor(export_w: u32, export_h: u32, side_by_side: bool, visible_count: usize, fit_aspect: ?f32, fov: f32) f32 {
+    const fitted = fit_aspect orelse return 1.0;
+    const export_aspect = studioFitAspect(.{ .x = 0, .y = 0, .w = export_w, .h = export_h }, side_by_side, visible_count);
+    return camera.fitScale(export_aspect, fov) / camera.fitScale(fitted, fov);
+}
+
+/// Aspect the screen's camera fits use now (FR-032): the last drawn scene
+/// area (`host.scene_rect`), the smallest pane side by side. 1.0 (the 010
+/// distance) before the first frame.
+fn studioHostFitAspect(host: *const StudioHost, lm: *const layer_manager.LayerManager) f32 {
+    const rect = host.scene_rect orelse return 1.0;
+    return studioFitAspect(rect, lm.comparison.layout == .side_by_side, lm.visibleLayerCount());
+}
+
+/// Camera fitted when data was opened (011 `T087`・`T090`, FR-032): layer 0's
+/// box `src`, with two or more layers together with the visible slots
+/// (`unionVisibleBBox`), at the isometric view and the aspect of
+/// `studioHostFitAspect`, which becomes `host.fit_aspect`.
+fn studioFitOpened(vk: *const VkContext, lm: *const layer_manager.LayerManager, src: soa.BoundingBox, host: *StudioHost) camera.OrbitCamera {
+    const aspect = studioHostFitAspect(host, lm);
+    host.fit_aspect = aspect;
+    var fit_box = src;
+    if (lm.layerCount() >= 2) {
+        if (vk.unionVisibleBBox()) |u| {
+            fit_box.include(u.min[0], u.min[1], u.min[2]);
+            fit_box.include(u.max[0], u.max[1], u.max[2]);
+        }
+    }
+    return camera.OrbitCamera.fitToBoundsAspect(fit_box, .isometric, aspect);
+}
+
+/// UI-thread state the Studio action helpers share with the event loop
+/// (native dialogs, export progress flush, multi-layer sync).
+const StudioHost = struct {
+    /// Layer added by ［+ ファイル追加］ / ［+ フォルダ追加］ whose first worker
+    /// result has not come back yet (「読み込み中」, `research.md` 7). Cleared
+    /// by that result (uploaded, already on the GPU, or failed) or when the
+    /// layer is gone.
+    loading_layer: ?u32 = null,
+    /// Physical 3D scene area of the last drawn frame (`sceneRectPx`); the
+    /// camera fits take their aspect from it (011 `T087`・`T090`, FR-032).
+    /// `null` before the first frame.
+    scene_rect: ?shell_layout.PixelRect = null,
+    /// Aspect the screen camera was last fitted to (`data-model.md` 10);
+    /// `null` = never fitted: a GUI export keeps the distance (factor 1).
+    fit_aspect: ?f32 = null,
+    /// Export request waiting until one frame showing 「書き出し中...」 has been
+    /// presented. Its slices stay valid while the overlay is in `exporting_progress`.
+    pending_export: ?studio_overlay.ExportRequest = null,
+    /// The in-app picker is the fallback of ［+ ファイル追加］ / ［+ フォルダ追加］:
+    /// its next `load_path` adds a layer instead of replacing the layers.
+    /// Cleared when the picker closes.
+    pending_layer_add: bool = false,
+    /// The scalar choices must be listed again for the active layer.
+    catalog_dirty: bool = false,
+    /// What slot 0 holds; `null` = upload the next layer 0 result.
+    slot0_key: ?Slot0Key = null,
+    /// Slice plane the extra layers were last cut with (`null` = not sliced).
+    extra_plane: ?[4]f32 = null,
+    /// A blocking call (native dialog, export) ran; the frame clock is reset so
+    /// playback and toasts do not jump.
+    blocked: bool = false,
+    /// A native dialog ran and may have swallowed the pointer release: the
+    /// pointer router drops its drag once.
+    reset_drag: bool = false,
+    /// One-step Undo of the last layer-panel removal (`FR-015`): a one-layer
+    /// manager owning the detached `Layer` (sequence, cache, and appearance kept).
+    undo_stash: layer_manager.LayerManager = .{},
+    /// List position the stashed layer had.
+    undo_index: usize = 0,
+    /// The stashed layer was the active (focused) one.
+    undo_was_active: bool = false,
+    /// Text of the removal toast; Undo is offered only while it is on screen.
+    undo_toast_buf: [160]u8 = undefined,
+    undo_toast_len: usize = 0,
+    /// 「終了」 / Ctrl+Q ran: the loop ends as on the window's close button.
+    quit_requested: bool = false,
+
+    fn hasUndo(self: *const StudioHost) bool {
+        return self.undo_stash.layerCount() > 0;
+    }
+
+    /// The removal toast of the stashed layer is the toast on screen.
+    fn undoToastShown(self: *const StudioHost, toast: []const u8) bool {
+        return self.hasUndo() and toast.len > 0 and
+            std.mem.eql(u8, toast, self.undo_toast_buf[0..self.undo_toast_len]);
+    }
+
+    /// Releases the stashed layer (`gpa` = the loader's allocator).
+    fn dropUndo(self: *StudioHost, gpa: std.mem.Allocator) void {
+        self.undo_stash.deinit(gpa);
+        self.undo_toast_len = 0;
+    }
+};
+
+/// Rows of the layer panel (`UiSnapshotState.layers`). Names are copied so the
+/// slices stay valid for a whole event batch even when a layer is removed.
+const StudioLayerRows = struct {
+    const max_rows = StudioCatalog.max_items;
+
+    names: [max_rows][StudioCatalog.name_cap]u8 = undefined,
+    rows: [max_rows]studio_overlay.LayerRowView = undefined,
+    len: usize = 0,
+    /// Real layer count (may exceed `max_rows`).
+    count: usize = 0,
+
+    fn refresh(self: *StudioLayerRows, lm: *const layer_manager.LayerManager) void {
+        self.count = lm.layerCount();
+        self.len = 0;
+        for (lm.layers.items, 0..) |*layer, i| {
+            if (self.len >= max_rows) break;
+            self.rows[self.len] = .{
+                .id = layer.id,
+                .name = StudioCatalog.copyName(&self.names[self.len], layer.name),
+                .visible = layer.visible,
+                .representation = layer.representation,
+                .step_count = layer.seq.stepCount(),
+                .active = i == lm.active_layer_index,
+                .opacity = layer.appearance.opacity,
+                .color_mode = layer.appearance.color_mode,
+                .tint_rgb = layer.appearance.tint_rgb,
+                .offset = layer.appearance.offset,
+                .stats = layer.stats,
+            };
+            self.len += 1;
+        }
+    }
+
+    fn view(self: *const StudioLayerRows) []const studio_overlay.LayerRowView {
+        return self.rows[0..self.len];
+    }
+};
+
+/// Toast for `dialog.Result.too_many` (Win32 `FNERR_BUFFERTOOSMALL`, `FR-009`).
+const too_many_files_toast = "選択ファイルが多すぎます。フォルダごと開いてください";
+
+/// `dialog.show`, with out-of-memory treated as "no native dialog" (the in-app
+/// picker is used). Blocks until the user closes the dialog.
+fn showNativeDialog(io: std.Io, gpa: std.mem.Allocator, req: dialog.Request) dialog.Result {
+    return dialog.show(io, gpa, req) catch .unavailable;
+}
+
+/// What the toolbar ［フォルダを開く］ does with the native folder dialog result.
+const OpenFolderOutcome = union(enum) {
+    /// Load this folder as one sequential dataset (`loadPrimaryPaths`).
+    load: []const u8,
+    /// Cancelled: close the fallback picker, change nothing else.
+    close_picker,
+    /// No native dialog: keep the in-app picker open.
+    keep_picker,
+};
+
+fn openFolderOutcome(res: dialog.Result) OpenFolderOutcome {
+    return switch (res) {
+        .selected => |paths| if (paths.len > 0) .{ .load = paths[0] } else .close_picker,
+        // `.too_many` only comes from the multi-file open dialog.
+        .cancelled, .too_many => .close_picker,
+        .unavailable => .keep_picker,
+    };
+}
+
+/// Removes GPU slots from the end until at most `count` remain.
+fn trimStudioSlots(vk: *VkContext, count: usize) void {
+    while (vk.slotCount() > count) {
+        vk.removeSlot(vk.slotCount() - 1) catch return;
+    }
+}
+
+/// Loads `paths` as the new primary dataset, replacing every layer (open,
+/// D&D, picker, startup). Two or more paths form ONE sequential layer
+/// (`DatasetSequence.openPaths`). Returns `false` after showing the error toast.
+fn loadPrimaryPaths(
+    vk: *VkContext,
+    loader: *StudioLoader,
+    ctrl: *StudioCtrl,
+    host: *StudioHost,
+    text: StudioText,
+    has_dataset: *bool,
+    has_fitted_cam: *bool,
+    paths: []const []const u8,
+    fail_label: []const u8,
+) bool {
+    if (paths.len == 0) return false;
+    const cur_sc = ctrl.debugState().latest_req.slice;
+    loader.loadDatasetPaths(paths, ctrl, cur_sc) catch |err| {
+        text.toast("{s}: {s}", .{ fail_label, @errorName(err) });
+        return false;
+    };
+    // The stashed layer belongs to the replaced set (its id may be reused).
+    host.dropUndo(loader.gpa);
+    // One layer now: slot 0 only, back to the defaults of a fresh slot.
+    trimStudioSlots(vk, 1);
+    if (vk.slotCount() > 0) {
+        vk.setSlotVisible(0, true) catch {};
+        _ = vk.setSlotRepresentation(0, .auto) catch false;
+    }
+    host.slot0_key = null;
+    host.extra_plane = null;
+    host.catalog_dirty = true;
+    has_dataset.* = true;
+    has_fitted_cam.* = false;
+    const base = std.fs.path.basename(paths[0]);
+    text.setLabel(base);
+    if (paths.len >= 2) {
+        text.toast("読込: {s} ほか {d} 件（連番）", .{ base, paths.len - 1 });
+    } else {
+        text.toast("読込: {s}", .{base});
+    }
+    return true;
+}
+
+/// Adds `paths` as one extra layer (［+ ファイル追加］ / ［+ フォルダ追加］,
+/// `--layer`). Without any layer loaded, `paths` become the primary dataset.
+fn addLayerPaths(
+    vk: *VkContext,
+    loader: *StudioLoader,
+    ctrl: *StudioCtrl,
+    host: *StudioHost,
+    text: StudioText,
+    has_dataset: *bool,
+    has_fitted_cam: *bool,
+    paths: []const []const u8,
+) void {
+    if (paths.len == 0) return;
+    if (!loader.hasDataset()) {
+        _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読込失敗");
+        return;
+    }
+    const index = loader.addLayerFromPaths(paths, ctrl) catch |err| {
+        text.toast("レイヤー追加失敗: {s}", .{@errorName(err)});
+        return;
+    };
+    // Slot index == layer index; `syncExtraLayers` uploads the new slot.
+    vk.ensureSlotCount(loader.layers.layerCount()) catch |err| {
+        text.toast("GPU転送失敗: {s}", .{@errorName(err)});
+        return;
+    };
+    vk.setSlotVisible(index, true) catch {};
+    _ = vk.setSlotRepresentation(index, .auto) catch false;
+    host.loading_layer = loader.layers.layers.items[index].id;
+    text.toast("レイヤー追加: {s}", .{loader.layers.layers.items[index].name});
+}
+
+/// Seconds the layer-removal (Undo) toast stays on screen (`FR-015`).
+const undo_toast_seconds: u8 = 6;
+
+/// Moves the layer at `index` of `lm` into the empty `stash` without releasing
+/// it, with the same active-index / timeline fix-up as `LayerManager.removeAt`.
+fn detachLayerInto(
+    lm: *layer_manager.LayerManager,
+    gpa: std.mem.Allocator,
+    index: usize,
+    stash: *layer_manager.LayerManager,
+) !void {
+    if (index >= lm.layers.items.len) return error.IndexOutOfBounds;
+    try stash.layers.ensureUnusedCapacity(gpa, 1);
+    stash.layers.appendAssumeCapacity(lm.layers.orderedRemove(index));
+    const len = lm.layers.items.len;
+    if (len == 0) {
+        lm.active_layer_index = 0;
+    } else if (index < lm.active_layer_index) {
+        lm.active_layer_index -= 1;
+    } else if (lm.active_layer_index >= len) {
+        lm.active_layer_index = len - 1;
+    }
+    lm.setGlobalStep(lm.global_step);
+}
+
+/// Inverse of `detachLayerInto`: moves the layer held by `stash` back into
+/// `lm` at `index` (clamped to the end), focused when `make_active` (or when
+/// it is the only layer). Returns its position.
+fn reinsertStashedLayer(
+    lm: *layer_manager.LayerManager,
+    gpa: std.mem.Allocator,
+    stash: *layer_manager.LayerManager,
+    index: usize,
+    make_active: bool,
+) !usize {
+    if (stash.layers.items.len == 0) return error.NothingToUndo;
+    try lm.layers.ensureUnusedCapacity(gpa, 1);
+    const layer = stash.layers.pop().?;
+    const was_empty = lm.layers.items.len == 0;
+    const pos = @min(index, lm.layers.items.len);
+    lm.layers.insertAssumeCapacity(pos, layer);
+    if (make_active or was_empty) {
+        lm.active_layer_index = pos;
+    } else if (pos <= lm.active_layer_index) {
+        lm.active_layer_index += 1;
+    }
+    lm.setGlobalStep(lm.global_step);
+    return pos;
+}
+
+/// Removes the layer at `index` and its GPU slot (same index). The layer is
+/// kept for a one-step Undo while its removal toast is on screen (`FR-015`).
+fn removeStudioLayer(
+    vk: *VkContext,
+    loader: *StudioLoader,
+    ctrl: *StudioCtrl,
+    host: *StudioHost,
+    text: StudioText,
+    has_dataset: *bool,
+    index: usize,
+) void {
+    const cur_sc = ctrl.debugState().latest_req.slice;
+    // One step only: an older stashed layer is released first.
+    host.dropUndo(loader.gpa);
+    const was_active = index == loader.layers.active_layer_index;
+    if (loader.removeLayerAt(index, ctrl, cur_sc, &host.undo_stash)) |_| {
+        host.undo_index = index;
+        host.undo_was_active = was_active;
+        if (host.hasUndo()) {
+            text.toastFor(undo_toast_seconds, "クリックか Ctrl+Z で元に戻す（レイヤー削除: {s}）", .{host.undo_stash.layers.items[0].name});
+            const shown = text.shown();
+            @memcpy(host.undo_toast_buf[0..shown.len], shown);
+            host.undo_toast_len = shown.len;
+        }
+    } else |_| {
+        // No memory for the stash: remove without Undo, as before.
+        loader.removeLayerAt(index, ctrl, cur_sc, null) catch return;
+    }
+    if (index < vk.slotCount()) vk.removeSlot(index) catch {};
+    trimStudioSlots(vk, loader.layers.layerCount());
+    host.catalog_dirty = true;
+    if (index != 0) return;
+
+    // The next layer (if any) is the primary dataset now; the worker uploads it
+    // into slot 0 for the reset request.
+    host.slot0_key = null;
+    vk.display.active_scalar_idx = null;
+    if (loader.layers.layerCount() == 0) {
+        has_dataset.* = false;
+        text.setLabel("");
+    } else {
+    text.setLabel(loader.layers.layers.items[0].name);
+    }
+}
+
+/// Shows the native folder dialog when the overlay has just opened its folder
+/// picker (export modal ［フォルダを選択］). `.selected` sets the export folder and
+/// closes the picker, `.cancelled` closes it, `.unavailable` keeps the in-app
+/// picker. The overlay's own behavior is unchanged; the host intercepts after it.
+fn interceptFolderPicker(io: std.Io, gpa: std.mem.Allocator, overlay: *studio_overlay.StudioOverlay, host: *StudioHost) void {
+    const cur_dir = overlay.exportDir();
+    const start_dir: ?[]const u8 = if (cur_dir.len > 0 and std.fs.path.isAbsolute(cur_dir)) cur_dir else null;
+    var res = showNativeDialog(io, gpa, .{
+        .kind = .choose_folder,
+        .title = "書き出し先フォルダを選択",
+        .start_dir = start_dir,
+    });
+    defer res.deinit(gpa);
+    host.blocked = true;
+    host.reset_drag = true;
+    switch (res) {
+        .selected => |paths| {
+            overlay.closeFilePicker();
+            if (paths.len > 0 and overlay.isExportModalOpen()) overlay.setExportDir(paths[0]) catch {};
+        },
+        // `.too_many` only comes from the multi-file open dialog.
+        .cancelled, .too_many => overlay.closeFilePicker(),
+        .unavailable => {},
+    }
+}
+
+fn handleStudioUiAction(
+    vk: *VkContext,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    act: studio_overlay.UiAction,
+    overlay: *studio_overlay.StudioOverlay,
+    ctrl: *StudioCtrl,
+    loader: *StudioLoader,
+    cam: *camera.OrbitCamera,
+    host: *StudioHost,
+    text: StudioText,
+    has_dataset: *bool,
+    has_fitted_cam: *bool,
+) !void {
+    switch (act) {
+        .none => {},
+        // Menu commands only the host can run (`FR-020`).
+        .command => |cmd| switch (cmd) {
+            // As the window's close button: the loop ends after this batch.
+            .quit => host.quit_requested = true,
+            // FR-017: the view of opening data, fitted at the aspect of now.
+            .reset_view => if (has_dataset.*) {
+                const fit_box = vk.unionVisibleBBox() orelse blk: {
+                    loader.mutex.lockUncancelable(io);
+                    defer loader.mutex.unlock(io);
+                    break :blk loader.layers.unionVisibleShiftedBBox();
+                };
+                const aspect = studioHostFitAspect(host, &loader.layers);
+                cam.* = camera.OrbitCamera.fitToBoundsAspect(fit_box, .isometric, aspect);
+                host.fit_aspect = aspect;
+            },
+            // FR-014: the screen and the GUI export draw with `vk.display`.
+            .toggle_grid_floor => vk.display.show_grid_floor = !vk.display.show_grid_floor,
+            .toggle_bounds_box => vk.display.show_bounds_box = !vk.display.show_bounds_box,
+            // Full screen needs the window: the event loop runs it
+            // (`studioToggleFullscreen`). The rest are the overlay's.
+            .toggle_fullscreen,
+            .open_file,
+            .open_folder,
+            .export_media,
+            .open_settings,
+            .undo_layer_removal,
+            .toggle_left_panel,
+            .toggle_right_panel,
+            .toggle_side_panels,
+            .toggle_gizmo,
+            .toggle_colorbar,
+            .open_background,
+            .show_shortcuts,
+            .show_about,
+            => {},
+        },
+        .open_file => {
+            // Opening a primary dataset, never the layer-add fallback.
+            host.pending_layer_add = false;
+            overlay.openFilePicker();
+            // Native Explorer / dialog first; the in-app picker only when unavailable.
+            var res = showNativeDialog(io, gpa, .{ .kind = .open_file, .title = "データを開く" });
+            defer res.deinit(gpa);
+            host.blocked = true;
+            host.reset_drag = true;
+            switch (res) {
+                .selected => |paths| {
+                    overlay.closeFilePicker();
+                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読込失敗");
+                },
+                .cancelled => overlay.closeFilePicker(),
+                .too_many => {
+                    overlay.closeFilePicker();
+                    text.toast("{s}", .{too_many_files_toast});
+                },
+                .unavailable => {},
+            }
+        },
+        .open_folder => {
+            // Toolbar ［フォルダを開く］ (004 `FR-006`): the chosen folder becomes the
+            // primary dataset, the same load as ［このフォルダを開く］ / a folder argument.
+            host.pending_layer_add = false;
+            if (!overlay.isFilePickerOpen()) {
+                overlay.openFilePicker();
+                overlay.picker_for_open_folder = true;
+            }
+            var res = showNativeDialog(io, gpa, .{ .kind = .choose_folder, .title = "フォルダを開く" });
+            defer res.deinit(gpa);
+            host.blocked = true;
+            host.reset_drag = true;
+            switch (openFolderOutcome(res)) {
+                .load => |folder| {
+                    overlay.closeFilePicker();
+                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{folder}, "読込失敗");
+                },
+                .close_picker => overlay.closeFilePicker(),
+                // No native dialog: the in-app picker stays open for ［このフォルダを開く］.
+                .keep_picker => {},
+            }
+        },
+        .load_path => |path| {
+            overlay.closeFilePicker();
+            if (host.pending_layer_add) {
+                host.pending_layer_add = false;
+                addLayerPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path});
+            } else {
+                _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path}, "読込失敗");
+            }
+        },
+        .apply_preset => |preset| {
+            const fit_box = vk.unionVisibleBBox() orelse blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                break :blk loader.layers.unionVisibleShiftedBBox();
+            };
+            const aspect = studioHostFitAspect(host, &loader.layers);
+            cam.applyPresetAspect(fit_box, preset, aspect);
+            host.fit_aspect = aspect;
+        },
+        .fit_camera => {
+            // ［全体表示］: same bounds as ［等角］, but the view angles stay (`FR-006`).
+            const fit_box = vk.unionVisibleBBox() orelse blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                break :blk loader.layers.unionVisibleShiftedBBox();
+            };
+            if (fit_box.isValid()) {
+                const aspect = studioHostFitAspect(host, &loader.layers);
+                cam.fitBoundsKeepOrientationAspect(fit_box, aspect);
+                host.fit_aspect = aspect;
+            }
+        },
+        .toggle_slice => {
+            var sc = ctrl.debugState().latest_req.slice;
+            sc.enabled = !sc.enabled;
+            _ = ctrl.updateSlice(sc);
+        },
+        .set_slice_axis => |axis| {
+            var sc = ctrl.debugState().latest_req.slice;
+            sc.axis = axis;
+            _ = ctrl.updateSlice(sc);
+        },
+        .set_slice_pos => |pos| {
+            var sc = ctrl.debugState().latest_req.slice;
+            sc.normalized_pos = pos;
+            _ = ctrl.updateSlice(sc);
+        },
+        .toggle_play => {
+            _ = ctrl.togglePlay();
+        },
+        .step_delta => |delta| {
+            _ = ctrl.stepDelta(delta);
+        },
+        .set_step => |step| {
+            _ = ctrl.setStep(step);
+        },
+        .toggle_loop => {
+            _ = ctrl.toggleLoop();
+        },
+        .set_fps => |fps| {
+            // Also the FPS popup choice (5 - 120 fps).
+            ctrl.setFps(fps);
+        },
+        .set_representation => |mode| {
+            // The worker re-commits the current step for the new request; that
+            // upload builds the wireframe edge buffer when needed. Extra layers in
+            // `.auto` are uploaded again by `syncExtraLayers` when they need edges.
+            vk.display.representation = mode;
+            _ = ctrl.setRepresentation(mode);
+        },
+        .set_background_preset => |preset| {
+            vk.display.setBackgroundPreset(preset);
+        },
+        .set_point_size => |px| {
+            vk.display.setPointSize(px);
+        },
+        .set_line_width => |px| {
+            vk.display.setLineWidth(px);
+        },
+        .set_theme => |theme| {
+            vk.display.setTheme(theme);
+        },
+        .set_active_scalar => |idx| {
+            const lm = &loader.layers;
+            const active = lm.active_layer_index;
+            if (active == 0 or active >= lm.layerCount()) {
+                vk.display.active_scalar_idx = idx;
+                if (lm.layerCount() > 0) {
+                    lm.setActiveScalar(0, idx) catch {};
+                    loader.invalidateGpuKey(io, lm.layers.items[0].id);
+                }
+                _ = ctrl.setActiveScalar(idx);
+            } else {
+                lm.setActiveScalar(active, idx) catch {};
+                loader.invalidateGpuKey(io, lm.layers.items[active].id);
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+        },
+        .set_time_axis => |id| {
+            // The worker calls `selectTimeAxis` for the new request.
+            _ = ctrl.setTimeAxis(id);
+        },
+        .scan_time_sources => {
+            const has_seq = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const present = loader.primarySeq() != null;
+                if (present) loader.scan_requested = true;
+                break :blk present;
+            };
+            if (has_seq) {
+                // Re-publishing the current axis bumps the epoch and wakes the worker.
+                _ = ctrl.setTimeAxis(ctrl.latestParams().time_axis_id);
+                text.toast("時間変数を検出中（全ステップを読み込みます）", .{});
+            } else {
+                text.toast("データ未読込", .{});
+            }
+        },
+        .folder_selected => {
+            // Destination folder picker result. When it was opened from the export
+            // modal, the overlay has already made it the modal's destination folder.
+        },
+        .save_snapshot => {
+            // ［画像保存］ opens the export modal with a still format preselected.
+            overlay.openExportModal(.still);
+        },
+        .export_video => {
+            // ［動画出力］ opens the export modal with an animation / video format.
+            overlay.openExportModal(.video);
+        },
+        .export_media => |req| {
+            // Not exported in this frame: the event loop first presents one frame
+            // showing 「書き出し中...」 (`exportProgressFlushInv`), then runs it.
+            if (overlay.exportModalPhase() != .exporting_progress) overlay.beginExportProgress();
+            host.pending_export = req;
+        },
+        .toggle_layer_panel => {
+            // The overlay has already flipped the panel; only a redraw is needed.
+        },
+        .layer_add_files => {
+            var res = showNativeDialog(io, gpa, .{ .kind = .open_file, .title = "レイヤーに追加するファイル" });
+            defer res.deinit(gpa);
+            host.blocked = true;
+            host.reset_drag = true;
+            switch (res) {
+                // Two or more files form one sequential layer.
+                .selected => |paths| addLayerPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths),
+                .cancelled => {},
+                .too_many => text.toast("{s}", .{too_many_files_toast}),
+                .unavailable => {
+                    overlay.openFilePicker();
+                    host.pending_layer_add = true;
+                },
+            }
+        },
+        .layer_add_folder => {
+            var res = showNativeDialog(io, gpa, .{ .kind = .choose_folder, .title = "レイヤーに追加するフォルダ" });
+            defer res.deinit(gpa);
+            host.blocked = true;
+            host.reset_drag = true;
+            switch (res) {
+                .selected => |paths| if (paths.len > 0) {
+                    addLayerPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths[0..1]);
+                },
+                // `.too_many` only comes from the multi-file open dialog.
+                .cancelled, .too_many => {},
+                .unavailable => {
+                    // The open-file picker's ［このフォルダを開く］ returns the folder as `load_path`.
+                    overlay.openFilePicker();
+                    host.pending_layer_add = true;
+                },
+            }
+        },
+        .layer_toggle_visible => |id| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(id) orelse return;
+            const visible = !lm.layers.items[index].visible;
+            lm.setVisible(index, visible) catch {};
+            if (!visible) loader.invalidateGpuKey(io, id);
+            if (index < vk.slotCount()) vk.setSlotVisible(index, visible) catch {};
+            syncLiveSlotAppearances(vk, lm);
+            host.catalog_dirty = true;
+            if (visible or ctrl.latestParams().slice.enabled) {
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+        },
+        .layer_set_active => |id| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(id) orelse return;
+            lm.setActive(index) catch {};
+            host.catalog_dirty = true;
+        },
+        .layer_set_representation => |r| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(r.id) orelse return;
+            lm.setRepresentation(index, r.mode) catch {};
+            const reupload = vk.setSlotRepresentation(index, r.mode) catch false;
+            if (reupload) {
+                lm.layers.items[index].uploaded_step = null;
+                loader.invalidateGpuKey(io, r.id);
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+        },
+        .layer_remove => |id| {
+            const index = loader.layers.findIndexById(id) orelse return;
+            removeStudioLayer(vk, loader, ctrl, host, text, has_dataset, index);
+        },
+        .undo_layer_change => {
+            // Only while the removal toast is still on screen (one step, `FR-015`).
+            if (!host.undoToastShown(text.shown())) return;
+            const cur_sc = ctrl.debugState().latest_req.slice;
+            const pos = loader.restoreLayer(&host.undo_stash, host.undo_index, host.undo_was_active, ctrl, cur_sc) catch |err| {
+                text.toast("元に戻せませんでした: {s}", .{@errorName(err)});
+                return;
+            };
+            host.dropUndo(loader.gpa);
+            // Slot index == layer index: the worker re-uploads every visible slot.
+            vk.ensureSlotCount(loader.layers.layerCount()) catch |err| {
+                text.toast("GPU転送失敗: {s}", .{@errorName(err)});
+                return;
+            };
+            host.slot0_key = null;
+            host.extra_plane = null;
+            host.catalog_dirty = true;
+            const restored_name = loader.layers.layers.items[pos].name;
+            if (pos == 0) {
+                // Layer 0 is the primary dataset again (`resetDatasetShape` cleared the scalar).
+                has_dataset.* = true;
+                vk.display.active_scalar_idx = null;
+                text.setLabel(restored_name);
+            }
+            text.toast("元に戻しました: {s}", .{restored_name});
+        },
+        .set_comparison_layout => |mode| {
+            loader.layers.comparison.layout = mode;
+        },
+        .set_color_scale_mode => |mode| {
+            loader.layers.comparison.color_scale = mode;
+            syncLiveSlotAppearances(vk, &loader.layers);
+        },
+        .toggle_compare_hud => {
+            loader.layers.comparison.show_compare_hud = !loader.layers.comparison.show_compare_hud;
+        },
+        .apply_common_scalar => {
+            const lm = &loader.layers;
+            if (lm.activeLayer()) |al| {
+                if (al.step_cache.mesh) |*m| {
+                    var spec_buf: [soa.ScalarFieldCatalog.max_name_len + 16]u8 = undefined;
+                    var spec_opt: ?[]const u8 = null;
+                    if (al.active_scalar_idx) |idx| {
+                        if (idx < m.scalar_fields.fields.items.len) {
+                            const f = m.scalar_fields.fields.items[idx];
+                            spec_opt = dataset_sequence.formatScalarId(&spec_buf, f) catch f.name;
+                        }
+                    }
+                    if (spec_opt) |spec| {
+                        loader.mutex.lockUncancelable(io);
+                        const updated = lm.applyCommonScalarBySpec(spec);
+                        if (lm.layerCount() > 0) {
+                            vk.display.active_scalar_idx = lm.layers.items[0].active_scalar_idx;
+                        }
+                        loader.gpu_keys.clearRetainingCapacity();
+                        loader.mutex.unlock(io);
+                        var next_p = ctrl.latestParams();
+                        if (lm.layerCount() > 0) next_p.active_scalar_idx = lm.layers.items[0].active_scalar_idx;
+                        _ = ctrl.userUpdateViewportParams(next_p);
+                        text.toast("共通変数を {d} レイヤーに適用: {s}", .{ updated, spec });
+                    } else {
+                        loader.mutex.lockUncancelable(io);
+                        for (lm.layers.items) |*l| {
+                            l.active_scalar_idx = null;
+                            l.uploaded_step = null;
+                        }
+                        loader.gpu_keys.clearRetainingCapacity();
+                        loader.mutex.unlock(io);
+                        vk.display.active_scalar_idx = null;
+                        _ = ctrl.setActiveScalar(null);
+                        text.toast("全レイヤーを既定スカラーへ戻しました", .{});
+                    }
+                }
+            }
+        },
+        .layers_auto_space_x => {
+            loader.layers.autoSpaceLayersX();
+            syncLiveSlotAppearances(vk, &loader.layers);
+            if (vk.unionVisibleBBox()) |ub| {
+                const aspect = studioHostFitAspect(host, &loader.layers);
+                cam.applyPresetAspect(ub, .isometric, aspect);
+                host.fit_aspect = aspect;
+            }
+            if (ctrl.latestParams().slice.enabled) {
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+        },
+        .layers_reset_offsets => {
+            loader.layers.resetLayerOffsets();
+            syncLiveSlotAppearances(vk, &loader.layers);
+            if (vk.unionVisibleBBox()) |ub| {
+                const aspect = studioHostFitAspect(host, &loader.layers);
+                cam.applyPresetAspect(ub, .isometric, aspect);
+                host.fit_aspect = aspect;
+            }
+            if (ctrl.latestParams().slice.enabled) {
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+        },
+        .layer_set_color_mode => |req_cm| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(req_cm.id) orelse return;
+            lm.setColorMode(index, req_cm.mode) catch {};
+            syncLiveSlotAppearances(vk, lm);
+        },
+        .layer_set_tint => |req_tint| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(req_tint.id) orelse return;
+            lm.setTintPaletteIndex(index, req_tint.palette_index) catch {};
+            // Choosing a swatch also selects solid tint mode, so the color shows at once.
+            lm.setColorMode(index, .solid_tint) catch {};
+            syncLiveSlotAppearances(vk, lm);
+        },
+        .layer_set_opacity => |req_op| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(req_op.id) orelse return;
+            lm.setOpacity(index, req_op.opacity) catch {};
+            syncLiveSlotAppearances(vk, lm);
+        },
+        .layer_nudge_offset_x => |req_nudge| {
+            const lm = &loader.layers;
+            const index = lm.findIndexById(req_nudge.id) orelse return;
+            const bbox = lm.layers.items[index].raw_bbox;
+            const span = if (bbox.isValid()) @max(bbox.diagonal() * 0.25, 0.1) else 0.5;
+            const delta = @as(f32, @floatFromInt(req_nudge.dir)) * span;
+            lm.nudgeOffsetX(index, delta) catch {};
+            syncLiveSlotAppearances(vk, lm);
+            if (ctrl.latestParams().slice.enabled) {
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+        },
+    }
+}
+
+/// Shows the export failure modal with `fmt`, or a toast if that runs out of memory.
+fn reportExportFailure(
+    overlay: *studio_overlay.StudioOverlay,
+    text: StudioText,
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    var buf: [160]u8 = undefined;
+    const len = formatToast(&buf, fmt, args);
+    overlay.finishExportFailed(buf[0..len]) catch text.toast(fmt, args);
+}
+
+/// What the event loop does after `exportFromStudioModal`. Whether the
+/// swapchain must be rebuilt is read from the `GuiProgressTarget` the
+/// presenter draws on (`needs_recreate`).
+const StudioExportExit = struct {
+    /// The window was asked to close during the export (`closeDeferredInv`).
+    close_requested: bool = false,
+};
+
+/// Export modal ［書き出し］: renders with the modal settings into the chosen
+/// folder and remembers the folder after success (`saveLastExportDir`). Runs
+/// only after a frame showing 「書き出し中...」 has been presented. Every exit
+/// leaves `exporting_progress`: the completion modal shows the full saved path
+/// (and any PNG-sequence fallback, or the vector SVG over-limit warning), and
+/// every failure shows the failure modal (a failed write as its
+/// `formatWriteFailure` sentence alone). Size, motion, and frame count come
+/// from `studio_overlay.resolveGuiExport`; `win_w` x `win_h` matters only for
+/// 「3D 表示の大きさ」 (the w and h of `studioSceneRect`), and
+/// the progress card stays at the swapchain size whatever the export size
+/// (`FR-005`, `EXP-017`).
+/// With two or more layers every visible layer is exported (`ExportConfig.layers`).
+/// While exporting, `presenter` redraws the progress card and takes window
+/// events (`contracts/export-progress.md` 2); after a successful export it
+/// draws 「total / total」, and after any export it drains the window once
+/// more. What the event loop must do afterwards is returned.
+/// The camera counts as never fitted (`fit_aspect = null`,
+/// `exportFromStudioModalFitted`).
+fn exportFromStudioModal(
+    vk: *VkContext,
+    presenter: *ProgressPresenter,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    req: studio_overlay.ExportRequest,
+    overlay: *studio_overlay.StudioOverlay,
+    ctrl: *StudioCtrl,
+    loader: *StudioLoader,
+    cam: *const camera.OrbitCamera,
+    text: StudioText,
+    win_w: u32,
+    win_h: u32,
+    ffmpeg_candidates: []const ffmpeg_locator.Candidate,
+) StudioExportExit {
+    return exportFromStudioModalFitted(vk, presenter, io, gpa, req, overlay, ctrl, loader, cam, null, text, win_w, win_h, ffmpeg_candidates);
+}
+
+/// `exportFromStudioModal` for a screen camera last fitted at `fit_aspect`
+/// (`StudioHost.fit_aspect`): the export's distance is multiplied by
+/// `studioExportFitFactor` (011 `T087`・`T090`, plan Design 1.1).
+fn exportFromStudioModalFitted(
+    vk: *VkContext,
+    presenter: *ProgressPresenter,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    req: studio_overlay.ExportRequest,
+    overlay: *studio_overlay.StudioOverlay,
+    ctrl: *StudioCtrl,
+    loader: *StudioLoader,
+    cam: *const camera.OrbitCamera,
+    fit_aspect: ?f32,
+    text: StudioText,
+    win_w: u32,
+    win_h: u32,
+    ffmpeg_candidates: []const ffmpeg_locator.Candidate,
+) StudioExportExit {
+    const format = req.settings.format;
+    const desired_path = video_exporter.buildOutputPathAlloc(gpa, req.dir, req.file_name, format) catch |err| {
+        reportExportFailure(overlay, text, "出力先のパスを作れません: {s}", .{@errorName(err)});
+        return .{};
+    };
+    defer gpa.free(desired_path);
+    // GUI exports never overwrite silently: an existing name gets `_001`.. (`FR-009`).
+    const output_path = video_exporter.resolveNonClobberPathAlloc(io, gpa, desired_path) catch |err| {
+        reportExportFailure(overlay, text, "出力先のファイル名を決められません: {s}", .{@errorName(err)});
+        return .{};
+    };
+    defer gpa.free(output_path);
+
+    loader.mutex.lockUncancelable(io);
+    defer loader.mutex.unlock(io);
+    const seq_ptr = loader.primarySeq() orelse {
+        reportExportFailure(overlay, text, "データが読み込まれていません", .{});
+        return .{};
+    };
+    const lm = &loader.layers;
+    const multi_layer = lm.layerCount() >= 2;
+
+    const pb = ctrl.playbackSnapshot();
+    const sc = ctrl.debugState().latest_req.slice;
+    // The shared timeline (`globalTotalSteps()` with two or more layers), the
+    // same count the modal shows.
+    const steps = if (multi_layer) lm.globalTotalSteps() else seq_ptr.stepCount();
+    // Decided once, under `loader.mutex` (`data-model.md` 1.3).
+    const plan = studio_overlay.resolveGuiExport(req.settings, steps, win_w, win_h);
+    const fps_u32: u32 = @intFromFloat(@round(std.math.clamp(pb.fps, 1.0, 120.0)));
+    // Filled by the export, from its writer thread too; read only after
+    // `exportMedia` returned, which joins that thread (`data-model.md` 3.2).
+    var failure: video_exporter.WriteFailure = .{};
+    const base_cfg = video_exporter.ExportConfig{
+        .width = plan.width,
+        .height = plan.height,
+        .fps = fps_u32,
+        .frame_count = plan.frame_count,
+        .mode = plan.mode,
+        // A slice sweep draws the slice during the export even when it is OFF
+        // on the screen; the screen's slice itself is not changed.
+        .slice_enabled = sc.enabled,
+        .slice_axis = sc.axis,
+        .slice_pos = sc.normalized_pos,
+        .step = pb.current_step,
+        .show_hud = true,
+        // The latest selection, even if the worker has not rendered it yet.
+        .active_scalar_idx = pb.active_scalar_idx,
+        .time_axis_id = pb.time_axis_id,
+        .ffmpeg_candidates = ffmpeg_candidates,
+    };
+    var cfg = req.settings.applyTo(base_cfg);
+    // Use the layered comparison export path whenever multiple layers are present
+    // or the single layer uses non-default comparison appearance (opacity / tint / offset).
+    cfg.layers = if (multi_layer or hasCustomLayerComparison(lm)) lm else null;
+    cfg.progress = presenter.hook();
+    cfg.failure = &failure;
+    // The screen's distance carries k(fit_aspect); the export's size wants
+    // k(its aspect) (FR-032, plan Design 1.1).
+    var export_cam = cam.*;
+    export_cam.distance *= studioExportFitFactor(plan.width, plan.height, lm.comparison.layout == .side_by_side, lm.visibleLayerCount(), fit_aspect, cam.fov_y_rad);
+    const exported = video_exporter.exportMedia(
+        io,
+        gpa,
+        seq_ptr,
+        vk,
+        overlay,
+        output_path,
+        cfg,
+        export_cam,
+    );
+    // Success shows 「total / total」 before the completion modal (SC-008-1).
+    if (exported) |r| presenter.finish(r.frames_written) else |_| {}
+    // Clicks and keys still queued must not reach the result modal (`noStaleInputInv`).
+    const exit: StudioExportExit = .{ .close_requested = presenter.leave() };
+    var res = exported catch |err| {
+        var reason_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
+        if (video_exporter.formatWriteFailure(&reason_buf, err, &failure)) |reason| {
+            overlay.finishExportFailed(reason) catch text.toast("{s}", .{reason});
+        } else {
+            reportExportFailure(overlay, text, "書き出しに失敗しました: {s}", .{@errorName(err)});
+        }
+        return exit;
+    };
+    defer res.deinit(gpa);
+
+    if (overlay.exportStatePath()) |state_path| {
+        video_exporter.saveLastExportDir(io, state_path, video_exporter.exportDirOf(res.saved_full_path)) catch {};
+    }
+    // The completion modal carries the result; no banner or toast on top of it.
+    overlay.finishExportCompletedWithReason(res.saved_full_path, res.fallback_reason) catch {
+        text.toast("保存しました: {s}", .{res.saved_full_path});
+        return exit;
+    };
+    overlay.setExportResultFfmpeg(res.ffmpeg) catch |err|
+        std.log.warn("export: the completion modal has no ffmpeg line: {s}", .{@errorName(err)});
+    // Empty when within the limit, so no warning is left from an earlier export.
+    var warning_buf: [video_exporter.svg_over_limit_buf_len]u8 = undefined;
+    const warning = if (res.svg_over_limit) |info| video_exporter.formatSvgOverLimit(&warning_buf, info) else "";
+    overlay.setExportResultWarning(warning) catch |err|
+        std.log.warn("export: the completion modal has no SVG warning: {s}", .{@errorName(err)});
+    text.clearToast();
+    return exit;
+}
+
+/// Right-HUD fields that follow the focused layer (`FR-008`).
+const StudioHudFields = struct {
+    dataset_label: []const u8,
+    vertex_count: usize,
+    cell_count: usize,
+    step_time: f64,
+};
+
+/// HUD fields of the active row of `rows` when two or more layers are loaded,
+/// so focusing another layer updates them at once; `primary` (layer 0's label
+/// and the latest worker statistics) otherwise. `rows` names are copies, so the
+/// label stays valid for the whole event batch.
+fn activeLayerHudFields(
+    rows: []const studio_overlay.LayerRowView,
+    layer_count: usize,
+    primary: StudioHudFields,
+) StudioHudFields {
+    if (layer_count < 2) return primary;
+    for (rows) |row| {
+        if (!row.active) continue;
+        return .{
+            .dataset_label = row.name,
+            .vertex_count = row.stats.vertex_count,
+            .cell_count = row.stats.cell_count,
+            .step_time = row.stats.step_time,
+        };
+    }
+    return primary;
+}
+
+/// Colorbar range shown in the right HUD: follows `lm.comparison.color_scale`
+/// (`global_unified` across visible layers, or `per_layer` for the active layer).
+fn activeLayerScalarRange(vk: *const VkContext, lm: *const layer_manager.LayerManager) soa.ScalarRange {
+    if (lm.comparison.color_scale == .global_unified) {
+        if (lm.unifiedVisibleScalarRange()) |u| return layer_manager.safeScalarRange(u);
+    }
+    const i = lm.active_layer_index;
+    if (i < lm.layerCount() and i < vk.layer_slots.items.len) {
+        return vk.layer_slots.items[i].scalar_range;
+    }
+    return vk.primaryScalarRange();
+}
+
+/// Applies live `LayerAppearance` and effective scalar ranges from `lm` to all GPU slots
+/// (`layer_sync.qnt` live-appearance & `unifiedColorScaleInv` rules).
+fn syncLiveSlotAppearances(vk: *VkContext, lm: *const layer_manager.LayerManager) void {
+    const unified = if (lm.comparison.color_scale == .global_unified)
+        lm.unifiedVisibleScalarRange()
+    else
+        null;
+    const n = @min(lm.layerCount(), vk.slotCount());
+    for (0..n) |i| {
+        const layer = &lm.layers.items[i];
+        vk.setSlotAppearance(i, layer.appearance) catch {};
+        const eff: ?soa.ScalarRange = if (unified) |u|
+            layer_manager.safeScalarRange(u)
+        else
+            null;
+        vk.setSlotEffectiveScalarRange(i, eff) catch {};
+    }
+}
+
+fn hasCustomLayerComparison(lm: *const layer_manager.LayerManager) bool {
+    if (lm.comparison.layout != .overlay) return true;
+    for (lm.layers.items) |*l| {
+        const a = l.appearance;
+        if (a.isTranslucent() or a.color_mode != .scalar_colormap) return true;
+        if (@abs(a.offset[0]) > 1e-6 or @abs(a.offset[1]) > 1e-6 or @abs(a.offset[2]) > 1e-6) return true;
+    }
+    return false;
+}
+
+/// Coloring scalar shown in the variable card: the active extra layer's own
+/// choice, or the controller's (`primary_idx`) for layer 0.
+fn activeLayerScalarIdx(lm: *const layer_manager.LayerManager, primary_idx: ?usize) ?usize {
+    const i = lm.active_layer_index;
+    if (i > 0 and i < lm.layerCount()) return lm.layers.items[i].active_scalar_idx;
+    return primary_idx;
+}
+
+fn formatToast(buf: *[160]u8, comptime fmt: []const u8, args: anytype) usize {
+    const formatted = std.fmt.bufPrint(buf, fmt, args) catch |err| switch (err) {
+        error.NoSpaceLeft => return buf.len,
+    };
+    return formatted.len;
+}
+
+/// Decodes the first local filesystem path from an XDnD `text/uri-list` or `STRING` payload,
+/// stripping `file://` / `file://localhost` and percent-decoding `%XX` sequences.
+pub fn decodeFileUriAlloc(gpa: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    var line_it = std.mem.tokenizeAny(u8, raw, "\r\n");
+    var candidate: ?[]const u8 = null;
+    while (line_it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\x00");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        candidate = trimmed;
+        break;
+    }
+    const line = candidate orelse return null;
+
+    var path_part = line;
+    if (std.mem.startsWith(u8, path_part, "file://localhost/")) {
+        path_part = path_part["file://localhost".len..];
+    } else if (std.mem.startsWith(u8, path_part, "file:///")) {
+        path_part = path_part["file://".len..];
+    } else if (std.mem.startsWith(u8, path_part, "file://")) {
+        path_part = path_part["file://".len..];
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < path_part.len) {
+        if (path_part[i] == '%' and i + 2 < path_part.len) {
+            if (std.fmt.parseInt(u8, path_part[i + 1 .. i + 3], 16)) |byte| {
+                try out.append(gpa, byte);
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        try out.append(gpa, path_part[i]);
+        i += 1;
+    }
+    if (out.items.len == 0) {
+        out.deinit(gpa);
+        return null;
+    }
+    const owned = try out.toOwnedSlice(gpa);
+    return owned;
+}
+
+test "VkContext offscreen triangle cube render on llvmpipe with validation" {
+    const gpa = std.testing.allocator;
+    _ = &VkContext.runXcbWindow;
+    _ = &runStudioWindow;
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 160,
+        .height = 120,
+    });
+    defer ctx.deinit();
+
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(PushConstants));
+    try std.testing.expect(ctx.deviceName().len > 0);
+
+    var mesh = soa.SoaMesh.empty;
+    defer mesh.deinit(gpa);
+
+    // Unit cube [-1, 1]^3 with scalar values varying across vertices.
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = -1, .z = -1, .scalar = 0.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = -1, .z = -1, .scalar = 1.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = 1, .z = -1, .scalar = 2.0 });
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = 1, .z = -1, .scalar = 3.0 });
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = -1, .z = 1, .scalar = 4.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = -1, .z = 1, .scalar = 5.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = 1, .z = 1, .scalar = 6.0 });
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = 1, .z = 1, .scalar = 7.0 });
+    try mesh.appendCell(gpa, .hexahedron, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+
+    try ctx.uploadSoaMesh(gpa, &mesh);
+
+    const frame1 = try ctx.renderOffscreenFrame(gpa, .{});
+    defer gpa.free(frame1);
+    try std.testing.expectEqual(@as(usize, 160 * 120 * 4), frame1.len);
+    const lit1 = countNonBackgroundPixels(frame1);
+    try std.testing.expect(lit1 > 50);
+
+    const frame2 = try ctx.renderOffscreenFrame(gpa, .{
+        .camera = .{ .yaw_rad = 1.4, .pitch_rad = 0.7, .zoom = 1.2 },
+        .slice_plane = .{ 1.0, 0.0, 0.0, 0.0 },
+        .slice_enabled = true,
+    });
+    defer gpa.free(frame2);
+    const lit2 = countNonBackgroundPixels(frame2);
+    try std.testing.expect(lit2 > 20);
+    try std.testing.expect(!std.mem.eql(u8, frame1, frame2));
+
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "VkContext.writePpm returns the error under WriteFailed, so a PPM export names a full disk (009 SC-009-6, FR-009)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // `/dev/full` takes the open and fails every write with ENOSPC.
+    _ = std.Io.Dir.cwd().statFile(io, "/dev/full", .{}) catch return error.SkipZigTest;
+    const rgba: [64 * 64 * 4]u8 = @splat(0x80);
+    try std.testing.expectError(error.NoSpaceLeft, VkContext.writePpm(io, "/dev/full", &rgba, 64, 64));
+
+    // Through `exportMedia`: recorded, and turned into the FR-009 sentence.
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 64,
+        .height = 64,
+    });
+    defer ctx.deinit();
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, cube);
+    defer seq.deinit();
+    var failure: video_exporter.WriteFailure = .{};
+    const result = video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, "/dev/full", .{
+        .width = 64,
+        .height = 64,
+        .format = .ppm,
+        .failure = &failure,
+    }, null);
+    if (result) |r| {
+        var res = r;
+        res.deinit(gpa);
+        return error.TestExpectedError;
+    } else |err| {
+        var buf: [video_exporter.write_failure_buf_len]u8 = undefined;
+        const sentence = video_exporter.formatWriteFailure(&buf, err, &failure) orelse {
+            std.debug.print("no sentence for {t} (recorded={}, err_name={s})\n", .{ err, failure.recorded, failure.err_name });
+            return error.TestExpectedSentence;
+        };
+        try std.testing.expectEqualStrings("ディスクの空きが足りません: /dev/full（NoSpaceLeft）", sentence);
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "VkContext.uploadUiOverlay renders 2D HUD quad with R8_UNORM atlas and zero validation errors" {
+    const gpa = std.testing.allocator;
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer ctx.deinit();
+
+    var atlas = try glyph_atlas.GlyphAtlas.init(gpa, default_font_bytes, 256);
+    defer atlas.deinit();
+
+    // Solid white texel at (0.5/256, 0.5/256)
+    const white_uv: f32 = 0.5 / 256.0;
+    const verts = [_]studio_overlay.UiVertex{
+        .{ .pos_px = .{ 8, 8 }, .uv = .{ -1, -1 }, .color = .{ 0.2, 0.8, 0.9, 1.0 }, .params = .{ 24, 16, 4, 0.0 } },
+        .{ .pos_px = .{ 56, 8 }, .uv = .{ 1, -1 }, .color = .{ 0.2, 0.8, 0.9, 1.0 }, .params = .{ 24, 16, 4, 0.0 } },
+        .{ .pos_px = .{ 56, 40 }, .uv = .{ 1, 1 }, .color = .{ 0.2, 0.8, 0.9, 1.0 }, .params = .{ 24, 16, 4, 0.0 } },
+        .{ .pos_px = .{ 8, 8 }, .uv = .{ -1, -1 }, .color = .{ 0.2, 0.8, 0.9, 1.0 }, .params = .{ 24, 16, 4, 0.0 } },
+        .{ .pos_px = .{ 56, 40 }, .uv = .{ 1, 1 }, .color = .{ 0.2, 0.8, 0.9, 1.0 }, .params = .{ 24, 16, 4, 0.0 } },
+        .{ .pos_px = .{ 8, 40 }, .uv = .{ -1, 1 }, .color = .{ 0.2, 0.8, 0.9, 1.0 }, .params = .{ 24, 16, 4, 0.0 } },
+        .{ .pos_px = .{ 70, 10 }, .uv = .{ white_uv, white_uv }, .color = .{ 1.0, 1.0, 1.0, 1.0 }, .params = .{ 0, 0, 0, 1.0 } },
+        .{ .pos_px = .{ 90, 10 }, .uv = .{ white_uv, white_uv }, .color = .{ 1.0, 1.0, 1.0, 1.0 }, .params = .{ 0, 0, 0, 1.0 } },
+        .{ .pos_px = .{ 90, 30 }, .uv = .{ white_uv, white_uv }, .color = .{ 1.0, 1.0, 1.0, 1.0 }, .params = .{ 0, 0, 0, 1.0 } },
+    };
+
+    try ctx.uploadUiOverlay(&atlas, &verts);
+    try std.testing.expect(!atlas.dirty);
+
+    const frame = try ctx.renderOffscreenFrame(gpa, .{});
+    defer gpa.free(frame);
+    try std.testing.expect(countNonBackgroundPixels(frame) > 100);
+
+    try ctx.uploadUiOverlay(null, &.{});
+    const cleared = try ctx.renderOffscreenFrame(gpa, .{});
+    defer gpa.free(cleared);
+    try std.testing.expectEqual(@as(usize, 0), countNonBackgroundPixels(cleared));
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "pendingExportStep runs the export only after the progress card was presented" {
+    // `layer_sync.qnt` `exportProgressFlushInv`.
+    try std.testing.expectEqual(PendingExportStep.wait, pendingExportStep(.exporting_progress, false, false));
+    try std.testing.expectEqual(PendingExportStep.wait, pendingExportStep(.exporting_progress, false, true));
+    try std.testing.expectEqual(PendingExportStep.wait, pendingExportStep(.exporting_progress, true, false));
+    try std.testing.expectEqual(PendingExportStep.run, pendingExportStep(.exporting_progress, true, true));
+    // Left the progress phase without exporting: the request is dropped, never run.
+    try std.testing.expectEqual(PendingExportStep.drop, pendingExportStep(.closed, true, true));
+    try std.testing.expectEqual(PendingExportStep.drop, pendingExportStep(.configuring, false, true));
+    try std.testing.expectEqual(PendingExportStep.drop, pendingExportStep(.completed, true, true));
+    try std.testing.expectEqual(PendingExportStep.drop, pendingExportStep(.failed, true, true));
+}
+
+test "progressRedrawDue redraws at most every 1/30 s and never on a clock that went back (FR-004)" {
+    try std.testing.expectEqual(@as(i128, 33_333_334), min_redraw_interval_ns);
+    // Nothing drawn yet: due at any time.
+    try std.testing.expect(progressRedrawDue(null, 0));
+    try std.testing.expect(progressRedrawDue(null, -5));
+    const last: i128 = 1_000_000_000;
+    try std.testing.expect(!progressRedrawDue(last, last));
+    try std.testing.expect(!progressRedrawDue(last, last + 33_333_333));
+    try std.testing.expect(progressRedrawDue(last, last + 33_333_334));
+    try std.testing.expect(progressRedrawDue(last, last + 500_000_000));
+    // The clock went backwards.
+    try std.testing.expect(!progressRedrawDue(last, last - 1));
+    try std.testing.expect(!progressRedrawDue(last, last - 33_333_334));
+}
+
+test "exportEventAction keeps only close and resize during an export (contracts/export-progress.md 3)" {
+    const Case = struct { ev: window.InputEvent, want: ExportEventAction };
+    const cases = [_]Case{
+        .{ .ev = .{ .pointer_move = .{ .x = 1, .y = 2 } }, .want = .discard },
+        .{ .ev = .{ .pointer_down = .{ .x = 1, .y = 2, .button = .left } }, .want = .discard },
+        .{ .ev = .{ .pointer_up = .{ .x = 1, .y = 2, .button = .left } }, .want = .discard },
+        .{ .ev = .{ .wheel = .{ .delta_y = 1 } }, .want = .discard },
+        .{ .ev = .{ .file_drop = .{ .path = "a.vtk" } }, .want = .discard },
+        .{ .ev = .{ .file_drop_batch = .{ .paths = &.{ "a.vtk", "b.vtk" } } }, .want = .discard },
+        .{ .ev = .{ .resize = .{ .w = 640, .h = 480 } }, .want = .resize },
+        .{ .ev = .close_requested, .want = .remember_close },
+        .{ .ev = .{ .key_down = .{ .key = .escape } }, .want = .discard },
+        .{ .ev = .{ .key_up = .{ .key = .enter } }, .want = .discard },
+    };
+    // Every `InputEvent` variant is listed once.
+    try std.testing.expectEqual(@typeInfo(window.InputEvent).@"union".field_names.len, cases.len);
+    var seen = std.EnumSet(std.meta.Tag(window.InputEvent)).empty;
+    for (cases) |case| {
+        seen.insert(std.meta.activeTag(case.ev));
+        try std.testing.expectEqual(case.want, exportEventAction(case.ev));
+    }
+    try std.testing.expectEqual(cases.len, seen.count());
+}
+
+test "IoProgressClock reads the awake clock and sleep_ns waits" {
+    var real: IoProgressClock = .{ .io = std.testing.io };
+    const clk = real.clock();
+    const t0 = clk.now_ns(clk.ctx);
+    clk.sleep_ns(clk.ctx, 2_000_000);
+    const t1 = clk.now_ns(clk.ctx);
+    try std.testing.expect(t1 >= t0 + 2_000_000);
+}
+
+/// Test `ProgressClock`: every `now_ns` read moves the time by `step_ns`;
+/// `sleep_ns` moves it by the requested amount without waiting.
+const TestProgressClock = struct {
+    now: i128 = 1_000_000_000,
+    step_ns: i128,
+    sleeps: u32 = 0,
+    /// Sum of every `sleep_ns` request.
+    slept_ns: u64 = 0,
+
+    fn clock(self: *TestProgressClock) ProgressClock {
+        return .{ .ctx = self, .now_ns = nowNs, .sleep_ns = sleepNs };
+    }
+
+    fn nowNs(ctx: *anyopaque) i128 {
+        const self: *TestProgressClock = @ptrCast(@alignCast(ctx));
+        const t = self.now;
+        self.now += self.step_ns;
+        return t;
+    }
+
+    fn sleepNs(ctx: *anyopaque, ns: u64) void {
+        const self: *TestProgressClock = @ptrCast(@alignCast(ctx));
+        self.sleeps += 1;
+        self.slept_ns += ns;
+        self.now += ns;
+    }
+};
+
+/// Records what a `ProgressPresenter` draws, and replays scripted window
+/// events through `exportEventAction` (a test environment has no window).
+const TestProgressScreen = struct {
+    gpa: std.mem.Allocator,
+    clock: *TestProgressClock,
+    views: std.ArrayList(studio_overlay.ExportProgressView) = .empty,
+    /// Clock time of each draw.
+    times: std.ArrayList(i128) = .empty,
+    /// One batch of events per `drain` call; later calls get nothing.
+    event_batches: []const []const window.InputEvent = &.{},
+    drains: usize = 0,
+    discarded: usize = 0,
+    out_of_memory: bool = false,
+    /// `false`: every draw misses the screen, like a minimized window or
+    /// `error.OutOfDate` (`GuiProgressTarget.drawCard` clears `last_drawn`).
+    shown: bool = true,
+    /// The draw call with this number (1-based) fails, like a swapchain that
+    /// cannot be rebuilt: nothing is recorded and drawing stops.
+    fail_at_draw: ?usize = null,
+    draw_calls: usize = 0,
+    /// `d` per `drain` and `w` per recorded draw, in call order.
+    calls: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *TestProgressScreen) void {
+        self.views.deinit(self.gpa);
+        self.times.deinit(self.gpa);
+        self.calls.deinit(self.gpa);
+    }
+
+    fn presenter(self: *TestProgressScreen) ProgressPresenter {
+        return .{ .clock = self.clock.clock(), .draw = draw, .drain = drain, .ctx = self };
+    }
+
+    fn draw(p: *ProgressPresenter, view: studio_overlay.ExportProgressView) void {
+        const self: *TestProgressScreen = @ptrCast(@alignCast(p.ctx));
+        self.draw_calls += 1;
+        if (self.fail_at_draw == self.draw_calls) {
+            p.drawing_disabled = true;
+            p.last_drawn = null;
+            return;
+        }
+        if (!self.shown) p.last_drawn = null;
+        self.calls.append(self.gpa, 'w') catch {
+            self.out_of_memory = true;
+        };
+        self.views.append(self.gpa, view) catch {
+            self.out_of_memory = true;
+        };
+        self.times.append(self.gpa, self.clock.now) catch {
+            self.out_of_memory = true;
+        };
+    }
+
+    fn drain(p: *ProgressPresenter) ExportEventDrain {
+        const self: *TestProgressScreen = @ptrCast(@alignCast(p.ctx));
+        var out: ExportEventDrain = .{};
+        if (self.drains < self.event_batches.len) {
+            for (self.event_batches[self.drains]) |ev| {
+                if (!out.add(ev)) self.discarded += 1;
+            }
+        }
+        self.drains += 1;
+        self.calls.append(self.gpa, 'd') catch {
+            self.out_of_memory = true;
+        };
+        return out;
+    }
+};
+
+fn testProgress(done: u32, total: u32, stage: video_exporter.ExportStage) video_exporter.ExportProgress {
+    return .{ .frames_done = done, .frames_total = total, .stage = stage };
+}
+
+test "ProgressPresenter redraws at most every 1/30 s and ends on total / total (FR-004, SC-008-1)" {
+    const gpa = std.testing.allocator;
+    // 10 ms per clock read: a redraw is due on every 4th report.
+    var clk: TestProgressClock = .{ .step_ns = 10_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk };
+    defer screen.deinit();
+    var p = screen.presenter();
+    const hook = p.hook();
+
+    const total: u32 = 12;
+    hook.func(hook.ctx, testProgress(0, total, .frames));
+    var k: u32 = 1;
+    while (k < total) : (k += 1) hook.func(hook.ctx, testProgress(k, total, .frames));
+    try std.testing.expect(!screen.out_of_memory);
+    // The first report is drawn at once (nothing drawn yet).
+    try std.testing.expect(screen.views.items.len >= 2);
+    try std.testing.expectEqual(@as(u32, 0), screen.views.items[0].frames_done);
+    // Fewer draws than reports, never closer than 1/30 s.
+    try std.testing.expect(screen.views.items.len < total);
+    for (screen.times.items[1..], screen.times.items[0 .. screen.times.items.len - 1]) |t, prev| {
+        try std.testing.expect(t - prev >= min_redraw_interval_ns);
+    }
+    for (screen.views.items) |v| try std.testing.expectEqual(total, v.frames_total);
+
+    // The last report arrives too soon to be drawn; `finish` waits on the clock
+    // (no real sleep) and draws total / total once.
+    const draws_before = screen.views.items.len;
+    p.last_redraw_ns = clk.now;
+    hook.func(hook.ctx, testProgress(total, total, .finishing));
+    try std.testing.expectEqual(draws_before, screen.views.items.len);
+    p.finish(total);
+    try std.testing.expectEqual(@as(u32, 1), clk.sleeps);
+    try std.testing.expectEqual(draws_before + 1, screen.views.items.len);
+    const last = screen.views.items[screen.views.items.len - 1];
+    try std.testing.expectEqual(total, last.frames_done);
+    try std.testing.expectEqual(video_exporter.ExportStage.finishing, last.stage);
+
+    // Already drawn: `finish` neither waits nor draws again.
+    p.finish(total);
+    try std.testing.expectEqual(@as(u32, 1), clk.sleeps);
+    try std.testing.expectEqual(draws_before + 1, screen.views.items.len);
+}
+
+test "ProgressPresenter drops input, remembers close, and drains once more on leave (noStaleInputInv, closeDeferredInv)" {
+    const gpa = std.testing.allocator;
+    var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+    const batches = [_][]const window.InputEvent{
+        &.{
+            .{ .pointer_down = .{ .x = 10, .y = 10, .button = .left } },
+            .{ .key_down = .{ .key = .escape } },
+            .{ .wheel = .{ .delta_y = 1 } },
+            .{ .file_drop = .{ .path = "late.vtk" } },
+            .close_requested,
+        },
+        &.{.{ .resize = .{ .w = 800, .h = 600 } }},
+        // Still in the OS queue when the export returns.
+        &.{
+            .{ .pointer_up = .{ .x = 10, .y = 10, .button = .left } },
+            .{ .key_up = .{ .key = .escape } },
+        },
+    };
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk, .event_batches = &batches };
+    defer screen.deinit();
+    var p = screen.presenter();
+    const hook = p.hook();
+
+    hook.func(hook.ctx, testProgress(0, 2, .frames));
+    try std.testing.expect(p.close_requested);
+    hook.func(hook.ctx, testProgress(1, 2, .frames));
+    try std.testing.expectEqual(@as(usize, 2), screen.drains);
+    // The export goes on after the close request.
+    hook.func(hook.ctx, testProgress(2, 2, .finishing));
+    try std.testing.expect(p.leave());
+    try std.testing.expectEqual(@as(usize, 4), screen.drains);
+    // Clicks, keys, wheel, and drops were all dropped, including the late ones.
+    try std.testing.expectEqual(@as(usize, 6), screen.discarded);
+}
+
+test "ExportEventDrain.add folds every event the way exportEventAction says" {
+    var out: ExportEventDrain = .{};
+    try std.testing.expect(!out.add(.{ .pointer_down = .{ .x = 1, .y = 2, .button = .left } }));
+    try std.testing.expect(!out.add(.{ .key_down = .{ .key = .escape } }));
+    try std.testing.expect(!out.close_requested and !out.resized);
+    try std.testing.expect(out.add(.{ .resize = .{ .w = 640, .h = 480 } }));
+    try std.testing.expect(out.resized and !out.close_requested);
+    try std.testing.expect(out.add(.close_requested));
+    try std.testing.expect(out.close_requested);
+}
+
+test "ProgressPresenter after drawing is disabled: keeps draining, stops drawing, finish returns at once" {
+    const gpa = std.testing.allocator;
+    var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+    const batches = [_][]const window.InputEvent{
+        &.{},
+        &.{.close_requested},
+    };
+    // The 3rd draw fails (the swapchain cannot be rebuilt).
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk, .event_batches = &batches, .fail_at_draw = 3 };
+    defer screen.deinit();
+    var p = screen.presenter();
+    const hook = p.hook();
+
+    const total: u32 = 6;
+    var k: u32 = 0;
+    while (k < total) : (k += 1) hook.func(hook.ctx, testProgress(k, total, .frames));
+    hook.func(hook.ctx, testProgress(total, total, .finishing));
+    try std.testing.expect(!screen.out_of_memory);
+    try std.testing.expect(p.drawing_disabled);
+    // Two cards reached the screen; every report still drained the window.
+    try std.testing.expectEqual(@as(usize, 2), screen.views.items.len);
+    try std.testing.expectEqual(@as(usize, 3), screen.draw_calls);
+    try std.testing.expectEqual(@as(usize, total + 1), screen.drains);
+    // `finish` neither waits nor draws.
+    p.finish(total);
+    try std.testing.expectEqual(@as(u32, 0), clk.sleeps);
+    try std.testing.expectEqual(@as(usize, 3), screen.draw_calls);
+    // The close requested before drawing stopped is still returned.
+    try std.testing.expect(p.leave());
+    try std.testing.expectEqual(@as(usize, total + 2), screen.drains);
+}
+
+test "ProgressPresenter.finish draws total / total again when the last redraw missed the screen (contract 2.5)" {
+    const gpa = std.testing.allocator;
+    var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk };
+    defer screen.deinit();
+    var p = screen.presenter();
+    const hook = p.hook();
+
+    const total: u32 = 4;
+    var k: u32 = 0;
+    while (k < total) : (k += 1) hook.func(hook.ctx, testProgress(k, total, .frames));
+    // The 「total / total」 redraw misses the screen (resize, `error.OutOfDate`).
+    screen.shown = false;
+    hook.func(hook.ctx, testProgress(total, total, .finishing));
+    try std.testing.expect(p.last_drawn == null);
+    const draws_before = screen.views.items.len;
+    // The window is back: `finish` waits out the interval and draws once more.
+    screen.shown = true;
+    p.last_redraw_ns = clk.now;
+    p.finish(total);
+    try std.testing.expectEqual(@as(u32, 1), clk.sleeps);
+    try std.testing.expectEqual(draws_before + 1, screen.views.items.len);
+    const last = screen.views.items[screen.views.items.len - 1];
+    try std.testing.expectEqual(total, last.frames_done);
+    try std.testing.expectEqual(video_exporter.ExportStage.finishing, last.stage);
+    try std.testing.expect(p.last_drawn != null);
+}
+
+test "ProgressPresenter.finish while minimized waits at most 1/30 s and tries one draw" {
+    const gpa = std.testing.allocator;
+    var clk: TestProgressClock = .{ .step_ns = 1_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk, .shown = false };
+    defer screen.deinit();
+    var p = screen.presenter();
+    const hook = p.hook();
+
+    const total: u32 = 3;
+    var k: u32 = 0;
+    while (k <= total) : (k += 1) hook.func(hook.ctx, testProgress(k, total, if (k == total) .finishing else .frames));
+    const tries_before = screen.views.items.len;
+    p.finish(total);
+    try std.testing.expectEqual(@as(u32, 1), clk.sleeps);
+    try std.testing.expect(clk.slept_ns > 0);
+    try std.testing.expect(clk.slept_ns <= @as(u64, @intCast(min_redraw_interval_ns)));
+    try std.testing.expectEqual(tries_before + 1, screen.views.items.len);
+    try std.testing.expect(p.last_drawn == null);
+}
+
+test "applyUiScaleChange switches the glyph atlas side only when the clamped scale changes (FR-007, T033)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, ui_scale.atlasDim(1.0));
+    defer overlay.deinit();
+    const atlas = overlay.atlasPtr();
+    var cur: f32 = 1.0;
+
+    try std.testing.expect(!applyUiScaleChange(&overlay, &cur, 1.0));
+    // Below the range: clamped to 1.0, nothing changes.
+    try std.testing.expect(!applyUiScaleChange(&overlay, &cur, 0.5));
+    try std.testing.expectEqual(@as(u32, 1024), atlas.width);
+
+    const gen = atlas.generation;
+    try std.testing.expect(applyUiScaleChange(&overlay, &cur, 2.5));
+    try std.testing.expectEqual(@as(f32, 2.5), cur);
+    try std.testing.expectEqual(@as(u32, 2048), atlas.width);
+    try std.testing.expectEqual(@as(u32, 2048), atlas.height);
+    try std.testing.expectEqual(gen + 1, atlas.generation);
+
+    try std.testing.expect(!applyUiScaleChange(&overlay, &cur, 2.5));
+    try std.testing.expectEqual(gen + 1, atlas.generation);
+
+    try std.testing.expect(applyUiScaleChange(&overlay, &cur, 1.5));
+    try std.testing.expectEqual(@as(f32, 1.5), cur);
+    try std.testing.expectEqual(@as(u32, 1024), atlas.width);
+    try std.testing.expectEqual(gen + 2, atlas.generation);
+
+    // NaN becomes 1.0: a new scale, but the side stays 1024.
+    try std.testing.expect(applyUiScaleChange(&overlay, &cur, std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 1.0), cur);
+    try std.testing.expectEqual(@as(u32, 1024), atlas.width);
+    try std.testing.expectEqual(gen + 2, atlas.generation);
+}
+
+test "exportFromStudioModal: finish on success only, leave after every export, close request returned (T021, closeDeferredInv)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try testWriteTriangleVtk(io, tmp.dir, "a.vtk", 0.0, "pressure");
+    // Step 2 of the failing series cannot be read, so its frame fails to render.
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.vtk", .data = "not a vtk file\n" });
+    const a_path = try std.fs.path.join(gpa, &.{ root, "a.vtk" });
+    defer gpa.free(a_path);
+    const broken_path = try std.fs.path.join(gpa, &.{ root, "broken.vtk" });
+    defer gpa.free(broken_path);
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 64,
+        .height = 64,
+    });
+    defer ctx.deinit();
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    var label_buf: [256]u8 = undefined;
+    var label_len: usize = 0;
+    var toast_buf: [160]u8 = undefined;
+    var toast_len: usize = 0;
+    var toast_remaining_ns: i96 = 0;
+    const text: StudioText = .{
+        .label_buf = &label_buf,
+        .label_len = &label_len,
+        .toast_buf = &toast_buf,
+        .toast_len = &toast_len,
+        .toast_remaining_ns = &toast_remaining_ns,
+    };
+    const cam: camera.OrbitCamera = .{};
+    // A PNG sequence never starts ffmpeg; the list only has to be valid.
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    const Case = struct {
+        paths: []const []const u8,
+        file_name: []const u8,
+        /// Frames of the export: one step is a 60-frame turntable.
+        total: u32,
+        ok: bool,
+        batches: []const []const window.InputEvent,
+    };
+    const close_first = [_][]const window.InputEvent{&.{.close_requested}};
+    const cases = [_]Case{
+        .{ .paths = &.{a_path}, .file_name = "ok", .total = 60, .ok = true, .batches = &close_first },
+        .{ .paths = &.{ a_path, broken_path }, .file_name = "broken", .total = 2, .ok = false, .batches = &.{} },
+    };
+    for (cases) |case| {
+        const total = case.total;
+        var loader = StudioLoader{ .io = io, .gpa = gpa };
+        defer loader.deinit();
+        var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+        defer ctrl.deinit();
+        try loader.loadDatasetPaths(case.paths, &ctrl, ctrl.debugState().latest_req.slice);
+
+        // 40 ms per clock read: every report is drawn, so each one ends in a draw.
+        var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+        var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk, .event_batches = case.batches };
+        defer screen.deinit();
+        var p = screen.presenter();
+
+        overlay.beginExportProgress();
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(.png_sequence);
+        const exit = exportFromStudioModal(&ctx, &p, io, gpa, .{ .settings = settings, .dir = root, .file_name = case.file_name }, &overlay, &ctrl, &loader, &cam, text, 64, 64, &unused_ffmpeg);
+        try std.testing.expect(!screen.out_of_memory);
+        if (overlay.exportModalPhase() != (if (case.ok) studio_overlay.ExportModalPhase.completed else .failed))
+            std.debug.print("export {s} ended {t}: {s}\n", .{ case.file_name, overlay.exportModalPhase(), overlay.export_result_text.items });
+        try std.testing.expectEqual(case.batches.len > 0, exit.close_requested);
+        try std.testing.expectEqual(
+            if (case.ok) studio_overlay.ExportModalPhase.completed else .failed,
+            overlay.exportModalPhase(),
+        );
+        // `leave` drains once more after the export: the calls end in a drain.
+        const calls = screen.calls.items;
+        try std.testing.expect(calls.len >= 2);
+        try std.testing.expectEqual(@as(u8, 'd'), calls[calls.len - 1]);
+        try std.testing.expectEqual(@as(u8, 'w'), calls[calls.len - 2]);
+        var drew_total = false;
+        for (screen.views.items) |v| {
+            try std.testing.expectEqual(total, v.frames_total);
+            if (v.frames_done == total) drew_total = true;
+        }
+        // 「total / total」 on success only.
+        try std.testing.expectEqual(case.ok, drew_total);
+        if (case.ok) {
+            const last = screen.views.items[screen.views.items.len - 1];
+            try std.testing.expectEqual(total, last.frames_done);
+            try std.testing.expectEqual(video_exporter.ExportStage.finishing, last.stage);
+        }
+        try std.testing.expectEqual(@as(usize, 0), toast_len);
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+/// Studio state for the 009 GUI export tests, set up in place: a renderer
+/// whose offscreen target starts at 64 x 64, an overlay, a loader with
+/// `paths` loaded, a controller, and the toast fields `StudioText` needs.
+const GuiExportTestEnv = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    ctx: VkContext,
+    overlay: studio_overlay.StudioOverlay,
+    loader: StudioLoader,
+    ctrl: StudioCtrl,
+    cam: camera.OrbitCamera = .{},
+    label_buf: [256]u8 = undefined,
+    label_len: usize = 0,
+    toast_buf: [160]u8 = undefined,
+    toast_len: usize = 0,
+    toast_remaining_ns: i96 = 0,
+
+    fn init(self: *GuiExportTestEnv, io: std.Io, gpa: std.mem.Allocator, paths: []const []const u8) !void {
+        self.* = .{
+            .io = io,
+            .gpa = gpa,
+            .ctx = undefined,
+            .overlay = undefined,
+            .loader = .{ .io = io, .gpa = gpa },
+            .ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn),
+        };
+        errdefer self.ctrl.deinit();
+        errdefer self.loader.deinit();
+        self.ctx = try VkContext.init(gpa, .{
+            .enable_validation = true,
+            .require_validation = true,
+            .prefer_software = true,
+            .width = 64,
+            .height = 64,
+        });
+        errdefer self.ctx.deinit();
+        self.overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+        errdefer self.overlay.deinit();
+        try self.loader.loadDatasetPaths(paths, &self.ctrl, self.ctrl.debugState().latest_req.slice);
+    }
+
+    fn deinit(self: *GuiExportTestEnv) void {
+        self.ctrl.deinit();
+        self.loader.deinit();
+        self.overlay.deinit();
+        self.ctx.deinit();
+    }
+
+    fn text(self: *GuiExportTestEnv) StudioText {
+        return .{
+            .label_buf = &self.label_buf,
+            .label_len = &self.label_len,
+            .toast_buf = &self.toast_buf,
+            .toast_len = &self.toast_len,
+            .toast_remaining_ns = &self.toast_remaining_ns,
+        };
+    }
+
+    /// Presses ［書き出し］ with `settings` for `dir` / `file_name` on a
+    /// `win_w` x `win_h` swapchain, the way the event loop does.
+    fn exportWith(
+        self: *GuiExportTestEnv,
+        p: *ProgressPresenter,
+        settings: studio_overlay.ExportSettings,
+        dir: []const u8,
+        file_name: []const u8,
+        win_w: u32,
+        win_h: u32,
+        ffmpeg: []const ffmpeg_locator.Candidate,
+    ) void {
+        self.overlay.beginExportProgress();
+        _ = exportFromStudioModal(&self.ctx, p, self.io, self.gpa, .{ .settings = settings, .dir = dir, .file_name = file_name }, &self.overlay, &self.ctrl, &self.loader, &self.cam, self.text(), win_w, win_h, ffmpeg);
+    }
+
+    /// `exportWith` and a presenter that records nothing.
+    fn exportGui(
+        self: *GuiExportTestEnv,
+        settings: studio_overlay.ExportSettings,
+        dir: []const u8,
+        file_name: []const u8,
+        win_w: u32,
+        win_h: u32,
+        ffmpeg: []const ffmpeg_locator.Candidate,
+    ) void {
+        var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+        var screen: TestProgressScreen = .{ .gpa = self.gpa, .clock = &clk };
+        defer screen.deinit();
+        var p = screen.presenter();
+        self.exportWith(&p, settings, dir, file_name, win_w, win_h, ffmpeg);
+    }
+
+    /// Saved path of the completion modal; a failure is printed and fails the test.
+    fn expectCompleted(self: *GuiExportTestEnv, what: []const u8) ![]const u8 {
+        if (self.overlay.exportModalPhase() != .completed) {
+            std.debug.print("{s}: export ended {t}: {s}\n", .{ what, self.overlay.exportModalPhase(), self.overlay.export_result_text.items });
+            return error.TestExpectedCompletedExport;
+        }
+        return self.overlay.export_result_text.items;
+    }
+};
+
+/// Writes step `k` of a 3D test series: a hexahedron moved by `0.25 * k`
+/// along z with its scalars shifted, so every step draws differently.
+fn testWriteGuiCubeStep(io: std.Io, gpa: std.mem.Allocator, path: []const u8, k: u32) !void {
+    const corners = [8][3]f32{
+        .{ -1, -1, -1 }, .{ 1, -1, -1 }, .{ 1, 1, -1 }, .{ -1, 1, -1 },
+        .{ -1, -1, 1 },  .{ 1, -1, 1 },  .{ 1, 1, 1 },  .{ -1, 1, 1 },
+    };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("# vtk DataFile Version 3.0\n009 GUI cube\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 8 float\n");
+    const dz = 0.25 * @as(f32, @floatFromInt(k));
+    for (corners) |corner| try w.print("{d} {d} {d}\n", .{ corner[0], corner[1], corner[2] + dz });
+    try w.writeAll("CELLS 1 9\n8 0 1 2 3 4 5 6 7\nCELL_TYPES 1\n12\nPOINT_DATA 8\nSCALARS val float 1\nLOOKUP_TABLE default\n");
+    for (0..8) |i| try w.print("{d}\n", .{i + 3 * k});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+}
+
+/// Writes `count` cube steps `<dir>/step_NN.vtk` and returns their paths (owned).
+fn testWriteGuiCubeSeries(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, count: u32) ![][]u8 {
+    const paths = try gpa.alloc([]u8, count);
+    var made: usize = 0;
+    errdefer {
+        for (paths[0..made]) |p| gpa.free(p);
+        gpa.free(paths);
+    }
+    for (paths, 0..) |*p, k| {
+        p.* = try std.fmt.allocPrint(gpa, "{s}/step_{d:0>2}.vtk", .{ dir, k });
+        made += 1;
+        try testWriteGuiCubeStep(io, gpa, p.*, @intCast(k));
+    }
+    return paths;
+}
+
+fn testFreePaths(gpa: std.mem.Allocator, paths: [][]u8) void {
+    for (paths) |p| gpa.free(p);
+    gpa.free(paths);
+}
+
+/// Side of the SC-009-8 grid in cells: `2 * 120 * 120 = 28,800` triangles,
+/// above the 25,000 SVG primitive limit of one image.
+const test_gui_grid_cells: u32 = 120;
+
+/// Writes a flat `test_gui_grid_cells` x `test_gui_grid_cells` triangle grid colored by x.
+fn testWriteGuiTriangleGrid(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+    const n = test_gui_grid_cells;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.print("# vtk DataFile Version 3.0\n009 GUI grid\nASCII\nDATASET POLYDATA\nPOINTS {d} float\n", .{(n + 1) * (n + 1)});
+    for (0..n + 1) |j| {
+        for (0..n + 1) |i| {
+            const x = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n)) * 2.0 - 1.0;
+            const y = @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(n)) * 2.0 - 1.0;
+            try w.print("{d} {d} 0\n", .{ x, y });
+        }
+    }
+    const tris = 2 * n * n;
+    try w.print("POLYGONS {d} {d}\n", .{ tris, tris * 4 });
+    for (0..n) |j| {
+        for (0..n) |i| {
+            const v0 = j * (n + 1) + i;
+            const v1 = v0 + 1;
+            const v2 = v0 + n + 1;
+            const v3 = v2 + 1;
+            try w.print("3 {d} {d} {d}\n3 {d} {d} {d}\n", .{ v0, v1, v3, v0, v3, v2 });
+        }
+    }
+    try w.print("POINT_DATA {d}\nSCALARS val float 1\nLOOKUP_TABLE default\n", .{(n + 1) * (n + 1)});
+    for (0..n + 1) |_| {
+        for (0..n + 1) |i| try w.print("{d}\n", .{i});
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+}
+
+/// Bytes of frame `idx` of a `total_frames`-frame PNG sequence in `dir` (owned).
+fn testReadFrameAlloc(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, total_frames: u32, idx: u32) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try video_exporter.sequenceFramePath(&buf, dir, total_frames, idx);
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
+}
+
+/// Frame `idx` of a `total_frames`-frame PNG sequence exists in `dir`.
+fn testFrameExists(io: std.Io, dir: []const u8, total_frames: u32, idx: u32) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = video_exporter.sequenceFramePath(&buf, dir, total_frames, idx) catch return false;
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+/// `gui_dir` holds exactly `frames` PNG frames, each with the same bytes as
+/// the frame of the same number in `cli_dir`.
+fn testExpectSameFrames(io: std.Io, gpa: std.mem.Allocator, what: []const u8, gui_dir: []const u8, cli_dir: []const u8, frames: u32) !void {
+    var i: u32 = 0;
+    while (i < frames) : (i += 1) {
+        const a = testReadFrameAlloc(io, gpa, gui_dir, frames, i) catch |err| {
+            std.debug.print("{s}: GUI frame {d} of {d}: {t}\n", .{ what, i, frames, err });
+            return err;
+        };
+        defer gpa.free(a);
+        const b = try testReadFrameAlloc(io, gpa, cli_dir, frames, i);
+        defer gpa.free(b);
+        if (!std.mem.eql(u8, a, b)) {
+            std.debug.print("{s}: frame {d} differs from the direct exportMedia\n", .{ what, i });
+            return error.TestExpectedSameFrames;
+        }
+    }
+    if (testFrameExists(io, gui_dir, frames, frames)) {
+        std.debug.print("{s}: more than {d} frames\n", .{ what, frames });
+        return error.TestUnexpectedFrameCount;
+    }
+}
+
+/// Frames `a` and `b` of the `frames`-frame sequence in `dir` differ (the
+/// camera or the slice moved).
+fn testExpectFramesDiffer(io: std.Io, gpa: std.mem.Allocator, what: []const u8, dir: []const u8, frames: u32, a: u32, b: u32) !void {
+    const fa = try testReadFrameAlloc(io, gpa, dir, frames, a);
+    defer gpa.free(fa);
+    const fb = try testReadFrameAlloc(io, gpa, dir, frames, b);
+    defer gpa.free(fb);
+    if (std.mem.eql(u8, fa, fb)) {
+        std.debug.print("{s}: frames {d} and {d} are the same\n", .{ what, a, b });
+        return error.TestExpectedDifferentFrames;
+    }
+}
+
+/// Width and height from the IHDR chunk of the PNG at `path`.
+fn testPngSize(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![2]u32 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024 * 1024));
+    defer gpa.free(bytes);
+    if (bytes.len < 24 or !std.mem.eql(u8, bytes[12..16], "IHDR")) return error.TestBadPng;
+    return .{ std.mem.readInt(u32, bytes[16..20], .big), std.mem.readInt(u32, bytes[20..24], .big) };
+}
+
+/// `width` and `height` attributes of the `<svg` element of the file at `path`.
+fn testSvgSize(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![2]u32 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 * 1024 * 1024));
+    defer gpa.free(bytes);
+    const svg_at = std.mem.indexOf(u8, bytes, "<svg ") orelse return error.TestBadSvg;
+    const head_end = std.mem.indexOfScalarPos(u8, bytes, svg_at, '>') orelse return error.TestBadSvg;
+    const head = bytes[svg_at..head_end];
+    var out: [2]u32 = undefined;
+    for ([_][]const u8{ " width=\"", " height=\"" }, 0..) |key, i| {
+        const at = (std.mem.indexOf(u8, head, key) orelse return error.TestBadSvg) + key.len;
+        const end = std.mem.indexOfScalarPos(u8, head, at, '"') orelse return error.TestBadSvg;
+        out[i] = try std.fmt.parseInt(u32, head[at..end], 10);
+    }
+    return out;
+}
+
+/// Fake ffmpeg body that keeps its arguments in `<output>.args`, drops the
+/// frames, and writes a one-byte output file.
+const test_ffmpeg_keep_args = "echo \"$*\" > \"$out.args\"\ncat > /dev/null\nprintf x > \"$out\"";
+
+/// Arguments the fake ffmpeg got for the video at `video_path` (owned).
+fn testReadFfmpegArgsAlloc(io: std.Io, gpa: std.mem.Allocator, video_path: []const u8) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}.args", .{video_path});
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024));
+}
+
+fn testExpectContains(what: []const u8, haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) == null) {
+        std.debug.print("{s}: \"{s}\" has no \"{s}\"\n", .{ what, haystack, needle });
+        return error.TestExpectedSubstring;
+    }
+}
+
+test "GUI export motion: time series, turntable, and slice sweep frames match a direct exportMedia (009 T011, SC-009-5, FR-008)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 10);
+    defer testFreePaths(gpa, steps);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+    // Current step 4; the screen's slice is OFF on the y axis.
+    _ = env.ctrl.setStep(4);
+    const screen_slice: StudioCtrl.SliceConfig = .{ .enabled = false, .axis = .y, .normalized_pos = 0.3 };
+    _ = env.ctrl.updateSlice(screen_slice);
+    // A PNG sequence never starts ffmpeg; the list only has to be valid.
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    // fps: the playback fps rounded into 1..120 (FR-008), seen in the video arguments.
+    if (builtin.os.tag == .linux) {
+        const fake_ffmpeg = try std.fs.path.join(gpa, &.{ root, "ffmpeg" });
+        defer gpa.free(fake_ffmpeg);
+        try video_exporter.writeFakeFfmpeg(io, fake_ffmpeg, test_ffmpeg_keep_args);
+        const ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = fake_ffmpeg, .source = .option }};
+        const FpsCase = struct { fps: f32, want: []const u8 };
+        for ([_]FpsCase{ .{ .fps = 0.5, .want = " -r 1 " }, .{ .fps = 24.4, .want = " -r 24 " }, .{ .fps = 120.0, .want = " -r 120 " } }, 0..) |fc, i| {
+            env.ctrl.setFps(fc.fps);
+            var settings: studio_overlay.ExportSettings = .{};
+            settings.setFormat(.mp4);
+            var name_buf: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "fps{d}", .{i});
+            env.exportGui(settings, root, name, 64, 64, &ffmpeg);
+            const video = try env.expectCompleted(name);
+            const args = try testReadFfmpegArgsAlloc(io, gpa, video);
+            defer gpa.free(args);
+            try testExpectContains(name, args, fc.want);
+        }
+    }
+
+    // Two layers of 1 and 10 steps: the modal and the export both use the
+    // shared timeline (`globalTotalSteps()` = 10), so a time series has 10 frames.
+    {
+        const single = try std.fs.path.join(gpa, &.{ root, "single.vtk" });
+        defer gpa.free(single);
+        try testWriteGuiCubeStep(io, gpa, single, 0);
+        var multi: GuiExportTestEnv = undefined;
+        try multi.init(io, gpa, &.{single});
+        defer multi.deinit();
+        _ = try multi.loader.addLayerFromPaths(steps, &multi.ctrl);
+        try std.testing.expectEqual(@as(u32, 10), multi.loader.layers.globalTotalSteps());
+        // What the event loop hands to the modal as `UiSnapshotState.total_steps`.
+        try std.testing.expectEqual(@as(u32, 10), multi.ctrl.playbackSnapshot().total_steps);
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(.png_sequence);
+        settings.anim_choice = .timeseries;
+        multi.exportGui(settings, root, "multi", 64, 64, &unused_ffmpeg);
+        const dir = try multi.expectCompleted("multi");
+        try std.testing.expect(testFrameExists(io, dir, 10, 9));
+        try std.testing.expect(!testFrameExists(io, dir, 10, 10));
+        try std.testing.expectEqual(@as(u32, 0), multi.ctx.validationErrorCount());
+    }
+
+    const Case = struct {
+        name: []const u8,
+        choice: studio_overlay.GuiAnimMode,
+        mode: video_exporter.AnimationMode,
+        frames: u32,
+        /// Two frames that differ when the camera, the step, or the slice moves.
+        differ: [2]u32,
+    };
+    const cases = [_]Case{
+        .{ .name = "timeseries", .choice = .timeseries, .mode = .timeseries, .frames = 10, .differ = .{ 0, 9 } },
+        .{ .name = "turntable", .choice = .turntable, .mode = .turntable, .frames = 60, .differ = .{ 0, 15 } },
+        .{ .name = "slice_sweep", .choice = .slice_sweep, .mode = .slice_sweep, .frames = 60, .differ = .{ 0, 30 } },
+    };
+    for (cases) |case| {
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(.png_sequence);
+        settings.anim_choice = case.choice;
+        const gui_dir_parent = try std.fs.path.join(gpa, &.{ root, "gui" });
+        defer gpa.free(gui_dir_parent);
+        env.exportGui(settings, gui_dir_parent, case.name, 64, 64, &unused_ffmpeg);
+        const gui_dir = try gpa.dupe(u8, try env.expectCompleted(case.name));
+        defer gpa.free(gui_dir);
+        // The screen's slice is the same after the export (the GUI does not move it).
+        try std.testing.expect(StudioCtrl.SliceConfig.eql(screen_slice, env.ctrl.debugState().latest_req.slice));
+        try std.testing.expectEqual(@as(u32, 4), env.ctrl.playbackSnapshot().current_step);
+
+        // The same export through `exportMedia` directly, as the CLI would ask for it.
+        const pb = env.ctrl.playbackSnapshot();
+        const cli_path = try std.fmt.allocPrint(gpa, "{s}/cli/{s}", .{ root, case.name });
+        defer gpa.free(cli_path);
+        const cli_cfg = settings.applyTo(.{
+            .width = 64,
+            .height = 64,
+            .fps = 15,
+            .frame_count = case.frames,
+            .mode = case.mode,
+            .slice_enabled = false,
+            .slice_axis = .y,
+            .slice_pos = 0.3,
+            .step = 4,
+            .show_hud = true,
+            .active_scalar_idx = pb.active_scalar_idx,
+            .time_axis_id = pb.time_axis_id,
+        });
+        var cli_res = try video_exporter.exportMedia(io, gpa, env.loader.primarySeq().?, &env.ctx, &env.overlay, cli_path, cli_cfg, env.cam);
+        defer cli_res.deinit(gpa);
+        try std.testing.expectEqual(case.frames, cli_res.frames_written);
+
+        try testExpectSameFrames(io, gpa, case.name, gui_dir, cli_res.output_path, case.frames);
+        try testExpectFramesDiffer(io, gpa, case.name, gui_dir, case.frames, case.differ[0], case.differ[1]);
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+/// Progress presenter for the GUI size test: builds the card the way
+/// `GuiProgressTarget` does for a `sw_w` x `sw_h` swapchain and records how
+/// far the scrim and the vertices from the scrim on (the card) reach, and the
+/// offscreen (export) size at that moment. The bands and panels under the
+/// scrim (011 FR-009) are not measured: the right panel's shadow reaches past
+/// the window's right edge (011 T086, plan 8).
+const CardExtentProbe = struct {
+    clk: TestProgressClock = .{ .step_ns = 40_000_000 },
+    vk: *VkContext,
+    overlay: *studio_overlay.StudioOverlay,
+    sw_w: u32,
+    sw_h: u32,
+    draws: usize = 0,
+    /// Reach of the scrim quad (the whole window).
+    scrim_min: [2]f32 = .{ std.math.inf(f32), std.math.inf(f32) },
+    scrim_max: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) },
+    /// Reach of the vertices from the scrim on (the scrim and the card).
+    min: [2]f32 = .{ std.math.inf(f32), std.math.inf(f32) },
+    max: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) },
+    offscreen: [2]u32 = .{ 0, 0 },
+    failed: ?anyerror = null,
+
+    fn presenter(self: *CardExtentProbe) ProgressPresenter {
+        return .{ .clock = self.clk.clock(), .draw = draw, .drain = drain, .ctx = self };
+    }
+
+    fn draw(p: *ProgressPresenter, view: studio_overlay.ExportProgressView) void {
+        const self: *CardExtentProbe = @ptrCast(@alignCast(p.ctx));
+        const verts = self.overlay.buildExportProgressVertices(progressCardState(self.vk, self.sw_w, self.sw_h, 1.0), view) catch |err| {
+            self.failed = err;
+            return;
+        };
+        const at = testScrimStart(verts, self.overlay.tok.scrim) orelse {
+            self.failed = error.TestExpectedScrim;
+            return;
+        };
+        if (verts.len - at < 6) {
+            self.failed = error.TestExpectedScrim;
+            return;
+        }
+        self.draws += 1;
+        self.offscreen = .{ self.vk.width, self.vk.height };
+        for (verts[at .. at + 6]) |v| for (0..2) |i| {
+            self.scrim_min[i] = @min(self.scrim_min[i], v.pos_px[i]);
+            self.scrim_max[i] = @max(self.scrim_max[i], v.pos_px[i]);
+        };
+        for (verts[at..]) |v| for (0..2) |i| {
+            self.min[i] = @min(self.min[i], v.pos_px[i]);
+            self.max[i] = @max(self.max[i], v.pos_px[i]);
+        };
+    }
+
+    fn drain(p: *ProgressPresenter) ExportEventDrain {
+        _ = p;
+        return .{};
+    }
+};
+
+/// Index of the first vertex of the full-window scrim quad (a solid, mode 3,
+/// of the `scrim` color starting at 0, 0), `null` without one.
+fn testScrimStart(verts: []const studio_overlay.UiVertex, scrim: [4]f32) ?usize {
+    for (verts, 0..) |v, i| {
+        if (v.params[3] == 3.0 and std.meta.eql(v.color, scrim) and v.pos_px[0] == 0.0 and v.pos_px[1] == 0.0) return i;
+    }
+    return null;
+}
+
+test "GUI export size: the chosen size, not the 1280 x 720 window, for PNG, SVG, and MP4; the card keeps the window size (009 T016, SC-009-1, FR-005)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    // Two steps: a moving export is a 2-frame time series, small even at 7680 x 4320.
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 2);
+    defer testFreePaths(gpa, steps);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+
+    const video = builtin.os.tag == .linux;
+    const fake_ffmpeg = try std.fs.path.join(gpa, &.{ root, "ffmpeg" });
+    defer gpa.free(fake_ffmpeg);
+    if (video) try video_exporter.writeFakeFfmpeg(io, fake_ffmpeg, test_ffmpeg_keep_args);
+    const ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = fake_ffmpeg, .source = .option }};
+
+    const win_w: u32 = 1280;
+    const win_h: u32 = 720;
+    const SizeCase = struct { choice: studio_overlay.ExportSizeChoice, w: u16, h: u16 };
+    const sizes = [_]SizeCase{
+        .{ .choice = .hd, .w = 1280, .h = 720 },
+        .{ .choice = .full_hd, .w = 1920, .h = 1080 },
+        .{ .choice = .wqhd, .w = 2560, .h = 1440 },
+        .{ .choice = .uhd, .w = 3840, .h = 2160 },
+        .{ .choice = .custom, .w = 64, .h = 64 },
+        .{ .choice = .custom, .w = 7680, .h = 4320 },
+    };
+    const formats = [_]video_exporter.ExportFormat{ .png, .svg, .mp4 };
+    for (sizes) |size| {
+        for (formats) |format| {
+            if (format == .mp4 and !video) continue;
+            var settings: studio_overlay.ExportSettings = .{};
+            settings.setFormat(format);
+            settings.size_choice = size.choice;
+            if (size.choice == .custom) {
+                settings.custom_width = size.w;
+                settings.custom_height = size.h;
+            }
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{d}x{d}_{t}", .{ size.w, size.h, format });
+
+            var probe: CardExtentProbe = .{ .vk = &env.ctx, .overlay = &env.overlay, .sw_w = win_w, .sw_h = win_h };
+            var p = probe.presenter();
+            env.exportWith(&p, settings, root, name, win_w, win_h, &ffmpeg);
+            const path = try env.expectCompleted(name);
+
+            const want = [2]u32{ size.w, size.h };
+            const got: [2]u32 = switch (format) {
+                .png => try testPngSize(io, gpa, path),
+                .svg => try testSvgSize(io, gpa, path),
+                else => blk: {
+                    const args = try testReadFfmpegArgsAlloc(io, gpa, path);
+                    defer gpa.free(args);
+                    var want_buf: [32]u8 = undefined;
+                    try testExpectContains(name, args, try std.fmt.bufPrint(&want_buf, " -s {d}x{d} ", .{ size.w, size.h }));
+                    break :blk want;
+                },
+            };
+            if (!std.mem.eql(u32, &want, &got)) {
+                std.debug.print("{s}: wrote {d}x{d}\n", .{ name, got[0], got[1] });
+                return error.TestUnexpectedExportSize;
+            }
+
+            // The card is drawn for the window, while the offscreen target has
+            // the export size (raster formats render through it): the scrim
+            // covers the window exactly, and the card stays inside it.
+            if (probe.failed) |err| return err;
+            if (probe.draws == 0) {
+                std.debug.print("{s}: the progress card was never drawn\n", .{name});
+                return error.TestExpectedProgressDraws;
+            }
+            const win_max = [2]f32{ @floatFromInt(win_w), @floatFromInt(win_h) };
+            try std.testing.expectEqual([2]f32{ 0, 0 }, probe.scrim_min);
+            try std.testing.expectEqual(win_max, probe.scrim_max);
+            try std.testing.expectEqual([2]f32{ 0, 0 }, probe.min);
+            try std.testing.expectEqual(win_max, probe.max);
+            if (format != .svg) try std.testing.expectEqual(want, probe.offscreen);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+/// Pre-011 values of the GUI export (taken before any 011 change, 011 T007,
+/// SC-011-3, FR-012). Do not change them during 011.
+/// `resolveGuiExport` with each size choice except 「窓の大きさ」, as `{ width, height }`.
+const sc011_3_gui_size_hd = [2]u32{ 1280, 720 };
+
+const sc011_3_gui_size_full_hd = [2]u32{ 1920, 1080 };
+
+const sc011_3_gui_size_wqhd = [2]u32{ 2560, 1440 };
+
+const sc011_3_gui_size_uhd = [2]u32{ 3840, 2160 };
+
+/// 「その他」 at its first value (`ExportSettings` default) and at 64 x 64.
+const sc011_3_gui_size_custom_default = [2]u32{ 1280, 720 };
+
+const sc011_3_gui_size_custom_64 = [2]u32{ 64, 64 };
+
+/// `std.hash.Wyhash.hash(0, bytes)` of the PNG written through
+/// `exportFromStudioModal`: one 1-step cube layer (`testWriteGuiCubeSeries`),
+/// 「その他」 64 x 64, llvmpipe, dark theme, default background.
+/// `isometric_hud_off`: the camera of `applyPreset(.isometric)` on the cube's
+/// box and every HUD element off (the conditions of 011 T044).
+const sc011_3_gui_png_isometric_hud_off: u64 = 0xb770bb6212f6f573;
+
+/// `default_hud_on`: the default `OrbitCamera` and the default HUD (all on).
+const sc011_3_gui_png_default_hud_on: u64 = 0xa8b68c0036d1a8c4;
+
+test "SC-011-3: GUI export sizes and PNG keep their pre-011 values on llvmpipe (011 T007, FR-012)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Sizes: every choice but 「窓の大きさ」 ignores the window, for a still and a moving format.
+    const SizeCase = struct { name: []const u8, choice: studio_overlay.ExportSizeChoice, custom: ?[2]u16 = null, want: [2]u32 };
+    const size_cases = [_]SizeCase{
+        .{ .name = "hd", .choice = .hd, .want = sc011_3_gui_size_hd },
+        .{ .name = "full_hd", .choice = .full_hd, .want = sc011_3_gui_size_full_hd },
+        .{ .name = "wqhd", .choice = .wqhd, .want = sc011_3_gui_size_wqhd },
+        .{ .name = "uhd", .choice = .uhd, .want = sc011_3_gui_size_uhd },
+        .{ .name = "custom_default", .choice = .custom, .want = sc011_3_gui_size_custom_default },
+        .{ .name = "custom_64", .choice = .custom, .custom = .{ 64, 64 }, .want = sc011_3_gui_size_custom_64 },
+    };
+    const windows = [_][2]u32{ .{ 1280, 720 }, .{ 800, 1000 } };
+    // Every mismatch is printed before failing, so one run shows all the values.
+    var mismatches: u32 = 0;
+    for (size_cases) |sc| {
+        for ([_]video_exporter.ExportFormat{ .png, .gif }) |format| {
+            for (windows) |win| {
+                var settings: studio_overlay.ExportSettings = .{};
+                settings.setFormat(format);
+                settings.size_choice = sc.choice;
+                if (sc.custom) |wh| {
+                    settings.custom_width = wh[0];
+                    settings.custom_height = wh[1];
+                }
+                const plan = studio_overlay.resolveGuiExport(settings, 3, win[0], win[1]);
+                const got = [2]u32{ plan.width, plan.height };
+                if (!std.mem.eql(u32, &sc.want, &got)) {
+                    std.debug.print("sc011_3_gui_size_{s} ({t}, window {d}x{d}): {{ {d}, {d} }}\n", .{ sc.name, format, win[0], win[1], got[0], got[1] });
+                    mismatches += 1;
+                    continue;
+                }
+                // Motion and frame count stay those of the format and the 3 steps.
+                const want_mode: video_exporter.AnimationMode = if (format == .png) .snapshot else .timeseries;
+                try std.testing.expectEqual(want_mode, plan.mode);
+                try std.testing.expectEqual(@as(u32, if (format == .png) 1 else 3), plan.frame_count);
+            }
+        }
+    }
+
+    // PNG through the GUI export path.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 1);
+    defer testFreePaths(gpa, steps);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+
+    const PngCase = struct { name: []const u8, isometric: bool, hud: video_exporter.ExportHudOptions, want: u64 };
+    const png_cases = [_]PngCase{
+        .{ .name = "isometric_hud_off", .isometric = true, .hud = .{ .colorbar = false, .gizmo = false, .info = false }, .want = sc011_3_gui_png_isometric_hud_off },
+        .{ .name = "default_hud_on", .isometric = false, .hud = .{}, .want = sc011_3_gui_png_default_hud_on },
+    };
+    // A PNG never runs ffmpeg, but the export needs a candidate.
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+    // Step 0 of `testWriteGuiCubeStep`.
+    const cube_box: soa.BoundingBox = .{ .min = .{ -1, -1, -1 }, .max = .{ 1, 1, 1 } };
+    for (png_cases) |pc| {
+        env.cam = .{};
+        if (pc.isometric) env.cam.applyPreset(cube_box, .isometric);
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(.png);
+        settings.size_choice = .custom;
+        settings.custom_width = 64;
+        settings.custom_height = 64;
+        settings.hud = pc.hud;
+        env.exportGui(settings, root, pc.name, 1280, 720, &unused_ffmpeg);
+        const path = try env.expectCompleted(pc.name);
+        try std.testing.expectEqual([2]u32{ 64, 64 }, try testPngSize(io, gpa, path));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024));
+        defer gpa.free(bytes);
+        const got = std.hash.Wyhash.hash(0, bytes);
+        if (got != pc.want) {
+            std.debug.print("sc011_3_gui_png_{s}: 0x{x:0>16}\n", .{ pc.name, got });
+            mismatches += 1;
+        }
+    }
+    if (mismatches != 0) return error.TestUnexpectedGuiExportBaseline;
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI export failure: a write failure shows only the formatWriteFailure sentence; other failures keep their text (009 T024, SC-009-6, SC-009-7)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "afile", .data = "not a folder\n" });
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{cube});
+    defer env.deinit();
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.png);
+
+    // The parent folders do not exist and can be made: made, and the export succeeds.
+    const fresh = try std.fmt.allocPrint(gpa, "{s}/new/deeper", .{root});
+    defer gpa.free(fresh);
+    env.exportGui(settings, fresh, "out", 64, 64, &unused_ffmpeg);
+    const saved = try env.expectCompleted("new parent folders");
+    try std.testing.expectEqual([2]u32{ 64, 64 }, try testPngSize(io, gpa, saved));
+
+    // A failure that is not a write (a step that cannot be read) keeps the
+    // pre-009 text 「書き出しに失敗しました: {エラー名}」.
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.vtk", .data = "not a vtk file\n" });
+    const broken = try std.fs.path.join(gpa, &.{ root, "broken.vtk" });
+    defer gpa.free(broken);
+    var bad: GuiExportTestEnv = undefined;
+    try bad.init(io, gpa, &.{ cube, broken });
+    defer bad.deinit();
+    var seq_settings: studio_overlay.ExportSettings = .{};
+    seq_settings.setFormat(.png_sequence);
+    seq_settings.anim_choice = .timeseries;
+    bad.exportGui(seq_settings, root, "broken", 64, 64, &unused_ffmpeg);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.failed, bad.overlay.exportModalPhase());
+    try std.testing.expect(std.mem.startsWith(u8, bad.overlay.export_result_text.items, "書き出しに失敗しました: "));
+
+    // The parent folder cannot be made (a file on the way): the sentence alone,
+    // naming the folder given to `createDirPath`.
+    const blocked = try std.fmt.allocPrint(gpa, "{s}/afile/sub", .{root});
+    defer gpa.free(blocked);
+    env.exportGui(settings, blocked, "out", 64, 64, &unused_ffmpeg);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.failed, env.overlay.exportModalPhase());
+    const want = try std.fmt.allocPrint(gpa, "保存先のフォルダがありません: {s}（NotDir）", .{blocked});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, env.overlay.export_result_text.items);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI export into a folder without search permission shows only the permission sentence, not PathAlreadyExists (009 T065, SC-009-6, FR-009)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // `chmod` does not stop root.
+    if (std.os.linux.geteuid() == 0) {
+        std.debug.print("009 T065 GUI permission: 未確認（root では chmod が効かない）\n", .{});
+        return;
+    }
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    // Read and write, but no search (x): nothing inside can be looked up or made.
+    _ = try tmp.dir.createDirPathStatus(io, "noexec", .fromMode(0o600));
+    // Searchable again before `tmp.cleanup` removes it.
+    defer tmp.dir.setFilePermissions(io, "noexec", .fromMode(0o700), .{}) catch {};
+    const dir = try std.fs.path.join(gpa, &.{ root, "noexec" });
+    defer gpa.free(dir);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{cube});
+    defer env.deinit();
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.png);
+    env.exportGui(settings, dir, "out", 64, 64, &unused_ffmpeg);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.failed, env.overlay.exportModalPhase());
+    const want = try std.fmt.allocPrint(gpa, "保存先に書き込む権限がありません: {s}/out.png（AccessDenied）", .{dir});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, env.overlay.export_result_text.items);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI APNG and Animated SVG into a folder without write permission show only the EXP-020 sentence (010 T024, SC-010-6, FR-009)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // `chmod` does not stop root.
+    if (std.os.linux.geteuid() == 0) {
+        std.debug.print("010 T024 GUI permission: 未確認（root では chmod が効かない）\n", .{});
+        return;
+    }
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    // Read and search, but no write: the output file cannot be created.
+    _ = try tmp.dir.createDirPathStatus(io, "readonly", .fromMode(0o500));
+    // Writable again before `tmp.cleanup` removes it.
+    defer tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o700), .{}) catch {};
+    const dir = try std.fs.path.join(gpa, &.{ root, "readonly" });
+    defer gpa.free(dir);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{cube});
+    defer env.deinit();
+    const Case = struct { format: video_exporter.ExportFormat, ext: []const u8 };
+    for ([_]Case{
+        .{ .format = .apng, .ext = ".apng" },
+        .{ .format = .animated_svg, .ext = ".svg" },
+    }) |case| {
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(case.format);
+        env.exportGui(settings, dir, "out", 64, 64, &unused_ffmpeg);
+        if (env.overlay.exportModalPhase() != .failed) {
+            std.debug.print("{t}: export ended {t}: {s}\n", .{ case.format, env.overlay.exportModalPhase(), env.overlay.export_result_text.items });
+            return error.TestExpectedFailedExport;
+        }
+        const want = try std.fmt.allocPrint(gpa, "保存先に書き込む権限がありません: {s}/out{s}（AccessDenied）", .{ dir, case.ext });
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, env.overlay.export_result_text.items);
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI APNG and Animated SVG on a full disk show only the EXP-020 sentence (010 T024, SC-010-6, FR-009)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // `/dev/full` takes the open and fails every write with ENOSPC.
+    _ = std.Io.Dir.cwd().statFile(io, "/dev/full", .{}) catch {
+        std.debug.print("010 T024 GUI full disk: 未確認（/dev/full が無い）\n", .{});
+        return;
+    };
+    const probe: [4]u8 = @splat(0);
+    if (VkContext.writePpm(io, "/dev/full", &probe, 1, 1)) |_| {
+        std.debug.print("010 T024 GUI full disk: 未確認（/dev/full に書ける）\n", .{});
+        return;
+    } else |err| if (err != error.NoSpaceLeft) {
+        std.debug.print("010 T024 GUI full disk: 未確認（/dev/full への書き込みが {t}）\n", .{err});
+        return;
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{cube});
+    defer env.deinit();
+    for ([_]video_exporter.ExportFormat{ .apng, .animated_svg }) |format| {
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(format);
+        // What `exportFromStudioModal` does after it has named the output.
+        // Its naming (`buildOutputPathAlloc` -> `<dir>/<name>.apng`, and
+        // `resolveNonClobberPathAlloc`, which gives an existing name `_001`)
+        // cannot name `/dev/full` itself, so only that part is skipped here.
+        var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+        var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk };
+        defer screen.deinit();
+        var presenter = screen.presenter();
+        env.overlay.beginExportProgress();
+        {
+            env.loader.mutex.lockUncancelable(io);
+            defer env.loader.mutex.unlock(io);
+            const seq_ptr = env.loader.primarySeq() orelse return error.TestExpectedDataset;
+            const lm = &env.loader.layers;
+            const multi_layer = lm.layerCount() >= 2;
+            const pb = env.ctrl.playbackSnapshot();
+            const sc = env.ctrl.debugState().latest_req.slice;
+            const steps = if (multi_layer) lm.globalTotalSteps() else seq_ptr.stepCount();
+            const plan = studio_overlay.resolveGuiExport(settings, steps, 64, 64);
+            const fps_u32: u32 = @intFromFloat(@round(std.math.clamp(pb.fps, 1.0, 120.0)));
+            var failure: video_exporter.WriteFailure = .{};
+            const base_cfg = video_exporter.ExportConfig{
+                .width = plan.width,
+                .height = plan.height,
+                .fps = fps_u32,
+                .frame_count = plan.frame_count,
+                .mode = plan.mode,
+                .slice_enabled = sc.enabled,
+                .slice_axis = sc.axis,
+                .slice_pos = sc.normalized_pos,
+                .step = pb.current_step,
+                .show_hud = true,
+                .active_scalar_idx = pb.active_scalar_idx,
+                .time_axis_id = pb.time_axis_id,
+                .ffmpeg_candidates = &unused_ffmpeg,
+            };
+            var cfg = settings.applyTo(base_cfg);
+            cfg.layers = if (multi_layer or hasCustomLayerComparison(lm)) lm else null;
+            cfg.progress = presenter.hook();
+            cfg.failure = &failure;
+            const exported = video_exporter.exportMedia(io, gpa, seq_ptr, &env.ctx, &env.overlay, "/dev/full", cfg, env.cam);
+            _ = presenter.leave();
+            if (exported) |r| {
+                var res = r;
+                res.deinit(gpa);
+                std.debug.print("{t}: the export to /dev/full succeeded\n", .{format});
+                return error.TestExpectedFailedExport;
+            } else |err| {
+                var reason_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
+                if (video_exporter.formatWriteFailure(&reason_buf, err, &failure)) |reason| {
+                    env.overlay.finishExportFailed(reason) catch env.text().toast("{s}", .{reason});
+                } else {
+                    reportExportFailure(&env.overlay, env.text(), "書き出しに失敗しました: {s}", .{@errorName(err)});
+                }
+            }
+        }
+        try std.testing.expectEqual(studio_overlay.ExportModalPhase.failed, env.overlay.exportModalPhase());
+        try std.testing.expectEqualStrings("ディスクの空きが足りません: /dev/full（NoSpaceLeft）", env.overlay.export_result_text.items);
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI export vector SVG over the limit hands the warning to the completion modal; within the limit and auto do not (009 T034, SC-009-8, FR-011)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const grid = try std.fs.path.join(gpa, &.{ root, "grid.vtk" });
+    defer gpa.free(grid);
+    try testWriteGuiTriangleGrid(io, gpa, grid);
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{grid});
+    defer env.deinit();
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.svg);
+
+    // `vector` over 25,000 primitives: the warning reaches the modal.
+    settings.svg_mode = .vector;
+    env.exportGui(settings, root, "over_vector", 256, 256, &unused_ffmpeg);
+    _ = try env.expectCompleted("over_vector");
+    const warning = env.overlay.export_result_warning.items;
+    const head = "ベクターの要素数（";
+    const tail = "）が上限（25,000）を超えています。ファイルが大きくなり、開くのに時間がかかることがあります。小さくするには SVG のモードに auto か hybrid を選んでください。";
+    if (!std.mem.startsWith(u8, warning, head) or !std.mem.endsWith(u8, warning, tail)) {
+        std.debug.print("over_vector: warning \"{s}\"\n", .{warning});
+        return error.TestExpectedSvgWarning;
+    }
+
+    // `auto` over the limit switches to hybrid: no warning, and none left from before.
+    settings.svg_mode = .auto;
+    env.exportGui(settings, root, "over_auto", 256, 256, &unused_ffmpeg);
+    _ = try env.expectCompleted("over_auto");
+    try std.testing.expectEqualStrings("", env.overlay.export_result_warning.items);
+
+    // `vector` within the limit: no warning.
+    try env.loader.loadDatasetPaths(&.{cube}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    settings.svg_mode = .vector;
+    env.exportGui(settings, root, "within_vector", 256, 256, &unused_ffmpeg);
+    _ = try env.expectCompleted("within_vector");
+    try std.testing.expectEqualStrings("", env.overlay.export_result_warning.items);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI export progress: 60 frames count up one by one to 60 / 60 and keep redrawing while finishing (SC-008-1, EXP-013)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_dir = "/tmp/p3-vk-export-progress-test";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_dir ++ "/cube.vtk", .data = video_exporter.progress_cube_vtk });
+
+    // Linux: a 60-frame video whose ffmpeg takes 0.3 s to finish (FR-003).
+    // Elsewhere: a PNG sequence (no `/bin/sh`), without the finishing check.
+    const video = builtin.os.tag == .linux;
+    const fake_ffmpeg = tmp_dir ++ "/ffmpeg";
+    if (video) try video_exporter.writeFakeFfmpeg(io, fake_ffmpeg, "cat > \"$out\"\nsleep 0.3");
+
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, tmp_dir ++ "/cube.vtk");
+    defer seq.deinit();
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer ctx.deinit();
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    // 40 ms per clock read: every report is due, so every count is drawn.
+    var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk };
+    defer screen.deinit();
+    var p = screen.presenter();
+
+    const total: u32 = 60;
+    var res = try video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, if (video) tmp_dir ++ "/out.mp4" else tmp_dir ++ "/out", .{
+        .width = 64,
+        .height = 64,
+        .fps = 30,
+        .frame_count = total,
+        .mode = .turntable,
+        .format = if (video) .mp4 else .png_sequence,
+        .ffmpeg_candidates = &.{.{ .path = fake_ffmpeg, .source = .option }},
+        .progress = p.hook(),
+    }, null);
+    defer res.deinit(gpa);
+    p.finish(total);
+    try std.testing.expect(!p.leave());
+    try std.testing.expectEqual(if (video) video_exporter.ExportFormat.mp4 else .png_sequence, res.actual_format);
+
+    try std.testing.expect(!screen.out_of_memory);
+    const views = screen.views.items;
+    if (views.len == 0) {
+        std.debug.print("the progress card was never drawn\n", .{});
+        return error.TestExpectedProgressDraws;
+    }
+    // Counts go up by 0 or 1, every count 0..60 is drawn, and the last is 60 / 60.
+    var seen: [total + 1]bool = @splat(false);
+    var prev: ?studio_overlay.ExportProgressView = null;
+    for (views) |v| {
+        try std.testing.expectEqual(total, v.frames_total);
+        if (prev) |pv| {
+            if (v.frames_done != pv.frames_done and v.frames_done != pv.frames_done + 1) {
+                std.debug.print("card went from {d} to {d} frames\n", .{ pv.frames_done, v.frames_done });
+                return error.TestUnexpectedProgressDraw;
+            }
+        }
+        seen[v.frames_done] = true;
+        prev = v;
+    }
+    for (seen, 0..) |s, n| if (!s) {
+        std.debug.print("count {d} / {d} was never drawn\n", .{ n, total });
+        return error.TestUnexpectedProgressDraw;
+    };
+    try std.testing.expectEqual(total, views[views.len - 1].frames_done);
+    try std.testing.expectEqual(video_exporter.ExportStage.finishing, views[views.len - 1].stage);
+    // Redraw gaps stay within FR-004 on the test clock.
+    for (screen.times.items[1..], screen.times.items[0 .. screen.times.items.len - 1]) |t, pt| {
+        try std.testing.expect(t - pt >= min_redraw_interval_ns);
+        try std.testing.expect(t - pt <= 500 * std.time.ns_per_ms);
+    }
+    if (video) {
+        // 「仕上げ中...」 is redrawn while ffmpeg finishes, with the spinner moving.
+        var finishing_draws: usize = 0;
+        var ticks = std.AutoHashMap(u32, void).init(gpa);
+        defer ticks.deinit();
+        for (views) |v| if (v.stage == .finishing) {
+            finishing_draws += 1;
+            try ticks.put(v.spinner_tick, {});
+        };
+        try std.testing.expect(finishing_draws >= 2);
+        try std.testing.expect(ticks.count() >= 2);
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "RenderParams.skip_mesh draws no 3D: the background, and on the exporting screen the bands and panels under the scrim and the card (011 T086, FR-009)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Large enough that the scene area shows above and below the card.
+    const w: u32 = 800;
+    const h: u32 = 600;
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = w,
+        .height = h,
+    });
+    defer ctx.deinit();
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    var mesh = soa.SoaMesh.empty;
+    defer mesh.deinit(gpa);
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = -1, .z = -1, .scalar = 0.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = -1, .z = -1, .scalar = 1.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = 1, .z = -1, .scalar = 2.0 });
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = 1, .z = -1, .scalar = 3.0 });
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = -1, .z = 1, .scalar = 4.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = -1, .z = 1, .scalar = 5.0 });
+    try mesh.appendVertex(gpa, .{ .x = 1, .y = 1, .z = 1, .scalar = 6.0 });
+    try mesh.appendVertex(gpa, .{ .x = -1, .y = 1, .z = 1, .scalar = 7.0 });
+    try mesh.appendCell(gpa, .hexahedron, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    try ctx.uploadSoaMesh(gpa, &mesh);
+
+    // No UI: `false` is the default frame with the mesh, `true` is the background alone.
+    try ctx.uploadUiOverlay(null, &.{});
+    const plain = try ctx.renderOffscreenFrame(gpa, .{});
+    defer gpa.free(plain);
+    const plain_false = try ctx.renderOffscreenFrame(gpa, .{ .skip_mesh = false });
+    defer gpa.free(plain_false);
+    try std.testing.expectEqualSlices(u8, plain, plain_false);
+    try std.testing.expect(countNonBackgroundPixels(plain) > 50);
+    const bare = try ctx.renderOffscreenFrame(gpa, .{ .skip_mesh = true });
+    defer gpa.free(bare);
+    try std.testing.expectEqual(@as(usize, 0), countNonBackgroundPixels(bare));
+
+    // The exporting screen (011 FR-009): the menu bar, the toolbar, the panels
+    // and the status bar under the scrim, the card over it, and no 3D. Drawn
+    // with the frame parameters of `GuiProgressTarget`.
+    var state = testUiState(w, h, ctx.display, 1.0);
+    state.activity = .exporting;
+    const view: studio_overlay.ExportProgressView = .{ .frames_done = 12, .frames_total = 60, .stage = .frames, .spinner_tick = 0 };
+    const verts = try overlay.buildExportProgressVertices(state, view);
+    try std.testing.expect(verts.len > 0);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), verts);
+    const params = studioProgressRenderParams(&overlay, 1.0);
+    try std.testing.expect(params.skip_mesh);
+    const card = try ctx.renderOffscreenFrame(gpa, params);
+    defer gpa.free(card);
+    // The same screen with the mesh, to see where the 3D would be.
+    var meshed_params = params;
+    meshed_params.skip_mesh = false;
+    const meshed = try ctx.renderOffscreenFrame(gpa, meshed_params);
+    defer gpa.free(meshed);
+
+    const shell = overlay.shellLayout(state);
+    const card_rect = overlay.computeLayout(state).export_result_card;
+    const vis = shell.scene_visible;
+    // Keeps clear of the panel and card shadows.
+    const margin: f32 = 32.0;
+    const Px = struct {
+        fn at(rgba: []const u8, x: f32, y: f32) []const u8 {
+            const i = (@as(usize, @intFromFloat(y)) * w + @as(usize, @intFromFloat(x))) * 4;
+            return rgba[i .. i + 4];
+        }
+    };
+    // The visible scene area above and below the card: one color, the
+    // background under the scrim (the 3D is not drawn).
+    const under = Px.at(card, vis.x + vis.w * 0.5, vis.y + margin);
+    try std.testing.expect(!std.mem.eql(u8, under, Px.at(bare, vis.x + vis.w * 0.5, vis.y + margin)));
+    const bands = [_][2]f32{
+        .{ vis.y + margin, card_rect.y - margin },
+        .{ card_rect.y + card_rect.h + margin, vis.y + vis.h - margin },
+    };
+    var mesh_shows = false;
+    for (bands) |band| {
+        try std.testing.expect(band[0] < band[1]);
+        var y = band[0];
+        while (y < band[1]) : (y += 1.0) {
+            var x = vis.x + margin;
+            while (x < vis.x + vis.w - margin) : (x += 1.0) {
+                if (!std.mem.eql(u8, under, Px.at(card, x, y))) {
+                    std.debug.print("exporting screen: the scene area is not one color at {d}, {d}\n", .{ x, y });
+                    return error.TestUnexpectedResult;
+                }
+                if (!std.mem.eql(u8, under, Px.at(meshed, x, y))) mesh_shows = true;
+            }
+        }
+    }
+    try std.testing.expect(mesh_shows);
+    // The card, the bands and the panels are drawn: each differs from the scene area.
+    const left = shell.left_panel orelse return error.TestExpectedLeftPanel;
+    const right = shell.right_panel orelse return error.TestExpectedRightPanel;
+    const drawn = [_]struct { what: []const u8, x: f32, y: f32 }{
+        .{ .what = "card", .x = card_rect.x + card_rect.w * 0.5, .y = card_rect.y + 8.0 },
+        .{ .what = "menu bar", .x = shell.menu_bar.x + shell.menu_bar.w - 4.0, .y = shell.menu_bar.y + 2.0 },
+        .{ .what = "toolbar", .x = shell.toolbar.x + shell.toolbar.w * 0.5, .y = shell.toolbar.y + 2.0 },
+        .{ .what = "left panel", .x = left.x + 4.0, .y = left.y + left.h - 4.0 },
+        .{ .what = "right panel", .x = right.x + right.w - 4.0, .y = right.y + right.h - 4.0 },
+        .{ .what = "status bar", .x = shell.status_bar.x + shell.status_bar.w * 0.5, .y = shell.status_bar.y + 2.0 },
+    };
+    for (drawn) |d| {
+        if (std.mem.eql(u8, under, Px.at(card, d.x, d.y))) {
+            std.debug.print("exporting screen: no {s} at {d}, {d}\n", .{ d.what, d.x, d.y });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "T086 (green in T089): 「読み込み中」 while the worker is busy or a layer is being added, 「書き出し中」 during the export (FR-009, research.md 7)" {
+    const A = studio_overlay.UiSnapshotState.Activity;
+    try std.testing.expectEqual(A.ready, studioActivity(false, false, 1, false));
+    try std.testing.expectEqual(A.loading, studioActivity(false, true, 1, false));
+    try std.testing.expectEqual(A.loading, studioActivity(false, false, 1, true));
+    try std.testing.expectEqual(A.loading, studioActivity(false, true, 1, true));
+    // The export screen says 「書き出し中」 whatever the worker does.
+    try std.testing.expectEqual(A.exporting, studioActivity(true, false, 1, false));
+    try std.testing.expectEqual(A.exporting, studioActivity(true, true, 1, true));
+}
+
+test "T089 fix: no data is 「準備完了」 even while the worker re-claims its request (FR-009, T094 finding 1)" {
+    const A = studio_overlay.UiSnapshotState.Activity;
+    // With no layer the worker drops the request at once without catching up
+    // (`studioWorkerMain`), so it is busy for part of every loop: not loading.
+    try std.testing.expectEqual(A.ready, studioActivity(false, true, 0, false));
+    try std.testing.expectEqual(A.ready, studioActivity(false, false, 0, false));
+    // Adding a layer to an empty window is loading (FR-009).
+    try std.testing.expectEqual(A.loading, studioActivity(false, true, 0, true));
+    try std.testing.expectEqual(A.exporting, studioActivity(true, true, 0, false));
+}
+
+test "T086 (green in T089): the memory is read once a second, and the status bar is drawn again only when the MB value changed (FR-009, research.md 7)" {
+    const s = std.time.ns_per_s;
+    // Never read: read now.
+    try std.testing.expect(studioMemoryPoll(null, 0, null, null).query);
+    try std.testing.expect(studioMemoryPoll(null, 5 * s, null, null).query);
+    // Once a second.
+    try std.testing.expect(!studioMemoryPoll(0, s - 1, 100, 100).query);
+    try std.testing.expect(studioMemoryPoll(0, s, 100, 100).query);
+    try std.testing.expect(studioMemoryPoll(0, 3 * s, 100, 100).query);
+    try std.testing.expect(!studioMemoryPoll(2 * s, 2 * s + s / 2, 100, 100).query);
+    // Drawn again only when the shown value changes (「メモリ: —」 is `null`).
+    try std.testing.expect(!studioMemoryPoll(0, s, 100, 100).redraw);
+    try std.testing.expect(studioMemoryPoll(0, s, 100, 101).redraw);
+    try std.testing.expect(studioMemoryPoll(0, s, null, 100).redraw);
+    try std.testing.expect(studioMemoryPoll(0, s, 100, null).redraw);
+    try std.testing.expect(!studioMemoryPoll(0, s, null, null).redraw);
+}
+
+test "T089: 「グリッド床を表示」 and 「境界ボックスを表示」 turn DisplayConfig.show_grid_floor and show_bounds_box on and off, one at a time (FR-014, FR-015)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const steps = try testWriteGuiCubeSeries(io, gpa, root, 1);
+    defer testFreePaths(gpa, steps);
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+    var has_dataset = true;
+    var has_fitted_cam = true;
+
+    try std.testing.expect(!env.ctx.display.show_grid_floor and !env.ctx.display.show_bounds_box);
+    const Want = struct { cmd: menu_model.Command, grid: bool, box: bool };
+    const seq = [_]Want{
+        .{ .cmd = .toggle_grid_floor, .grid = true, .box = false },
+        .{ .cmd = .toggle_bounds_box, .grid = true, .box = true },
+        .{ .cmd = .toggle_grid_floor, .grid = false, .box = true },
+        .{ .cmd = .toggle_bounds_box, .grid = false, .box = false },
+    };
+    for (seq) |want| {
+        try handleStudioUiAction(&env.ctx, io, gpa, .{ .command = want.cmd }, &env.overlay, &env.ctrl, &env.loader, &env.cam, &host, env.text(), &has_dataset, &has_fitted_cam);
+        try std.testing.expectEqual(want.grid, env.ctx.display.show_grid_floor);
+        try std.testing.expectEqual(want.box, env.ctx.display.show_bounds_box);
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+/// Wide plate x 0..4, y 0..1 at z = 0 (SC-011-12).
+const test_plate_box: soa.BoundingBox = .{ .min = .{ 0, 0, 0 }, .max = .{ 4, 1, 0 } };
+
+/// `test_plate_box` as a legacy VTK file with one quad.
+fn testWritePlateVtk(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
+    try dir.writeFile(io, .{ .sub_path = name, .data =
+        \\# vtk DataFile Version 3.0
+        \\plate
+        \\ASCII
+        \\DATASET POLYDATA
+        \\POINTS 4 float
+        \\0 0 0
+        \\4 0 0
+        \\4 1 0
+        \\0 1 0
+        \\POLYGONS 1 5
+        \\4 0 1 2 3
+        \\POINT_DATA 4
+        \\SCALARS s float 1
+        \\LOOKUP_TABLE default
+        \\0 1 2 3
+        \\
+    });
+}
+
+/// `test_plate_box` as a mesh for the GPU slots.
+fn testPlateMesh(gpa: std.mem.Allocator) !soa.SoaMesh {
+    var mesh = soa.SoaMesh.empty;
+    errdefer mesh.deinit(gpa);
+    try mesh.appendVertex(gpa, .{ .x = 0, .y = 0, .z = 0, .scalar = 0.0 });
+    try mesh.appendVertex(gpa, .{ .x = 4, .y = 0, .z = 0, .scalar = 1.0 });
+    try mesh.appendVertex(gpa, .{ .x = 4, .y = 1, .z = 0, .scalar = 2.0 });
+    try mesh.appendVertex(gpa, .{ .x = 0, .y = 1, .z = 0, .scalar = 3.0 });
+    try mesh.appendCell(gpa, .quad, &.{ 0, 1, 2, 3 });
+    return mesh;
+}
+
+/// Two plate layers side by side, as the Studio has them once the worker
+/// uploaded their first step: `a.vtk` (layer 0) and `b.vtk` in `root`, both
+/// plates in the GPU slots.
+fn testT087PlateLayers(env: *GuiExportTestEnv, io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, root: []const u8) !void {
+    try testWritePlateVtk(io, dir, "a.vtk");
+    try testWritePlateVtk(io, dir, "b.vtk");
+    const a = try std.fs.path.join(gpa, &.{ root, "a.vtk" });
+    defer gpa.free(a);
+    const b = try std.fs.path.join(gpa, &.{ root, "b.vtk" });
+    defer gpa.free(b);
+    try env.init(io, gpa, &[_][]const u8{a});
+    errdefer env.deinit();
+    _ = try env.loader.addLayerFromPaths(&[_][]const u8{b}, &env.ctrl);
+    try testRunStudioWorker(&env.ctrl, &env.loader);
+    env.loader.layers.comparison.layout = .side_by_side;
+    var plate = try testPlateMesh(gpa);
+    defer plate.deinit(gpa);
+    try env.ctx.ensureSlotCount(2);
+    for (0..2) |i| {
+        try env.ctx.uploadSoaMeshToSlot(gpa, i, &plate);
+        try env.ctx.setSlotVisible(i, true);
+    }
+}
+
+/// Runs `act` the way the event loop does.
+fn testT087Act(env: *GuiExportTestEnv, host: *StudioHost, act: studio_overlay.UiAction) !void {
+    var has_dataset = true;
+    var has_fitted_cam = true;
+    try handleStudioUiAction(&env.ctx, env.io, env.gpa, act, &env.overlay, &env.ctrl, &env.loader, &env.cam, host, env.text(), &has_dataset, &has_fitted_cam);
+}
+
+/// Every corner of `box` projects inside a view of `aspect` (|NDC x| and
+/// |NDC y| below 1): both ends of the plate are inside the pane.
+fn testBoxInsideView(cam: camera.OrbitCamera, box: soa.BoundingBox, aspect: f32) bool {
+    const m = cam.viewProjMatrix(aspect);
+    for (0..8) |i| {
+        const p = [3]f32{
+            if (i & 1 == 0) box.min[0] else box.max[0],
+            if (i & 2 == 0) box.min[1] else box.max[1],
+            if (i & 4 == 0) box.min[2] else box.max[2],
+        };
+        var clip: [4]f32 = undefined;
+        for (0..4) |r| clip[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r];
+        if (!(clip[3] > 0.0)) return false;
+        if (!(@abs(clip[0] / clip[3]) < 1.0) or !(@abs(clip[1] / clip[3]) < 1.0)) return false;
+    }
+    return true;
+}
+
+/// The camera frames `box` in a pane of `aspect`, and `host.fit_aspect` is that aspect.
+fn testT087ExpectFitted(what: []const u8, cam: camera.OrbitCamera, host: *const StudioHost, box: soa.BoundingBox, aspect: f32) !void {
+    if (!testBoxInsideView(cam, box, aspect)) {
+        std.debug.print("{s}: the plate leaves a pane of aspect {d} (distance {d})\n", .{ what, aspect, cam.distance });
+        return error.TestUnexpectedResult;
+    }
+    if (host.fit_aspect == null or host.fit_aspect.? != aspect) {
+        std.debug.print("{s}: fit_aspect {?d}, want {d}\n", .{ what, host.fit_aspect, aspect });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "T087 (green in T090): the GUI export factor is fitScale(export aspect) / fitScale(fit_aspect), the smallest pane side by side (FR-032, plan Design 1.1)" {
+    const fov = std.math.degreesToRadians(@as(f32, 45.0));
+    const k = camera.fitScale;
+    const tol: f32 = 1e-6;
+    // Both 0.9626 or wider: the screen's distance.
+    try std.testing.expectEqual(@as(f32, 1.0), studioExportFitFactor(1280, 720, false, 1, 1.6, fov));
+    try std.testing.expectEqual(@as(f32, 1.0), studioExportFitFactor(64, 64, false, 1, 1.0, fov));
+    // Never fitted (`null`): the factor is 1, the distance is kept.
+    try std.testing.expectEqual(@as(f32, 1.0), studioExportFitFactor(1280, 720, false, 1, null, fov));
+    try std.testing.expectEqual(@as(f32, 1.0), studioExportFitFactor(720, 1280, false, 1, null, fov));
+    // A portrait export of a screen fitted wide.
+    try std.testing.expectApproxEqRel(k(720.0 / 1280.0, fov), studioExportFitFactor(720, 1280, false, 1, 1.6, fov), tol);
+    // A wide export of a screen fitted to a 510 x 704 pane.
+    const pane: f32 = 510.0 / 704.0;
+    try std.testing.expectApproxEqRel(1.0 / k(pane, fov), studioExportFitFactor(1280, 720, false, 1, pane, fov), tol);
+    // Side by side: the export's smallest pane (two of 1280 x 720 are narrower than 0.9626).
+    const export_pane = studioFitAspect(.{ .x = 0, .y = 0, .w = 1280, .h = 720 }, true, 2);
+    try std.testing.expect(export_pane < 0.9626);
+    try std.testing.expectApproxEqRel(k(export_pane, fov) / k(pane, fov), studioExportFitFactor(1280, 720, true, 2, pane, fov), tol);
+}
+
+test "T087 (green in T090): a wide plate keeps both ends inside the panes of a 1280 x 800 side-by-side window (510 x 704 with the left panel, 640 x 704 without) on opening data, the view buttons, ［全体表示］, and the layer offset buttons (SC-011-12, FR-032)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+    try std.testing.expectEqual(@as(usize, 2), env.loader.layers.visibleLayerCount());
+
+    for ([_]bool{ true, false }) |left_open| {
+        env.overlay.setLeftOpen(left_open);
+        const rect = studioSceneRect(&env.overlay, testUiState(1280, 800, .{}, 1.0));
+        host.scene_rect = rect;
+        const aspect = studioFitAspect(rect, true, 2);
+        const want: f32 = (if (left_open) @as(f32, 510.0) else 640.0) / 704.0;
+        try std.testing.expectApproxEqAbs(want, aspect, 2.0 / 704.0);
+
+        // Opening data.
+        host.fit_aspect = null;
+        env.cam = studioFitOpened(&env.ctx, &env.loader.layers, test_plate_box, &host);
+        try testT087ExpectFitted("opening data", env.cam, &host, env.ctx.unionVisibleBBox().?, aspect);
+        // The view buttons.
+        for ([_]camera.CameraPreset{ .isometric, .front, .top, .side }) |preset| {
+            host.fit_aspect = null;
+            try testT087Act(&env, &host, .{ .apply_preset = preset });
+            try testT087ExpectFitted(@tagName(preset), env.cam, &host, env.ctx.unionVisibleBBox().?, aspect);
+        }
+        // ［全体表示］ from the front.
+        env.cam = camera.OrbitCamera.fitToBounds(test_plate_box, .front);
+        host.fit_aspect = null;
+        try testT087Act(&env, &host, .fit_camera);
+        try testT087ExpectFitted("fit", env.cam, &host, env.ctx.unionVisibleBBox().?, aspect);
+        // ［X 方向に自動配置］ and ［オフセットをリセット］.
+        host.fit_aspect = null;
+        try testT087Act(&env, &host, .layers_auto_space_x);
+        try testT087ExpectFitted("auto space x", env.cam, &host, env.ctx.unionVisibleBBox().?, aspect);
+        host.fit_aspect = null;
+        try testT087Act(&env, &host, .layers_reset_offsets);
+        try testT087ExpectFitted("reset offsets", env.cam, &host, env.ctx.unionVisibleBBox().?, aspect);
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "T087 (green in T090): 「視点を初期に戻す」 returns to the view of opening data at the aspect of the moment and sets fit_aspect; a later window or left panel change fits nothing again (FR-017, FR-032)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+
+    env.overlay.setLeftOpen(true);
+    const rect = studioSceneRect(&env.overlay, testUiState(1280, 800, .{}, 1.0));
+    host.scene_rect = rect;
+    const aspect = studioFitAspect(rect, true, 2);
+    const opened = studioFitOpened(&env.ctx, &env.loader.layers, test_plate_box, &host);
+    try std.testing.expectEqual(@as(?f32, aspect), host.fit_aspect);
+
+    // Moved away, then back to the view of opening data.
+    env.cam = opened;
+    env.cam.orbitDrag(40.0, 10.0);
+    env.cam.zoomWheel(3.0);
+    host.fit_aspect = null;
+    try testT087Act(&env, &host, .{ .command = .reset_view });
+    try std.testing.expectEqual(opened.target, env.cam.target);
+    try std.testing.expectEqual(opened.distance, env.cam.distance);
+    try std.testing.expectEqual(opened.yaw_rad, env.cam.yaw_rad);
+    try std.testing.expectEqual(opened.pitch_rad, env.cam.pitch_rad);
+    try std.testing.expectEqual(@as(?f32, aspect), host.fit_aspect);
+
+    // The left panel closes: the camera and fit_aspect stay as fitted.
+    const kept = env.cam;
+    env.overlay.setLeftOpen(false);
+    const wide_rect = studioSceneRect(&env.overlay, testUiState(1280, 800, .{}, 1.0));
+    host.scene_rect = wide_rect;
+    try std.testing.expectEqual(@as(?f32, aspect), host.fit_aspect);
+    try std.testing.expectEqual(kept.distance, env.cam.distance);
+
+    // 「視点を初期に戻す」 now fits at the wider panes, as opening data would.
+    const wide_aspect = studioFitAspect(wide_rect, true, 2);
+    try std.testing.expect(wide_aspect != aspect);
+    var probe_host: StudioHost = .{ .scene_rect = wide_rect };
+    const reopened = studioFitOpened(&env.ctx, &env.loader.layers, test_plate_box, &probe_host);
+    try testT087Act(&env, &host, .{ .command = .reset_view });
+    try std.testing.expectEqual(reopened.distance, env.cam.distance);
+    try std.testing.expectEqual(@as(?f32, wide_aspect), host.fit_aspect);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+/// PNG bytes of a GUI export of `env.cam` with `fit_aspect` (64 x 64, HUD off).
+fn testT087ExportPng(env: *GuiExportTestEnv, root: []const u8, name: []const u8, fit_aspect: ?f32) ![]u8 {
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.png);
+    settings.size_choice = .custom;
+    settings.custom_width = 64;
+    settings.custom_height = 64;
+    settings.hud = .{ .colorbar = false, .gizmo = false, .info = false };
+    var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = env.gpa, .clock = &clk };
+    defer screen.deinit();
+    var p = screen.presenter();
+    env.overlay.beginExportProgress();
+    _ = exportFromStudioModalFitted(&env.ctx, &p, env.io, env.gpa, .{ .settings = settings, .dir = root, .file_name = name }, &env.overlay, &env.ctrl, &env.loader, &env.cam, fit_aspect, env.text(), 1280, 720, &unused_ffmpeg);
+    const path = try env.expectCompleted(name);
+    return std.Io.Dir.cwd().readFileAlloc(env.io, path, env.gpa, .limited(1024 * 1024));
+}
+
+test "T087 (green in T090): a GUI export multiplies the screen camera's distance by fitScale(export) / fitScale(fit_aspect) (FR-032, plan Design 1.1)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try testWritePlateVtk(io, tmp.dir, "a.vtk");
+    const a = try std.fs.path.join(gpa, &.{ root, "a.vtk" });
+    defer gpa.free(a);
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &[_][]const u8{a});
+    defer env.deinit();
+
+    // The screen camera fitted to a 510 x 704 pane, exported at 64 x 64.
+    const pane: f32 = 510.0 / 704.0;
+    const fitted = camera.OrbitCamera.fitToBoundsAspect(test_plate_box, .front, pane);
+    const factor = camera.fitScale(1.0, fitted.fov_y_rad) / camera.fitScale(pane, fitted.fov_y_rad);
+    try std.testing.expect(factor < 1.0);
+
+    env.cam = fitted;
+    const with_fit = try testT087ExportPng(&env, root, "with_fit", pane);
+    defer gpa.free(with_fit);
+    // Never fitted: the camera as is.
+    const as_is = try testT087ExportPng(&env, root, "as_is", null);
+    defer gpa.free(as_is);
+    // The camera already at the factor's distance, never fitted.
+    var scaled = fitted;
+    scaled.distance = fitted.distance * studioExportFitFactor(64, 64, false, 1, pane, fitted.fov_y_rad);
+    env.cam = scaled;
+    const pre_scaled = try testT087ExportPng(&env, root, "pre_scaled", null);
+    defer gpa.free(pre_scaled);
+
+    try std.testing.expect(!std.mem.eql(u8, with_fit, as_is));
+    try std.testing.expectEqualSlices(u8, pre_scaled, with_fit);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+/// `PlatformWindow.setFullscreen` stand-in: records the requests and answers `accept`.
+const TestFullscreenWindow = struct {
+    accept: bool,
+    calls: u32 = 0,
+    last: ?bool = null,
+
+    fn setFullscreen(self: *TestFullscreenWindow, on: bool) bool {
+        self.calls += 1;
+        self.last = on;
+        return self.accept;
+    }
+};
+
+test "T086 (green in T089): F11 and 「表示」>「全画面表示」 ask the window for full screen; a refusal keeps the screen and shows 「全画面にできませんでした」; full screen is not remembered (FR-016)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    const state = testUiState(1280, 800, .{}, 1.0);
+    _ = try overlay.buildVertices(state);
+
+    // F11 and the menu item reach the same command.
+    try std.testing.expectEqualDeep(StudioKeyAction{ .command = .toggle_fullscreen }, studioKeyAction(.{ .key = .{ .key = .f11 } }));
+    try std.testing.expectEqualDeep(studio_overlay.UiAction{ .command = .toggle_fullscreen }, overlay.runKeyCommand(.toggle_fullscreen, state));
+
+    // Not remembered: no start-up option, and a new window starts as a window.
+    try std.testing.expect(!@hasField(StudioWindowOptions, "fullscreen"));
+    try std.testing.expect(!overlay.shellView().fullscreen);
+
+    var label_buf: [256]u8 = undefined;
+    var label_len: usize = 0;
+    var toast_buf: [160]u8 = undefined;
+    var toast_len: usize = 0;
+    var toast_ns: i96 = 0;
+    const text = StudioText{ .label_buf = &label_buf, .label_len = &label_len, .toast_buf = &toast_buf, .toast_len = &toast_len, .toast_remaining_ns = &toast_ns };
+
+    // Accepted: on, then off again; no toast.
+    var win: TestFullscreenWindow = .{ .accept = true };
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expectEqual(@as(u32, 1), win.calls);
+    try std.testing.expectEqual(@as(?bool, true), win.last);
+    try std.testing.expect(overlay.shellView().fullscreen);
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expectEqual(@as(u32, 2), win.calls);
+    try std.testing.expectEqual(@as(?bool, false), win.last);
+    try std.testing.expect(!overlay.shellView().fullscreen);
+    try std.testing.expectEqualStrings("", text.shown());
+
+    // Refused: asked once, the screen stays a window, and the toast says so.
+    var refusing: TestFullscreenWindow = .{ .accept = false };
+    studioToggleFullscreen(&refusing, &overlay, text);
+    try std.testing.expectEqual(@as(u32, 1), refusing.calls);
+    try std.testing.expectEqual(@as(?bool, true), refusing.last);
+    try std.testing.expect(!overlay.shellView().fullscreen);
+    try std.testing.expectEqualStrings("全画面にできませんでした", text.shown());
+}
+
+test "T106 full screen follows ShellView.fullscreen, not the window: after the window's real state drifts, F11 asks for the opposite of the mark, and a window that accepts without changing still turns the mark on (I-14, FR-016)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    const state = testUiState(1280, 800, .{}, 1.0);
+    _ = try overlay.buildVertices(state);
+
+    var label_buf: [256]u8 = undefined;
+    var label_len: usize = 0;
+    var toast_buf: [160]u8 = undefined;
+    var toast_len: usize = 0;
+    var toast_ns: i96 = 0;
+    const text = StudioText{ .label_buf = &label_buf, .label_len = &label_len, .toast_buf = &toast_buf, .toast_len = &toast_len, .toast_remaining_ns = &toast_ns };
+
+    // A window with a real state the host never reads: it always accepts,
+    // and changes `real` only when `honor`.
+    const OsWindow = struct {
+        real: bool = false,
+        honor: bool = true,
+        asked: ?bool = null,
+
+        fn setFullscreen(self: *@This(), on: bool) bool {
+            self.asked = on;
+            if (self.honor) self.real = on;
+            return true;
+        }
+    };
+    var win: OsWindow = .{};
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expect(win.real and overlay.shellView().fullscreen);
+
+    // The window leaves full screen without the host: the mark stays on.
+    win.real = false;
+    try std.testing.expect(overlay.shellView().fullscreen);
+    // F11 asks from the mark (off), though the window is a window already.
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expectEqual(@as(?bool, false), win.asked);
+    try std.testing.expect(!win.real and !overlay.shellView().fullscreen);
+    // The next F11 is full screen again.
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expectEqual(@as(?bool, true), win.asked);
+    try std.testing.expect(win.real and overlay.shellView().fullscreen);
+
+    // The window enters full screen without the host: the mark stays off,
+    // and F11 asks for full screen.
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expect(!win.real and !overlay.shellView().fullscreen);
+    win.real = true;
+    try std.testing.expect(!overlay.shellView().fullscreen);
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expectEqual(@as(?bool, true), win.asked);
+    try std.testing.expect(win.real and overlay.shellView().fullscreen);
+
+    // A window that accepts but stays a window: the mark turns on alone.
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expect(!win.real and !overlay.shellView().fullscreen);
+    win.honor = false;
+    studioToggleFullscreen(&win, &overlay, text);
+    try std.testing.expectEqual(@as(?bool, true), win.asked);
+    try std.testing.expect(!win.real and overlay.shellView().fullscreen);
+    // No drift shows a toast.
+    try std.testing.expectEqualStrings("", text.shown());
+}
+
+test "T106 studioExportScreenState copies every slice of UiSnapshotState, and every slice in their elements, into the arena (I-04, FR-009)" {
+    var label = "cube.vtk".*;
+    var layer_name = "layer-a".*;
+    var scalar_name = "pressure".*;
+    var axis_name = "TimeValue".*;
+    var gpu = "Test GPU".*;
+    var toast = "toast".*;
+    var rows = [_]studio_overlay.LayerRowView{.{ .id = 1, .name = &layer_name, .visible = true, .representation = .auto, .step_count = 2, .active = true }};
+    var scalars = [_]studio_overlay.ScalarChoice{.{ .domain = .point, .name = &scalar_name }};
+    var axes = [_]studio_overlay.TimeAxisChoice{.{ .kind = .field_time_value, .name = &axis_name }};
+    var state = testUiState(1280, 800, .{}, 1.0);
+    state.dataset_label = &label;
+    state.layers = &rows;
+    state.layer_count = rows.len;
+    state.scalar_choices = &scalars;
+    state.time_axis_choices = &axes;
+    state.gpu_name = &gpu;
+    state.toast_text = &toast;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const copy = try studioExportScreenState(arena.allocator(), state);
+
+    // Every slice field (optional or not), found by type: a field added
+    // later fails here until this test fills it and the copy dupes it.
+    const info = @typeInfo(studio_overlay.UiSnapshotState).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        const S = switch (@typeInfo(T)) {
+            .optional => |o| o.child,
+            else => T,
+        };
+        if (comptime testIsSlice(S)) {
+            const src: S = if (@typeInfo(T) == .optional) @field(state, name).? else @field(state, name);
+            const dst: S = if (@typeInfo(T) == .optional) @field(copy, name).? else @field(copy, name);
+            try testExpectSliceCopied(name, src, dst);
+            const E = @typeInfo(S).pointer.child;
+            if (@typeInfo(E) == .@"struct") {
+                const e_info = @typeInfo(E).@"struct";
+                inline for (e_info.field_names, e_info.field_types) |e_name, ET| {
+                    if (comptime testIsSlice(ET)) {
+                        for (src, dst) |se, de| try testExpectSliceCopied(name ++ "." ++ e_name, @field(se, e_name), @field(de, e_name));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn testIsSlice(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .slice,
+        else => false,
+    };
+}
+
+/// `dst` holds what `src` holds, at another address (copied, not borrowed).
+fn testExpectSliceCopied(comptime name: []const u8, src: anytype, dst: @TypeOf(src)) !void {
+    if (src.len == 0 or dst.len != src.len or src.ptr == dst.ptr) {
+        std.debug.print("{s}: src.len {d}, dst.len {d}, same address {any}\n", .{ name, src.len, dst.len, src.ptr == dst.ptr });
+        return error.TestUnexpectedResult;
+    }
+    if (@TypeOf(src) == []const u8) try std.testing.expectEqualStrings(src, dst);
+}
+
+test "T106 loadingLayerCommitted: the layer being added stops being waited for when its entry has a mesh, is already on the GPU, or failed (I-09)" {
+    try std.testing.expect(loadingLayerCommitted(7, 7, &.{ .layer_id = 7, .has_mesh = true }));
+    try std.testing.expect(loadingLayerCommitted(7, 7, &.{ .layer_id = 7, .already_on_gpu = true }));
+    try std.testing.expect(loadingLayerCommitted(7, 7, &.{ .layer_id = 7, .failed = true }));
+    // Hidden or aborted: none of the three, still waited for.
+    try std.testing.expect(!loadingLayerCommitted(7, 7, &.{ .layer_id = 7 }));
+    // Another layer's entry, or nothing being added.
+    try std.testing.expect(!loadingLayerCommitted(7, 8, &.{ .layer_id = 8, .has_mesh = true }));
+    try std.testing.expect(!loadingLayerCommitted(null, 7, &.{ .layer_id = 7, .has_mesh = true }));
+}
+
+test "T106 loadingLayerAbandoned: the layer being added stops being waited for when it is gone or hidden (I-09)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var lm: layer_manager.LayerManager = .{};
+    defer lm.deinit(gpa);
+    for ([_][]const u8{ "a.vtk", "b.vtk" }) |name| {
+        try testWriteTriangleVtk(io, tmp.dir, name, 0.0, "p");
+        const path = try std.fs.path.join(gpa, &.{ root, name });
+        defer gpa.free(path);
+        _ = try lm.addFromPaths(io, gpa, &.{path}, null);
+    }
+    const a = lm.layers.items[0].id;
+    const b = lm.layers.items[1].id;
+    try std.testing.expect(!loadingLayerAbandoned(&lm, a));
+    try std.testing.expect(!loadingLayerAbandoned(&lm, b));
+    try lm.setVisible(1, false);
+    try std.testing.expect(!loadingLayerAbandoned(&lm, a));
+    try std.testing.expect(loadingLayerAbandoned(&lm, b));
+    // An id no layer has (removed).
+    try std.testing.expect(loadingLayerAbandoned(&lm, @max(a, b) + 1));
+}
+
+test "T106 the screen camera's default fov_y_rad is the 45 degrees studioExportFitFactor wrote before, bit for bit (I-10, FR-032)" {
+    const before: u32 = @bitCast(std.math.degreesToRadians(@as(f32, 45.0)));
+    const default_cam: camera.OrbitCamera = .{};
+    try std.testing.expectEqual(before, @as(u32, @bitCast(default_cam.fov_y_rad)));
+    try std.testing.expectEqual(@as(u32, 0x3f490fdb), before);
+    // The factor at the camera's field of view is the one at 45 degrees.
+    const pane: f32 = 510.0 / 704.0;
+    const fov45 = std.math.degreesToRadians(@as(f32, 45.0));
+    try std.testing.expectEqual(studioExportFitFactor(720, 1280, false, 1, pane, fov45), studioExportFitFactor(720, 1280, false, 1, pane, default_cam.fov_y_rad));
+}
+
+test "T086 (green in T089): the exporting screen draws a copy of the state taken when the export began, which reading other steps does not change (FR-009, research.md 7)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    // The host's names and lists (borrowed for the frame).
+    var label = "cube.vtk".*;
+    var layer_name = "layer-a".*;
+    var scalar_name = "pressure".*;
+    var axis_name = "TimeValue".*;
+    var gpu = "Test GPU".*;
+    var toast = "toast".*;
+    var rows = [_]studio_overlay.LayerRowView{.{ .id = 1, .name = &layer_name, .visible = true, .representation = .auto, .step_count = 2, .active = true }};
+    var scalars = [_]studio_overlay.ScalarChoice{.{ .domain = .point, .name = &scalar_name }};
+    var axes = [_]studio_overlay.TimeAxisChoice{.{ .kind = .field_time_value, .name = &axis_name }};
+    var state = testUiState(1280, 800, .{}, 1.0);
+    state.dataset_label = &label;
+    state.layers = &rows;
+    state.layer_count = rows.len;
+    state.scalar_choices = &scalars;
+    state.time_axis_choices = &axes;
+    state.gpu_name = &gpu;
+    state.toast_text = &toast;
+    state.memory_mb = 123;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const copy = try studioExportScreenState(arena.allocator(), state);
+    try std.testing.expectEqual(studio_overlay.UiSnapshotState.Activity.exporting, copy.activity);
+    try std.testing.expectEqual(state.width, copy.width);
+    try std.testing.expectEqual(state.height, copy.height);
+    try std.testing.expectEqual(state.memory_mb, copy.memory_mb);
+
+    const view: studio_overlay.ExportProgressView = .{ .frames_done = 3, .frames_total = 10, .stage = .frames, .spinner_tick = 0 };
+    const before = try gpa.dupe(studio_overlay.UiVertex, try overlay.buildExportProgressVertices(copy, view));
+    defer gpa.free(before);
+
+    // A time-series export reads other steps: the host's names and lists change.
+    @memset(&label, 'x');
+    @memset(&layer_name, 'x');
+    @memset(&scalar_name, 'x');
+    @memset(&axis_name, 'x');
+    @memset(&gpu, 'x');
+    @memset(&toast, 'x');
+    rows[0].step_count = 9;
+    rows[0].active = false;
+    scalars[0].domain = .cell;
+    try std.testing.expectEqualSlices(studio_overlay.UiVertex, before, try overlay.buildExportProgressVertices(copy, view));
+}
+
+test "T086 (green in T089): the export progress frame is drawn in the overlay's segments, the panels clipped as on the screen (FR-009)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    var state = testUiState(1280, 800, .{}, 1.0);
+    state.activity = .exporting;
+    _ = try overlay.buildExportProgressVertices(state, .{ .frames_done = 3, .frames_total = 10, .stage = .frames, .spinner_tick = 0 });
+    const segs = overlay.drawSegments();
+    // The panels open clips on this screen.
+    try std.testing.expect(segs.len > 1);
+
+    const params = studioProgressRenderParams(&overlay, 1.5);
+    try std.testing.expect(params.skip_mesh);
+    try std.testing.expectEqual(@as(f32, 1.5), params.ui_scale);
+    try std.testing.expectEqual(segs.len, params.ui_segments.len);
+    try std.testing.expectEqual(segs.ptr, params.ui_segments.ptr);
+}
+
+/// Minimal Studio state for drawing the overlay in tests.
+fn testUiState(w: u32, h: u32, display: DisplayConfig, scale: f32) studio_overlay.UiSnapshotState {
+    return .{
+        .width = w,
+        .height = h,
+        .has_dataset = true,
+        .dataset_label = "cube.vtk",
+        .vertex_count = 8,
+        .cell_count = 1,
+        .scalar_min = 0.0,
+        .scalar_max = 7.0,
+        .step_index = 0,
+        .total_steps = 1,
+        .step_time = 0.0,
+        .is_playing = false,
+        .loop_enabled = false,
+        .fps = 15.0,
+        .slice_enabled = false,
+        .slice_axis = .z,
+        .slice_pos = 0.5,
+        .cam_basis = (camera.OrbitCamera{}).basisVectors(),
+        .display = display,
+        .ui_scale = scale,
+    };
+}
+
+test "UI scale of the GUI does not change exported PNG pixels (SC-008-6, FR-011)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_dir = "/tmp/p3-vk-export-ui-scale-test";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_dir ++ "/cube.vtk", .data = video_exporter.progress_cube_vtk });
+
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, tmp_dir ++ "/cube.vtk");
+    defer seq.deinit();
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 320,
+        .height = 240,
+    });
+    defer ctx.deinit();
+
+    const scales = [_]f32{ 1.0, 1.25 };
+    var pngs: [scales.len][]u8 = undefined;
+    var done: usize = 0;
+    defer for (pngs[0..done]) |b| gpa.free(b);
+    for (scales, 0..) |scale, i| {
+        // The GUI overlay has drawn its screen at `scale` before the export.
+        var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, ui_scale.atlasDim(scale));
+        defer overlay.deinit();
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(testUiState(320, 240, ctx.display, scale)));
+        const out = try std.fmt.allocPrint(gpa, "{s}/scale_{d}.png", .{ tmp_dir, i });
+        defer gpa.free(out);
+        var res = try video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, out, .{
+            .width = 160,
+            .height = 120,
+            .mode = .snapshot,
+            .show_hud = true,
+        }, null);
+        defer res.deinit(gpa);
+        pngs[i] = try std.Io.Dir.cwd().readFileAlloc(io, out, gpa, .limited(1024 * 1024));
+        done += 1;
+    }
+    try std.testing.expectEqualSlices(u8, pngs[0], pngs[1]);
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+/// Approximate stroke width (px) of a white hairline ring on a dark
+/// background, summed along the row through the middle of its left edge.
+fn testRingWidthPx(rgba: []const u8, w: u32, y: u32, x_from: u32, x_to: u32, bg_r: u8) f32 {
+    var sum: f32 = 0.0;
+    var x = x_from;
+    while (x < x_to) : (x += 1) {
+        const i = (@as(usize, y) * w + x) * 4;
+        const r: f32 = @floatFromInt(rgba[i]);
+        const bg: f32 = @floatFromInt(bg_r);
+        sum += @max(0.0, (r - bg) / (255.0 - bg));
+    }
+    return sum;
+}
+
+test "RenderParams.ui_scale sets the hairline ring width: 2 px at 2.0, 1 px by default (FR-008)" {
+    const gpa = std.testing.allocator;
+    const w: u32 = 160;
+    const h: u32 = 160;
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = w,
+        .height = h,
+    });
+    defer ctx.deinit();
+    // One mode-5 (hairline) rect, 80 x 80 px at (40, 40), white.
+    const white = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+    const params = [4]f32{ 40.0, 40.0, 0.0, 5.0 };
+    const v = struct {
+        fn at(x: f32, y: f32, u: f32, vv: f32, col: [4]f32, p: [4]f32) studio_overlay.UiVertex {
+            return .{ .pos_px = .{ x, y }, .uv = .{ u, vv }, .color = col, .params = p };
+        }
+    }.at;
+    const verts = [_]studio_overlay.UiVertex{
+        v(40, 40, -1, -1, white, params), v(120, 40, 1, -1, white, params), v(120, 120, 1, 1, white, params),
+        v(40, 40, -1, -1, white, params), v(120, 120, 1, 1, white, params), v(40, 120, -1, 1, white, params),
+    };
+    // No glyphs: the atlas texture is only put in its readable layout.
+    try ctx.uploadUiOverlay(null, &verts);
+
+    const bg_r: u8 = @intFromFloat(@round(ctx.display.clearColor()[0] * 255.0));
+    const default_frame = try ctx.renderOffscreenFrame(gpa, .{ .skip_mesh = true });
+    defer gpa.free(default_frame);
+    const scaled_frame = try ctx.renderOffscreenFrame(gpa, .{ .skip_mesh = true, .ui_scale = 2.0 });
+    defer gpa.free(scaled_frame);
+
+    const w1 = testRingWidthPx(default_frame, w, 80, 30, 60, bg_r);
+    const w2 = testRingWidthPx(scaled_frame, w, 80, 30, 60, bg_r);
+    if (@abs(w1 - 1.0) > 0.25 or @abs(w2 - 2.0) > 0.25) {
+        std.debug.print("hairline ring width: {d:.2} px by default (want 1), {d:.2} px at ui_scale 2.0 (want 2)\n", .{ w1, w2 });
+        return error.TestUnexpectedHairlineWidth;
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "Studio UI at scales 1.25, 2.0, and 4.0 draws with zero validation errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const w: u32 = 1280;
+    const h: u32 = 800;
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = w,
+        .height = h,
+    });
+    defer ctx.deinit();
+    for ([_]f32{ 1.25, 2.0, 4.0 }) |scale| {
+        var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, ui_scale.atlasDim(scale));
+        defer overlay.deinit();
+        const verts = try overlay.buildVertices(testUiState(w, h, ctx.display, scale));
+        try std.testing.expect(verts.len > 0);
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), verts);
+        const frame = try ctx.renderOffscreenFrame(gpa, .{ .ui_scale = scale });
+        defer gpa.free(frame);
+        try std.testing.expect(countNonBackgroundPixels(frame) > 0);
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "slot0UploadNeeded skips re-uploading an unchanged layer 0 step" {
+    const base = Slot0Key{ .local_step = 0, .slice = .{}, .scalar_idx = null };
+    // Nothing known on the GPU yet.
+    try std.testing.expect(slot0UploadNeeded(null, base, false));
+    // Static layer 0 while a longer layer advances the shared timeline: same local step.
+    try std.testing.expect(!slot0UploadNeeded(base, base, false));
+    // Wireframe edges still missing.
+    try std.testing.expect(slot0UploadNeeded(base, base, true));
+
+    var next_step = base;
+    next_step.local_step = 1;
+    try std.testing.expect(slot0UploadNeeded(base, next_step, false));
+
+    var sliced = base;
+    sliced.slice.enabled = true;
+    try std.testing.expect(slot0UploadNeeded(base, sliced, false));
+
+    var scalar = base;
+    scalar.scalar_idx = 2;
+    try std.testing.expect(slot0UploadNeeded(base, scalar, false));
+    try std.testing.expect(!slot0UploadNeeded(scalar, scalar, false));
+    var other_scalar = base;
+    other_scalar.scalar_idx = 3;
+    try std.testing.expect(slot0UploadNeeded(scalar, other_scalar, false));
+}
+
+test "011 T016 placeholders: new fields default off, key actions as in 010 but q (011 T074)" {
+    const cfg: DisplayConfig = .{};
+    try std.testing.expect(!cfg.show_grid_floor);
+    try std.testing.expect(!cfg.show_bounds_box);
+    const params: RenderParams = .{};
+    try std.testing.expectEqual(@as(?shell_layout.PixelRect, null), params.scene_rect);
+
+    const Case = struct { in: StudioKeyInput, want: StudioKeyAction };
+    const cases = [_]Case{
+        .{ .in = .{ .key = .{ .key = .escape } }, .want = .escape },
+        .{ .in = .{ .key = .{ .key = .space } }, .want = .toggle_play },
+        .{ .in = .{ .key = .{ .key = .left } }, .want = .{ .orbit = .{ -15.0, 0.0 } } },
+        .{ .in = .{ .key = .{ .key = .right } }, .want = .{ .orbit = .{ 15.0, 0.0 } } },
+        .{ .in = .{ .key = .{ .key = .up } }, .want = .{ .orbit = .{ 0.0, -15.0 } } },
+        .{ .in = .{ .key = .{ .key = .down } }, .want = .{ .orbit = .{ 0.0, 15.0 } } },
+        // `q` alone no longer quits (011 T074, FR-029); Ctrl+Q is a menu command.
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = 'q' } }, .want = .none },
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = 'Q' } }, .want = .none },
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = 'z' } }, .want = .none },
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = 'z' }, .mods = .{ .ctrl = true } }, .want = .undo_layer_change },
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = '[' } }, .want = .{ .slice_step = -0.05 } },
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = ']' } }, .want = .{ .slice_step = 0.05 } },
+        .{ .in = .{ .key = .{ .key = .enter } }, .want = .none },
+        // The file-name field takes keys before the shortcuts.
+        .{ .in = .{ .key = .{ .key = .character, .codepoint = 'q' }, .text_input = true }, .want = .{ .text_key = .{ .char = 'q' } } },
+        .{ .in = .{ .key = .{ .key = .space }, .text_input = true }, .want = .{ .text_key = .{ .char = ' ' } } },
+        .{ .in = .{ .key = .{ .key = .backspace }, .text_input = true }, .want = .{ .text_key = .backspace } },
+        .{ .in = .{ .key = .{ .key = .enter }, .text_input = true }, .want = .{ .text_key = .enter } },
+        .{ .in = .{ .key = .{ .key = .escape }, .text_input = true }, .want = .{ .text_key = .escape } },
+        .{ .in = .{ .key = .{ .key = .left }, .text_input = true }, .want = .none },
+    };
+    for (cases) |c_| try std.testing.expectEqualDeep(c_.want, studioKeyAction(c_.in));
+
+    // The placeholder's 「never reads」 lines were dropped in 011 T089: the
+    // memory is read now, and the T086 test checks the real values.
+
+    try std.testing.expectEqual(@as(f32, 2.0), studioFitAspect(.{ .x = 0, .y = 0, .w = 1280, .h = 640 }, false, 2));
+    // Two panes side by side: each 640 x 640.
+    try std.testing.expectEqual(@as(f32, 1.0), studioFitAspect(.{ .x = 0, .y = 0, .w = 1280, .h = 640 }, true, 2));
+    // The placeholder's 「export factor 1」 line was dropped in 011 T090: the
+    // factor is real now, and the T087 test checks its values.
+}
+
+/// Opaque solid quad (the atlas's white texel at (0, 0) of a 256 atlas).
+fn testT039Quad(x0: f32, y0: f32, x1: f32, y1: f32, color: [4]f32) [6]studio_overlay.UiVertex {
+    const uv: f32 = 0.5 / 256.0;
+    const p = [4]f32{ 0, 0, 0, 1.0 };
+    return .{
+        .{ .pos_px = .{ x0, y0 }, .uv = .{ uv, uv }, .color = color, .params = p },
+        .{ .pos_px = .{ x1, y0 }, .uv = .{ uv, uv }, .color = color, .params = p },
+        .{ .pos_px = .{ x1, y1 }, .uv = .{ uv, uv }, .color = color, .params = p },
+        .{ .pos_px = .{ x0, y0 }, .uv = .{ uv, uv }, .color = color, .params = p },
+        .{ .pos_px = .{ x1, y1 }, .uv = .{ uv, uv }, .color = color, .params = p },
+        .{ .pos_px = .{ x0, y1 }, .uv = .{ uv, uv }, .color = color, .params = p },
+    };
+}
+
+/// Marks in `mask` (`w` x `h`) the pixels a clipped segment's vertices may
+/// reach outside its clip: the pixel box of the vertices minus the clip.
+/// Returns how many pixels it marked. A null clip marks nothing (011 T069).
+fn testT069MarkOutsideClip(mask: []bool, w: u32, h: u32, verts: []const studio_overlay.UiVertex, seg: studio_overlay.UiDrawSegment) usize {
+    const clip = seg.clip orelse return 0;
+    if (seg.vertex_count == 0) return 0;
+    var min_x: f32 = std.math.inf(f32);
+    var min_y: f32 = std.math.inf(f32);
+    var max_x: f32 = -std.math.inf(f32);
+    var max_y: f32 = -std.math.inf(f32);
+    for (verts[seg.first_vertex..][0..seg.vertex_count]) |v| {
+        min_x = @min(min_x, v.pos_px[0]);
+        min_y = @min(min_y, v.pos_px[1]);
+        max_x = @max(max_x, v.pos_px[0]);
+        max_y = @max(max_y, v.pos_px[1]);
+    }
+    const x0: u32 = @intFromFloat(std.math.clamp(@floor(min_x), 0.0, @as(f32, @floatFromInt(w))));
+    const y0: u32 = @intFromFloat(std.math.clamp(@floor(min_y), 0.0, @as(f32, @floatFromInt(h))));
+    const x1: u32 = @intFromFloat(std.math.clamp(@ceil(max_x), 0.0, @as(f32, @floatFromInt(w))));
+    const y1: u32 = @intFromFloat(std.math.clamp(@ceil(max_y), 0.0, @as(f32, @floatFromInt(h))));
+    var count: usize = 0;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            if (testT039Inside(clip, x, y)) continue;
+            const i = @as(usize, y) * w + x;
+            if (!mask[i]) count += 1;
+            mask[i] = true;
+        }
+    }
+    return count;
+}
+
+/// Pixels of `a` and `b` (both `w` x `h`) that differ where `mask` is `marked`.
+fn testT069MaskDiffCount(a: []const u8, b: []const u8, mask: []const bool, marked: bool) usize {
+    var count: usize = 0;
+    for (mask, 0..) |m, p| {
+        if (m != marked) continue;
+        if (!std.mem.eql(u8, a[p * 4 ..][0..4], b[p * 4 ..][0..4])) count += 1;
+    }
+    return count;
+}
+
+test "scene_rect null keeps the whole-framebuffer frame, and one null-clip UI segment keeps the single draw (011 T039, SC-011-3)" {
+    // The T007 PNG (`sc011_3_gui_png_*`) goes through the export path, which
+    // never sets `scene_rect`; the T007 test itself checks those hashes.
+    const gpa = std.testing.allocator;
+    const w: u32 = 160;
+    const h: u32 = 120;
+    var ctx = try VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = w, .height = h });
+    defer ctx.deinit();
+    var mesh = try testT039CubeMesh(gpa);
+    defer mesh.deinit(gpa);
+    try ctx.uploadSoaMesh(gpa, &mesh);
+    var atlas = try glyph_atlas.GlyphAtlas.init(gpa, default_font_bytes, 256);
+    defer atlas.deinit();
+    const quad = testT039Quad(10, 10, 60, 40, .{ 0.9, 0.2, 0.2, 1.0 });
+    try ctx.uploadUiOverlay(&atlas, &quad);
+    const cam = testT039Camera();
+
+    const default_frame = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(default_frame);
+    try std.testing.expect(countNonBackgroundPixels(default_frame) > 100);
+    const null_frame = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .scene_rect = null });
+    defer gpa.free(null_frame);
+    try std.testing.expectEqualSlices(u8, default_frame, null_frame);
+
+    const one = [_]studio_overlay.UiDrawSegment{.{ .first_vertex = 0, .vertex_count = quad.len, .clip = null }};
+    const one_frame = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .ui_segments = &one });
+    defer gpa.free(one_frame);
+    try std.testing.expectEqualSlices(u8, default_frame, one_frame);
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "UI segments of the overlay build draw the same screen as one draw (011 T039, data-model 4.1)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const w: u32 = 320;
+    const h: u32 = 240;
+    var ctx = try VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = w, .height = h });
+    defer ctx.deinit();
+    var mesh = try testT039CubeMesh(gpa);
+    defer mesh.deinit(gpa);
+    try ctx.uploadSoaMesh(gpa, &mesh);
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    const verts = try overlay.buildVertices(testUiState(w, h, ctx.display, 1.0));
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), verts);
+    const segs = overlay.drawSegments();
+    try std.testing.expect(segs.len >= 1);
+    var total: usize = 0;
+    for (segs) |s| total += s.vertex_count;
+    try std.testing.expectEqual(verts.len, total);
+    const cam = testT039Camera();
+
+    const one = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(one);
+    const split = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .ui_segments = segs });
+    defer gpa.free(split);
+
+    // At 320x240 the left panel's contents run below its visible part, so its
+    // clipped segment has vertices outside the clip (011 T069). There one
+    // draw and the split draw differ by design, so the comparison leaves out
+    // each clipped segment's vertex box outside its clip. That set must not
+    // be empty, and the split draw must cut something in it, or this test no
+    // longer goes through a clipped segment.
+    const mask = try gpa.alloc(bool, @as(usize, w) * h);
+    defer gpa.free(mask);
+    @memset(mask, false);
+    var marked: usize = 0;
+    for (segs) |s| marked += testT069MarkOutsideClip(mask, w, h, verts, s);
+    try std.testing.expect(marked > 0);
+    try std.testing.expect(testT069MaskDiffCount(one, split, mask, true) > 0);
+    // Everywhere else the split draw is the one draw, pixel for pixel.
+    try std.testing.expectEqual(@as(usize, 0), testT069MaskDiffCount(one, split, mask, false));
+
+    // Outside its clip, a clipped segment leaves the pixels as the other
+    // segments draw them (background, 3D, or the UI below): the split draw
+    // equals the split draw without that segment there.
+    const seg_mask = try gpa.alloc(bool, @as(usize, w) * h);
+    defer gpa.free(seg_mask);
+    var rest: std.ArrayList(studio_overlay.UiDrawSegment) = .empty;
+    defer rest.deinit(gpa);
+    for (segs, 0..) |s, k| {
+        @memset(seg_mask, false);
+        if (testT069MarkOutsideClip(seg_mask, w, h, verts, s) == 0) continue;
+        rest.clearRetainingCapacity();
+        try rest.appendSlice(gpa, segs[0..k]);
+        try rest.appendSlice(gpa, segs[k + 1 ..]);
+        const without = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .ui_segments = rest.items });
+        defer gpa.free(without);
+        try std.testing.expectEqual(@as(usize, 0), testT069MaskDiffCount(split, without, seg_mask, true));
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "scene_rect: the UI still draws over the whole framebuffer, outside the rect too (011 T039, FR-001)" {
+    const gpa = std.testing.allocator;
+    const w: u32 = 160;
+    const h: u32 = 120;
+    var ctx = try VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = w, .height = h });
+    defer ctx.deinit();
+    var atlas = try glyph_atlas.GlyphAtlas.init(gpa, default_font_bytes, 256);
+    defer atlas.deinit();
+    try ctx.uploadUiOverlay(null, &.{});
+    const bare = try ctx.renderOffscreenFrame(gpa, .{});
+    defer gpa.free(bare);
+    // The quad lies left of the rect, as a panel does.
+    const quad_rect: shell_layout.PixelRect = .{ .x = 4, .y = 20, .w = 40, .h = 60 };
+    const quad = testT039Quad(4, 20, 44, 80, .{ 0.2, 0.8, 0.3, 1.0 });
+    try ctx.uploadUiOverlay(&atlas, &quad);
+    const frame = try ctx.renderOffscreenFrame(gpa, .{ .scene_rect = .{ .x = 60, .y = 10, .w = 90, .h = 100 } });
+    defer gpa.free(frame);
+    try std.testing.expectEqual(@as(usize, quad_rect.w * quad_rect.h), testT039DiffCount(bare, frame, w, h, quad_rect, true));
+    try std.testing.expectEqual(@as(usize, 0), testT039DiffCount(bare, frame, w, h, quad_rect, false));
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "studioPanViewportH: a pan scales by the scene rect's height (011 T039, green in T042)" {
+    // No rect: the window's height, as in 010.
+    try std.testing.expectEqual(@as(f32, 720.0), studioPanViewportH(720, null));
+    // 1280 x 720 at scale 1 with both panels open: the scene is 1020 x 624 (plan Design 1).
+    try std.testing.expectEqual(@as(f32, 624.0), studioPanViewportH(720, .{ .x = 0, .y = 72, .w = 1020, .h = 624 }));
+}
+
+test "UI segments: each draw keeps to its clip, and a null clip draws over the whole framebuffer again (011 T039, green in T041)" {
+    const gpa = std.testing.allocator;
+    const w: u32 = 160;
+    const h: u32 = 120;
+    var ctx = try VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = w, .height = h });
+    defer ctx.deinit();
+    var mesh = try testT039CubeMesh(gpa);
+    defer mesh.deinit(gpa);
+    try ctx.uploadSoaMesh(gpa, &mesh);
+    var atlas = try glyph_atlas.GlyphAtlas.init(gpa, default_font_bytes, 256);
+    defer atlas.deinit();
+    const cam = testT039Camera();
+
+    try ctx.uploadUiOverlay(null, &.{});
+    const base = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(base);
+
+    // Segment 0: a quad over the whole frame, clipped to the left strip (as a panel's body).
+    // Segment 1: a small quad on the right with a null clip (the scissor is back to the whole frame).
+    const clip: shell_layout.PixelRect = .{ .x = 0, .y = 16, .w = 60, .h = 80 };
+    const small: shell_layout.PixelRect = .{ .x = 120, .y = 40, .w = 30, .h = 40 };
+    const full_quad = testT039Quad(0, 0, @floatFromInt(w), @floatFromInt(h), .{ 0.9, 0.2, 0.2, 1.0 });
+    const small_quad = testT039Quad(120, 40, 150, 80, .{ 0.2, 0.3, 0.9, 1.0 });
+    const verts = full_quad ++ small_quad;
+    try ctx.uploadUiOverlay(&atlas, &verts);
+    const segs = [_]studio_overlay.UiDrawSegment{
+        .{ .first_vertex = 0, .vertex_count = full_quad.len, .clip = clip },
+        .{ .first_vertex = full_quad.len, .vertex_count = small_quad.len, .clip = null },
+    };
+    const frame = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .ui_segments = &segs });
+    defer gpa.free(frame);
+
+    try std.testing.expectEqual(@as(usize, clip.w * clip.h), testT039DiffCount(base, frame, w, h, clip, true));
+    try std.testing.expectEqual(@as(usize, small.w * small.h), testT039DiffCount(base, frame, w, h, small, true));
+    // Outside both: the frame without UI, 3D included.
+    var outside: usize = 0;
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            if (testT039Inside(clip, x, y) or testT039Inside(small, x, y)) continue;
+            const i = (@as(usize, y) * w + x) * 4;
+            if (!std.mem.eql(u8, base[i .. i + 4], frame[i .. i + 4])) outside += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), outside);
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+/// `std.hash.Wyhash.hash(0, bytes)` of the PNG with the grid floor and the
+/// bounding box on (011 T044, SC-011-10, FR-014), the value the GUI export,
+/// `p3 export`, and `p3_export_media` must all write: the conditions of
+/// `sc011_3_gui_png_isometric_hud_off` (one 1-step cube layer of
+/// `testWriteGuiCubeStep(0)`, 64 x 64, `applyPreset(.isometric)` on the cube's
+/// box, every HUD element off, dark theme, default background, llvmpipe) with
+/// `DisplayConfig.show_grid_floor` and `show_bounds_box` on.
+/// Taken on llvmpipe once 011 T047 drew the lines. Do not change it during 011.
+const sc011_10_png_guides_on: u64 = 0x6889f211f154f5d0;
+
+/// Exports the 64 x 64 isometric, HUD-off PNG of `sc011_3_gui_png_isometric_hud_off`
+/// through the GUI path with the guides set as given, and returns its hash.
+fn testT044GuiPngHash(env: *GuiExportTestEnv, root: []const u8, name: []const u8, grid: bool, box: bool) !u64 {
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+    env.cam = .{};
+    env.cam.applyPreset(.{ .min = .{ -1, -1, -1 }, .max = .{ 1, 1, 1 } }, .isometric);
+    env.ctx.display.show_grid_floor = grid;
+    env.ctx.display.show_bounds_box = box;
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.png);
+    settings.size_choice = .custom;
+    settings.custom_width = 64;
+    settings.custom_height = 64;
+    settings.hud = .{ .colorbar = false, .gizmo = false, .info = false };
+    env.exportGui(settings, root, name, 1280, 720, &unused_ffmpeg);
+    const path = try env.expectCompleted(name);
+    try std.testing.expectEqual([2]u32{ 64, 64 }, try testPngSize(env.io, env.gpa, path));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(env.io, path, env.gpa, .limited(1024 * 1024));
+    defer env.gpa.free(bytes);
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
+test "guides off: the GUI export PNG keeps its T007 value (011 T044, FR-012)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 1);
+    defer testFreePaths(gpa, steps);
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+
+    // Both default off.
+    try std.testing.expect(!env.ctx.display.show_grid_floor and !env.ctx.display.show_bounds_box);
+    try std.testing.expectEqual(sc011_3_gui_png_isometric_hud_off, try testT044GuiPngHash(&env, root, "off", false, false));
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "guides on: the GUI export PNG takes the value the CLI and MCP share (011 T044, green in T047)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 1);
+    defer testFreePaths(gpa, steps);
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+
+    const got = try testT044GuiPngHash(&env, root, "on", true, true);
+    if (got != sc011_10_png_guides_on) std.debug.print("sc011_10_png_guides_on: 0x{x:0>16}\n", .{got});
+    try std.testing.expect(got != sc011_3_gui_png_isometric_hud_off);
+    try std.testing.expectEqual(sc011_10_png_guides_on, got);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "screen path: with the slice on, the worker's cut mesh keeps the uncut range for the guides (011 T047 fix)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube_path = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube_path);
+    try testWriteGuiCubeStep(io, gpa, cube_path, 0);
+
+    var ctx = try VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = 64, .height = 64 });
+    defer ctx.deinit();
+    const cube: soa.BoundingBox = .{ .min = .{ -1, -1, -1 }, .max = .{ 1, 1, 1 } };
+
+    for ([_]bool{ true, false }) |slice_on| {
+        var loader = StudioLoader{ .io = io, .gpa = gpa };
+        defer loader.deinit();
+        var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+        defer ctrl.deinit();
+        try loader.loadDatasetPaths(&.{cube_path}, &ctrl, ctrl.debugState().latest_req.slice);
+        var vp = ctrl.latestParams();
+        vp.slice = .{ .enabled = slice_on, .axis = .z, .normalized_pos = 0.5 };
+        _ = ctrl.userUpdateViewportParams(vp);
+        try testRunStudioWorker(&ctrl, &loader);
+
+        // What the event loop does with the worker's result.
+        const rendered = ctrl.takeRenderedResult() orelse return error.TestExpectedRenderedResult;
+        var payload = rendered.payload;
+        defer payload.deinit();
+        try ctx.ensureSlotCount(loader.layers.layerCount());
+        var uploaded: usize = 0;
+        for (payload.entries) |*entry| {
+            if (!entry.has_mesh) continue;
+            const idx = loader.layers.findIndexById(entry.layer_id) orelse continue;
+            try uploadStudioEntry(&ctx, gpa, idx, entry);
+            uploaded += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), uploaded);
+
+        const view = ctx.unionVisibleBBox().?;
+        if (slice_on) {
+            // The camera range is the flat section; the guides keep the cube.
+            try std.testing.expectEqual(view.min[2], view.max[2]);
+        } else {
+            try std.testing.expectEqualDeep(cube, view);
+        }
+        try std.testing.expectEqualDeep(@as(?soa.BoundingBox, cube), ctx.unionVisibleGuideBBox());
+    }
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+fn testT064Key(key: window.Key, codepoint: u21, mods: window.Modifiers, os: std.Target.Os.Tag, modal: bool, text: bool, exporting: bool) StudioKeyAction {
+    return studioKeyAction(.{
+        .key = .{ .key = key, .codepoint = codepoint },
+        .mods = mods,
+        .os = os,
+        .modal_open = modal,
+        .text_input = text,
+        .exporting = exporting,
+    });
+}
+
+/// Ctrl+Z / Command+Z: the existing undo, or the menu's 「取り消し」 (the same).
+fn testT064IsUndo(a: StudioKeyAction) bool {
+    return switch (a) {
+        .undo_layer_change => true,
+        .command => |cmd| cmd == .undo_layer_removal,
+        else => false,
+    };
+}
+
+fn testT064IsQuit(a: StudioKeyAction) bool {
+    return switch (a) {
+        .command => |cmd| cmd == .quit,
+        else => false,
+    };
+}
+
+test "existing keys act the same with a modal open and not while typing (011 T064, FR-013)" {
+    const Case = struct { key: window.Key, cp: u21 = 0, want: StudioKeyAction };
+    const cases = [_]Case{
+        .{ .key = .escape, .want = .escape },
+        .{ .key = .space, .want = .toggle_play },
+        .{ .key = .left, .want = .{ .orbit = .{ -15.0, 0.0 } } },
+        .{ .key = .right, .want = .{ .orbit = .{ 15.0, 0.0 } } },
+        .{ .key = .up, .want = .{ .orbit = .{ 0.0, -15.0 } } },
+        .{ .key = .down, .want = .{ .orbit = .{ 0.0, 15.0 } } },
+        .{ .key = .character, .cp = '[', .want = .{ .slice_step = -0.05 } },
+        .{ .key = .character, .cp = ']', .want = .{ .slice_step = 0.05 } },
+    };
+    for ([_]std.Target.Os.Tag{ .linux, .windows, .macos }) |os| {
+        for ([_]bool{ false, true }) |modal| {
+            for (cases) |c_| try std.testing.expectEqualDeep(c_.want, testT064Key(c_.key, c_.cp, .{}, os, modal, false, false));
+        }
+        // Typing: Esc only stops the text input, the others reach the field or nothing.
+        try std.testing.expectEqualDeep(StudioKeyAction{ .text_key = .escape }, testT064Key(.escape, 0, .{}, os, true, true, false));
+        try std.testing.expectEqualDeep(StudioKeyAction{ .text_key = .{ .char = ' ' } }, testT064Key(.space, 0, .{}, os, true, true, false));
+        try std.testing.expectEqualDeep(StudioKeyAction{ .text_key = .{ .char = '[' } }, testT064Key(.character, '[', .{}, os, true, true, false));
+        try std.testing.expectEqualDeep(StudioKeyAction.none, testT064Key(.left, 0, .{}, os, true, true, false));
+    }
+    // Ctrl+Z undoes with and without a modal, not while typing (Linux, Windows).
+    for ([_]std.Target.Os.Tag{ .linux, .windows }) |os| {
+        for ([_]bool{ false, true }) |modal| try std.testing.expect(testT064IsUndo(testT064Key(.character, 'z', .{ .ctrl = true }, os, modal, false, false)));
+        try std.testing.expect(!testT064IsUndo(testT064Key(.character, 'z', .{ .ctrl = true }, os, true, true, false)));
+    }
+}
+
+test "macOS: Command+Z undoes like Ctrl+Z, with a modal too, not while typing (011 T064, green in T074)" {
+    for ([_]window.Modifiers{ .{ .ctrl = true }, .{ .super = true } }) |mods| {
+        for ([_]bool{ false, true }) |modal| try std.testing.expect(testT064IsUndo(testT064Key(.character, 'z', mods, .macos, modal, false, false)));
+        try std.testing.expect(!testT064IsUndo(testT064Key(.character, 'z', mods, .macos, true, true, false)));
+    }
+}
+
+test "new shortcuts run their command only with nothing modal and no typing (011 T064, green in T074)" {
+    const Case = struct { cp: u21, shift: bool = false, key: window.Key = .character, primary: bool = true, want: menu_model.Command };
+    const cases = [_]Case{
+        .{ .cp = 'o', .want = .open_file },
+        .{ .cp = 'O', .shift = true, .want = .open_folder },
+        .{ .cp = 'e', .want = .export_media },
+        .{ .cp = ',', .want = .open_settings },
+        .{ .cp = 'q', .want = .quit },
+        .{ .cp = 'b', .want = .toggle_side_panels },
+        .{ .cp = 0, .key = .f11, .primary = false, .want = .toggle_fullscreen },
+    };
+    for ([_]std.Target.Os.Tag{ .linux, .windows, .macos }) |os| {
+        for (cases) |c_| {
+            var mods: window.Modifiers = .{ .shift = c_.shift };
+            if (c_.primary) {
+                if (os == .macos) mods.super = true else mods.ctrl = true;
+            }
+            const free = testT064Key(c_.key, c_.cp, mods, os, false, false, false);
+            const want = StudioKeyAction{ .command = c_.want };
+            if (!std.meta.eql(want, free)) std.debug.print("{t} {u} {t}: got {any}\n", .{ os, c_.cp, c_.key, free });
+            try std.testing.expectEqualDeep(want, free);
+            // Not with a modal open, not while typing, not during an export.
+            for ([_][3]bool{ .{ true, false, false }, .{ true, true, false }, .{ false, false, true } }) |st| {
+                const got = testT064Key(c_.key, c_.cp, mods, os, st[0], st[1], st[2]);
+                try std.testing.expect(got != .command);
+                try std.testing.expect(!testT064IsQuit(got));
+            }
+        }
+    }
+}
+
+test "quit: q alone never quits; Ctrl+Q only with nothing modal, no typing, no export (011 T064, green in T074)" {
+    for ([_]std.Target.Os.Tag{ .linux, .windows, .macos }) |os| {
+        const primary: window.Modifiers = if (os == .macos) .{ .super = true } else .{ .ctrl = true };
+        for ([_]u21{ 'q', 'Q' }) |cp| {
+            for ([_]bool{ false, true }) |modal| {
+                try std.testing.expect(!testT064IsQuit(testT064Key(.character, cp, .{ .shift = cp == 'Q' }, os, modal, false, false)));
+            }
+        }
+        try std.testing.expect(testT064IsQuit(testT064Key(.character, 'q', primary, os, false, false, false)));
+        try std.testing.expect(!testT064IsQuit(testT064Key(.character, 'q', primary, os, true, false, false)));
+        try std.testing.expect(!testT064IsQuit(testT064Key(.character, 'q', primary, os, true, true, false)));
+        try std.testing.expect(!testT064IsQuit(testT064Key(.character, 'q', primary, os, false, false, true)));
+    }
+}
+
+test "Esc goes to the overlay's handleEscape, and with nothing open closes nothing (011 T064, FR-028)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Every state but typing hands Esc to the overlay (the loop calls `handleEscape`).
+    for ([_]bool{ false, true }) |modal| try std.testing.expectEqualDeep(StudioKeyAction.escape, testT064Key(.escape, 0, .{}, .linux, modal, false, false));
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    try std.testing.expect(!overlay.handleEscape());
+}
+
+test "Ctrl+B closes both panels when either is open and opens both when both are closed (011 T064, green in T074)" {
+    const Case = struct { left: bool, right: bool, want: [2]bool };
+    const cases = [_]Case{
+        .{ .left = true, .right = true, .want = .{ false, false } },
+        .{ .left = true, .right = false, .want = .{ false, false } },
+        .{ .left = false, .right = true, .want = .{ false, false } },
+        .{ .left = false, .right = false, .want = .{ true, true } },
+    };
+    for (cases) |c_| try std.testing.expectEqual(c_.want, studioSidePanelsToggled(.{ .left_open = c_.left, .right_open = c_.right }));
+}
+
+test "the window title stays P3 3D Studio (011 T064, FR-019)" {
+    const opts: StudioWindowOptions = .{};
+    try std.testing.expectEqualStrings("P3 3D Studio", std.mem.span(opts.title));
+}
+
+test "studioSceneRect: the left panel moves the scene, the right panel does not (011 T065, FR-001)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    // Logical 1280 x 720 with both panels open: 1020 x 624 (plan Design 1).
+    const st = testUiState(1280, 720, .{}, 1.0);
+    const both: shell_layout.PixelRect = .{ .x = 260, .y = 72, .w = 1020, .h = 624 };
+    try std.testing.expectEqual(both, studioSceneRect(&overlay, st));
+    overlay.setRightOpen(false);
+    try std.testing.expectEqual(both, studioSceneRect(&overlay, st));
+    overlay.setLeftOpen(false);
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 0, .y = 72, .w = 1280, .h = 624 }, studioSceneRect(&overlay, st));
+    overlay.setRightOpen(true);
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 0, .y = 72, .w = 1280, .h = 624 }, studioSceneRect(&overlay, st));
+    overlay.setLeftOpen(true);
+    // Scale 2: the same logical layout in physical pixels.
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 520, .y = 144, .w = 2040, .h = 1248 }, studioSceneRect(&overlay, testUiState(2560, 1440, .{}, 2.0)));
+    // The playback bar shows with data and 2 or more steps.
+    var timeline = st;
+    try std.testing.expect(overlay.shellLayout(timeline).timeline == null);
+    timeline.total_steps = 3;
+    try std.testing.expect(overlay.shellLayout(timeline).timeline != null);
+    timeline.has_dataset = false;
+    try std.testing.expect(overlay.shellLayout(timeline).timeline == null);
+}
+
+test "「3D 表示の大きさ」 exports at the scene rect of the export's start, whatever the right panel (011 T080, SC-011-11)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const cube = try std.fs.path.join(gpa, &.{ root, "cube.vtk" });
+    defer gpa.free(cube);
+    try testWriteGuiCubeStep(io, gpa, cube, 0);
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{cube});
+    defer env.deinit();
+
+    // The choice opened first is the renamed 「窓の大きさ」 (FR-012).
+    const first: studio_overlay.ExportSettings = .{};
+    try std.testing.expectEqual(studio_overlay.ExportSizeChoice.window, first.size_choice);
+
+    // Logical 1280 x 720, one step (no playback bar): the scene rect of
+    // plan Design 1, the right panel's part included (FR-001).
+    const st = testUiState(1280, 720, env.ctx.display, 1.0);
+    const Case = struct { left: bool, right: bool, want: [2]u32 };
+    const cases = [_]Case{
+        .{ .left = true, .right = true, .want = .{ 1020, 624 } },
+        .{ .left = true, .right = false, .want = .{ 1020, 624 } },
+        .{ .left = false, .right = true, .want = .{ 1280, 624 } },
+        .{ .left = false, .right = false, .want = .{ 1280, 624 } },
+    };
+    for (cases, 0..) |c_, i| {
+        env.overlay.setLeftOpen(c_.left);
+        env.overlay.setRightOpen(c_.right);
+        // What the event loop passes when ［書き出し］ starts the export.
+        const scene = studioSceneRect(&env.overlay, st);
+        try std.testing.expectEqual(c_.want, [2]u32{ scene.w, scene.h });
+
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(.png);
+        settings.size_choice = .window;
+        const plan = studio_overlay.resolveGuiExport(settings, 1, scene.w, scene.h);
+        try std.testing.expectEqual(c_.want, [2]u32{ plan.width, plan.height });
+
+        // The file is that size too (SC-011-11).
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "scene_{d}", .{i});
+        env.exportGui(settings, root, name, scene.w, scene.h, &unused_ffmpeg);
+        const path = try env.expectCompleted(name);
+        try std.testing.expectEqual(c_.want, try testPngSize(io, gpa, path));
+        env.overlay.dismissExportResult();
+
+        // The four sizes and 「その他」 ignore the scene rect, as in 011 T007.
+        const fixed = [_]struct { choice: studio_overlay.ExportSizeChoice, want: [2]u32 }{
+            .{ .choice = .hd, .want = sc011_3_gui_size_hd },
+            .{ .choice = .full_hd, .want = sc011_3_gui_size_full_hd },
+            .{ .choice = .wqhd, .want = sc011_3_gui_size_wqhd },
+            .{ .choice = .uhd, .want = sc011_3_gui_size_uhd },
+            .{ .choice = .custom, .want = sc011_3_gui_size_custom_default },
+        };
+        for (fixed) |f| {
+            settings.size_choice = f.choice;
+            const fp = studio_overlay.resolveGuiExport(settings, 1, scene.w, scene.h);
+            try std.testing.expectEqual(f.want, [2]u32{ fp.width, fp.height });
+        }
+    }
+    // Scale 2: the same layout in physical pixels.
+    env.overlay.setLeftOpen(true);
+    env.overlay.setRightOpen(false);
+    const scene2 = studioSceneRect(&env.overlay, testUiState(2560, 1440, env.ctx.display, 2.0));
+    var s2: studio_overlay.ExportSettings = .{};
+    s2.setFormat(.png);
+    const plan2 = studio_overlay.resolveGuiExport(s2, 1, scene2.w, scene2.h);
+    try std.testing.expectEqual([2]u32{ 2040, 1248 }, [2]u32{ plan2.width, plan2.height });
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "the 「（W × H）」 of 「3D 表示の大きさ」 is the scene rect the export uses (011 T080, SC-011-11)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    const Case = struct { left: bool, right: bool, w: u32, h: u32, scale: f32, steps: u32, want: ?[2]u32 };
+    const cases = [_]Case{
+        // Logical 1280 x 720, one step: the four panel states (plan Design 1).
+        .{ .left = true, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1020, 624 } },
+        .{ .left = true, .right = false, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1020, 624 } },
+        .{ .left = false, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1280, 624 } },
+        .{ .left = false, .right = false, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1280, 624 } },
+        // Scale 2: physical pixels.
+        .{ .left = true, .right = false, .w = 2560, .h = 1440, .scale = 2.0, .steps = 1, .want = .{ 2040, 1248 } },
+        // With the playback bar (3 steps): whatever the scene rect is, both agree.
+        .{ .left = true, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 3, .want = null },
+    };
+    for (cases) |c_| {
+        overlay.setLeftOpen(c_.left);
+        overlay.setRightOpen(c_.right);
+        var st = testUiState(c_.w, c_.h, .{}, c_.scale);
+        st.total_steps = c_.steps;
+        // What the event loop passes to the export when ［書き出し］ starts it.
+        const scene = studioSceneRect(&overlay, st);
+        if (c_.want) |w| try std.testing.expectEqual(w, [2]u32{ scene.w, scene.h });
+
+        var want_buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "3D 表示の大きさ（{d} × {d}）", .{ scene.w, scene.h });
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(want, overlay.exportSizeChoiceText(&buf, .window, st));
+
+        // The size the export resolves is the one the choice shows.
+        var settings: studio_overlay.ExportSettings = .{};
+        settings.setFormat(.png);
+        settings.size_choice = .window;
+        const plan = studio_overlay.resolveGuiExport(settings, c_.steps, scene.w, scene.h);
+        try std.testing.expectEqual([2]u32{ scene.w, scene.h }, [2]u32{ plan.width, plan.height });
+    }
+}
+
+test "pan drag scales by the scene rect's height, whatever the right panel (011 T065, research 2)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+    const st = testUiState(1280, 720, .{}, 1.0);
+
+    for ([_]bool{ true, false }) |right_open| {
+        overlay.setRightOpen(right_open);
+        var cam = testT039Camera();
+        var want = cam;
+        var router: StudioPointerRouter = .{ .drag_mode = .pan, .last_mx = 700.0, .last_my = 300.0 };
+        _ = router.handleMove(&overlay, &cam, st, 710.0, 320.0);
+        want.panDrag(10.0, 20.0, 624.0);
+        try std.testing.expectEqualDeep(want, cam);
+    }
+}
+
+test "studioEscapeTarget closes the top-most modal and never exits (FR-009)" {
+    // Nothing open: Escape is ignored (the app keeps running).
+    try std.testing.expectEqual(StudioEscapeTarget.nothing, studioEscapeTarget(.closed, false, false, false));
+    try std.testing.expectEqual(StudioEscapeTarget.nothing, studioEscapeTarget(.exporting_progress, false, false, true));
+    try std.testing.expectEqual(StudioEscapeTarget.export_result, studioEscapeTarget(.completed, true, true, false));
+    try std.testing.expectEqual(StudioEscapeTarget.export_result, studioEscapeTarget(.failed, false, false, false));
+    try std.testing.expectEqual(StudioEscapeTarget.fps_popup, studioEscapeTarget(.closed, true, true, false));
+    try std.testing.expectEqual(StudioEscapeTarget.file_picker, studioEscapeTarget(.configuring, false, true, true));
+    try std.testing.expectEqual(StudioEscapeTarget.export_modal, studioEscapeTarget(.configuring, false, false, true));
+}
+
+test "activeLayerHudFields follows the focused layer row (FR-008)" {
+    const primary = StudioHudFields{ .dataset_label = "base.vtu", .vertex_count = 3, .cell_count = 1, .step_time = 0.5 };
+    var rows = [_]studio_overlay.LayerRowView{
+        .{
+            .id = 0,
+            .name = "base.vtu",
+            .visible = true,
+            .representation = .auto,
+            .step_count = 10,
+            .active = true,
+            .stats = .{ .vertex_count = 3, .cell_count = 1, .step_time = 0.5 },
+        },
+        .{
+            .id = 1,
+            .name = "modified.vtu",
+            .visible = true,
+            .representation = .auto,
+            .step_count = 4,
+            .active = false,
+            .stats = .{ .vertex_count = 120, .cell_count = 40, .step_time = 0.3 },
+        },
+    };
+    // One layer: the primary label and the latest worker stats.
+    const single = activeLayerHudFields(rows[0..1], 1, primary);
+    try std.testing.expectEqualStrings("base.vtu", single.dataset_label);
+    try std.testing.expectEqual(@as(usize, 3), single.vertex_count);
+
+    // Focusing layer 1 switches label, counts, and time at once.
+    rows[0].active = false;
+    rows[1].active = true;
+    const focused = activeLayerHudFields(&rows, 2, primary);
+    try std.testing.expectEqualStrings("modified.vtu", focused.dataset_label);
+    try std.testing.expectEqual(@as(usize, 120), focused.vertex_count);
+    try std.testing.expectEqual(@as(usize, 40), focused.cell_count);
+    try std.testing.expectEqual(@as(f64, 0.3), focused.step_time);
+
+    // No active row (list truncated): fall back to the primary values.
+    rows[1].active = false;
+    const fallback = activeLayerHudFields(&rows, 2, primary);
+    try std.testing.expectEqualStrings("base.vtu", fallback.dataset_label);
+}
+
+test "detachLayerInto / reinsertStashedLayer undo one layer removal (FR-015)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const vtk = "# vtk DataFile Version 3.0\nlayer\nASCII\nDATASET POLYDATA\nPOINTS 1 float\n0 0 0\n";
+
+    var lm: layer_manager.LayerManager = .{};
+    defer lm.deinit(gpa);
+    for ([_][]const u8{ "a.vtk", "b.vtk", "c.vtk" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = vtk });
+        const path = try std.fs.path.join(gpa, &.{ root, name });
+        defer gpa.free(path);
+        _ = try lm.addFromPaths(io, gpa, &.{path}, null);
+    }
+    try lm.setActive(1);
+    lm.layers.items[1].appearance.opacity = 0.45;
+    const b_id = lm.layers.items[1].id;
+
+    var stash: layer_manager.LayerManager = .{};
+    defer stash.deinit(gpa);
+
+    // Removing the focused middle layer: same fix-up as `LayerManager.removeAt`.
+    try detachLayerInto(&lm, gpa, 1, &stash);
+    try std.testing.expectEqual(@as(usize, 2), lm.layerCount());
+    try std.testing.expectEqual(@as(usize, 1), stash.layerCount());
+    try std.testing.expectEqualStrings("c.vtk", lm.layers.items[1].name);
+    try std.testing.expectEqual(@as(usize, 1), lm.active_layer_index);
+
+    // Undo: same position, same id / appearance, focused again.
+    try lm.setActive(0);
+    try std.testing.expectEqual(@as(usize, 1), try reinsertStashedLayer(&lm, gpa, &stash, 1, true));
+    try std.testing.expectEqual(@as(usize, 3), lm.layerCount());
+    try std.testing.expectEqual(@as(usize, 0), stash.layerCount());
+    try std.testing.expectEqual(b_id, lm.layers.items[1].id);
+    try std.testing.expectEqual(@as(f32, 0.45), lm.layers.items[1].appearance.opacity);
+    try std.testing.expectEqual(@as(usize, 1), lm.active_layer_index);
+
+    // An unfocused layer 0 comes back without stealing the focus.
+    try detachLayerInto(&lm, gpa, 0, &stash);
+    try std.testing.expectEqual(@as(usize, 0), lm.active_layer_index);
+    try std.testing.expectEqual(@as(usize, 0), try reinsertStashedLayer(&lm, gpa, &stash, 0, false));
+    try std.testing.expectEqualStrings("a.vtk", lm.layers.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), lm.active_layer_index);
+
+    try std.testing.expectError(error.NothingToUndo, reinsertStashedLayer(&lm, gpa, &stash, 0, false));
+    try std.testing.expectError(error.IndexOutOfBounds, detachLayerInto(&lm, gpa, 3, &stash));
+}
+
+/// Runs `studioWorkerMain` until the controller is quiescent (every layer's
+/// first step parsed), then shuts it down. The loader stays loaded.
+fn testRunStudioWorker(ctrl: *StudioCtrl, loader: *StudioLoader) !void {
+    const worker_ctx = StudioWorkerCtx{ .ctrl = ctrl, .loader = loader };
+    _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+    const th = try std.Thread.spawn(.{}, studioWorkerMain, .{&worker_ctx});
+    ctrl.waitForQuiescence();
+    ctrl.requestShutdown();
+    th.join();
+}
+
+/// Loads `a.vtk` as the primary dataset and `b.vtk` as layer 2 (both at
+/// x = 0..1, so they overlap until Auto-Space X), the way the Studio does.
+fn testLoadTwoStudioLayers(io: std.Io, gpa: std.mem.Allocator, root: []const u8, loader: *StudioLoader, ctrl: *StudioCtrl) !void {
+    const a = try std.fs.path.join(gpa, &.{ root, "a.vtk" });
+    defer gpa.free(a);
+    const b = try std.fs.path.join(gpa, &.{ root, "b.vtk" });
+    defer gpa.free(b);
+    _ = io;
+    try loader.loadDatasetPaths(&.{a}, ctrl, ctrl.debugState().latest_req.slice);
+    _ = try loader.addLayerFromPaths(&.{b}, ctrl);
+}
+
+test "initial_auto_space_x: the worker spaces the layers along X without overlap after its first pass (005 T014 d)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try testWriteTriangleVtk(io, tmp.dir, "a.vtk", 0.0, "pressure");
+    try testWriteTriangleVtk(io, tmp.dir, "b.vtk", 0.0, "temperature");
+
+    for ([_]bool{ true, false }) |auto_space| {
+        var loader = StudioLoader{ .io = io, .gpa = gpa };
+        defer loader.deinit();
+        var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+        defer ctrl.deinit();
+        try testLoadTwoStudioLayers(io, gpa, root, &loader, &ctrl);
+
+        // The Studio's startup path for `--auto-space-x`.
+        applyStudioStartupComparison(&loader, .{ .initial_auto_space_x = auto_space });
+        try std.testing.expectEqual(auto_space, loader.pending_auto_space_x);
+        try testRunStudioWorker(&ctrl, &loader);
+
+        loader.mutex.lockUncancelable(io);
+        defer loader.mutex.unlock(io);
+        const lm = &loader.layers;
+        try std.testing.expect(!loader.pending_auto_space_x);
+        const l0 = &lm.layers.items[0];
+        const l1 = &lm.layers.items[1];
+        try std.testing.expect(l0.raw_bbox.isValid() and l1.raw_bbox.isValid());
+        const max0 = l0.raw_bbox.max[0] + l0.appearance.offset[0];
+        const min1 = l1.raw_bbox.min[0] + l1.appearance.offset[0];
+        if (auto_space) {
+            // Layer 2 starts right of layer 1's shifted extent, with a gap.
+            try std.testing.expect(min1 > max0 + 0.1);
+            try std.testing.expectEqual(@as(f32, 0.0), l1.appearance.offset[1]);
+            try std.testing.expectEqual(@as(f32, 0.0), l1.appearance.offset[2]);
+        } else {
+            // Without the flag the offsets stay at zero and the layers overlap.
+            try std.testing.expectEqual([3]f32{ 0.0, 0.0, 0.0 }, l1.appearance.offset);
+            try std.testing.expect(min1 < max0);
+        }
+    }
+}
+
+test "right HUD scalar list follows the active layer (005 FR-008)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try testWriteTriangleVtk(io, tmp.dir, "a.vtk", 0.0, "pressure");
+    try testWriteTriangleVtk(io, tmp.dir, "b.vtk", 0.0, "temperature");
+
+    var loader = StudioLoader{ .io = io, .gpa = gpa };
+    defer loader.deinit();
+    var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+    defer ctrl.deinit();
+    try testLoadTwoStudioLayers(io, gpa, root, &loader, &ctrl);
+    try testRunStudioWorker(&ctrl, &loader);
+
+    const Has = struct {
+        fn name(choices: []const studio_overlay.ScalarChoice, want: []const u8) bool {
+            for (choices) |ch| {
+                if (std.mem.indexOf(u8, ch.name, want) != null) return true;
+            }
+            return false;
+        }
+    };
+    // Same refresh the Studio loop runs when `catalog_dirty` is set (the
+    // `layer_set_active` action sets it).
+    var catalog: StudioCatalog = .{};
+    loader.mutex.lockUncancelable(io);
+    defer loader.mutex.unlock(io);
+    catalog.refreshLocked(&loader, true);
+    try std.testing.expect(Has.name(catalog.scalars(), "pressure"));
+    try std.testing.expect(!Has.name(catalog.scalars(), "temperature"));
+
+    try loader.layers.setActive(1);
+    catalog.refreshLocked(&loader, true);
+    try std.testing.expect(Has.name(catalog.scalars(), "temperature"));
+    try std.testing.expect(!Has.name(catalog.scalars(), "pressure"));
+
+    try loader.layers.setActive(0);
+    catalog.refreshLocked(&loader, true);
+    try std.testing.expect(Has.name(catalog.scalars(), "pressure"));
+}
+
+test "toolbar ［フォルダを開く］ loads the chosen folder as one sequential dataset; cancel does nothing (004 FR-006)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    for ([_][]const u8{ "step_1.vtk", "step_2.vtk", "step_10.vtk" }, 0..) |name, k| {
+        try testWriteTriangleVtk(io, tmp.dir, name, @floatFromInt(k), "p");
+    }
+
+    var folder: [4096]u8 = @splat(0);
+    @memcpy(folder[0..root.len], root);
+    var paths = [_][]u8{folder[0..root.len]};
+    const sel: dialog.Result = .{ .selected = &paths };
+    const outcome = openFolderOutcome(sel);
+    try std.testing.expectEqualStrings(root, outcome.load);
+    try std.testing.expectEqual(OpenFolderOutcome.close_picker, openFolderOutcome(.cancelled));
+    try std.testing.expectEqual(OpenFolderOutcome.keep_picker, openFolderOutcome(.unavailable));
+
+    // The `.load` path is `loadPrimaryPaths(&.{folder})`, the same load as the
+    // picker's ［このフォルダを開く］ (`load_path`) and a folder argument.
+    var loader = StudioLoader{ .io = io, .gpa = gpa };
+    defer loader.deinit();
+    var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+    defer ctrl.deinit();
+    try loader.loadDatasetPaths(&.{outcome.load}, &ctrl, ctrl.debugState().latest_req.slice);
+    try std.testing.expectEqual(@as(usize, 1), loader.layers.layerCount());
+    try std.testing.expectEqual(@as(usize, 3), loader.primarySeq().?.stepCount());
+}
+
+test "decodeFileUriAlloc parses XDnD file:// URIs and percent encoding" {
+    const gpa = std.testing.allocator;
+
+    const p1 = (try decodeFileUriAlloc(gpa, "file:///tmp/my%20data/step%231.vtk\r\nfile:///other.vtk\r\n")).?;
+    defer gpa.free(p1);
+    try std.testing.expectEqualStrings("/tmp/my data/step#1.vtk", p1);
+
+    const p2 = (try decodeFileUriAlloc(gpa, "file://localhost/home/user/test.vtu\n")).?;
+    defer gpa.free(p2);
+    try std.testing.expectEqualStrings("/home/user/test.vtu", p2);
+
+    try std.testing.expectEqual(@as(?[]u8, null), try decodeFileUriAlloc(gpa, "# comment\r\n  \r\n"));
+}
+
+test "video_exporter headless snapshot and animation export on llvmpipe with validation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectError(error.InvalidExportConfig, video_exporter.validateConfig(.{ .width = 32 }, "out.png", 1));
+    try std.testing.expectError(error.EmptyDataset, video_exporter.validateConfig(.{}, "out.png", 0));
+
+    const seq_dir = try video_exporter.resolveSequenceDirAlloc(gpa, "/tmp/demo/video.mp4");
+    defer gpa.free(seq_dir);
+    try std.testing.expectEqualStrings("/tmp/demo/video_frames", seq_dir);
+
+    const tmp_dir = "/tmp/p3-vk-video-exporter-test";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+
+    const vtk_path = tmp_dir ++ "/cube.vtk";
+    const vtk_content =
+        \\# vtk DataFile Version 3.0
+        \\Test cube
+        \\ASCII
+        \\DATASET UNSTRUCTURED_GRID
+        \\POINTS 8 float
+        \\-1 -1 -1
+        \\1 -1 -1
+        \\1 1 -1
+        \\-1 1 -1
+        \\-1 -1 1
+        \\1 -1 1
+        \\1 1 1
+        \\-1 1 1
+        \\CELLS 1 9
+        \\8 0 1 2 3 4 5 6 7
+        \\CELL_TYPES 1
+        \\12
+        \\POINT_DATA 8
+        \\SCALARS val float 1
+        \\LOOKUP_TABLE default
+        \\0 1 2 3 4 5 6 7
+        \\
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = vtk_path, .data = vtk_content });
+
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, vtk_path);
+    defer seq.deinit();
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer ctx.deinit();
+
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    // 1. PNG snapshot without HUD
+    const png_out = tmp_dir ++ "/snap.png";
+    var res_png = try video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, png_out, .{
+        .width = 96,
+        .height = 72,
+        .mode = .snapshot,
+        .show_hud = false,
+    }, null);
+    defer res_png.deinit(gpa);
+    try std.testing.expectEqual(video_exporter.ActualFormat.png, res_png.actual_format);
+    try std.testing.expectEqual(@as(u32, 1), res_png.frames_written);
+
+    const png_bytes = try std.Io.Dir.cwd().readFileAlloc(io, png_out, gpa, .limited(1024 * 1024));
+    defer gpa.free(png_bytes);
+    try std.testing.expect(png_bytes.len > 16);
+    try std.testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' }, png_bytes[0..8]);
+
+    // 2. PPM snapshot with HUD
+    const ppm_out = tmp_dir ++ "/snap.ppm";
+    var res_ppm = try video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, ppm_out, .{
+        .width = 96,
+        .height = 72,
+        .mode = .snapshot,
+        .show_hud = true,
+    }, null);
+    defer res_ppm.deinit(gpa);
+    try std.testing.expectEqual(video_exporter.ActualFormat.ppm, res_ppm.actual_format);
+
+    // 3. Slice sweep PNG sequence
+    const seq_out = tmp_dir ++ "/sweep_out";
+    var res_seq = try video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, seq_out, .{
+        .width = 96,
+        .height = 72,
+        .fps = 10,
+        .frame_count = 3,
+        .mode = .slice_sweep,
+        .format = .png_sequence,
+        .show_hud = true,
+    }, null);
+    defer res_seq.deinit(gpa);
+    try std.testing.expectEqual(video_exporter.ActualFormat.png_sequence, res_seq.actual_format);
+    try std.testing.expectEqual(@as(u32, 3), res_seq.frames_written);
+
+    const f0 = try std.Io.Dir.cwd().readFileAlloc(io, tmp_dir ++ "/sweep_out_frames/frame_0000.png", gpa, .limited(1024 * 1024));
+    defer gpa.free(f0);
+    try std.testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' }, f0[0..8]);
+
+    // 4. Turntable to .mp4 (either mp4 via ffmpeg or automatic png_sequence fallback)
+    const mp4_out = tmp_dir ++ "/turn.mp4";
+    var res_mp4 = try video_exporter.exportMedia(io, gpa, &seq, &ctx, &overlay, mp4_out, .{
+        .width = 96,
+        .height = 72,
+        .fps = 15,
+        .frame_count = 3,
+        .mode = .turntable,
+        .show_hud = true,
+    }, null);
+    defer res_mp4.deinit(gpa);
+    try std.testing.expect(res_mp4.actual_format == .mp4 or res_mp4.actual_format == .png_sequence);
+    try std.testing.expectEqual(@as(u32, 3), res_mp4.frames_written);
+
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+const StudioPointerRouter = struct {
+    const DragMode = enum { none, orbit, pan, ui };
+    const StepResult = struct {
+        ui_act: studio_overlay.UiAction = .none,
+        needs_redraw: bool = false,
+    };
+
+    drag_mode: DragMode = .none,
+    last_mx: f32 = 0.0,
+    last_my: f32 = 0.0,
+
+    fn handleMove(
+        self: *StudioPointerRouter,
+        overlay: *studio_overlay.StudioOverlay,
+        cam: *camera.OrbitCamera,
+        ui_state: studio_overlay.UiSnapshotState,
+        x: f32,
+        y: f32,
+    ) StepResult {
+        var out: StepResult = .{};
+        // Forwarded even without a drag so hover state stays current (FR-004).
+        const res = overlay.handlePointerMove(x, y, ui_state);
+        if (res.visual_changed) out.needs_redraw = true;
+        out.ui_act = res.action;
+        switch (self.drag_mode) {
+            .orbit => {
+                cam.orbitDrag(x - self.last_mx, y - self.last_my);
+                self.last_mx = x;
+                self.last_my = y;
+                out.needs_redraw = true;
+            },
+            .pan => {
+                cam.panDrag(x - self.last_mx, y - self.last_my, studioPanViewportH(ui_state.height, studioSceneRect(overlay, ui_state)));
+                self.last_mx = x;
+                self.last_my = y;
+                out.needs_redraw = true;
+            },
+            .ui, .none => {},
+        }
+        return out;
+    }
+
+    fn handleDownLeft(
+        self: *StudioPointerRouter,
+        overlay: *studio_overlay.StudioOverlay,
+        ui_state: studio_overlay.UiSnapshotState,
+        x: f32,
+        y: f32,
+        shift_down: bool,
+    ) StepResult {
+        var out: StepResult = .{};
+        const res = overlay.handlePointerDown(x, y, ui_state);
+        if (res.visual_changed) out.needs_redraw = true;
+        if (res.consumed or res.action != .none) {
+            self.drag_mode = .ui;
+            out.ui_act = res.action;
+            out.needs_redraw = true;
+        } else {
+            self.drag_mode = if (shift_down) .pan else .orbit;
+            self.last_mx = x;
+            self.last_my = y;
+        }
+        return out;
+    }
+
+    fn handleDownPan(
+        self: *StudioPointerRouter,
+        overlay: *studio_overlay.StudioOverlay,
+        ui_state: studio_overlay.UiSnapshotState,
+        x: f32,
+        y: f32,
+    ) void {
+        if (!overlay.isPointerOverUi(x, y, ui_state)) {
+            self.drag_mode = .pan;
+            self.last_mx = x;
+            self.last_my = y;
+        }
+    }
+
+    fn handleUpLeft(
+        self: *StudioPointerRouter,
+        overlay: *studio_overlay.StudioOverlay,
+        ui_state: studio_overlay.UiSnapshotState,
+        x: f32,
+        y: f32,
+    ) StepResult {
+        var out: StepResult = .{};
+        const res = overlay.handlePointerUp(x, y, ui_state);
+        if (res.visual_changed) out.needs_redraw = true;
+        out.ui_act = res.action;
+        self.drag_mode = .none;
+        return out;
+    }
+};
+
+fn testRectDiffCount(a: []const u8, b: []const u8, width: u32, height: u32, rect: studio_overlay.Rect) usize {
+    const x0: u32 = @intFromFloat(@max(0.0, @floor(rect.x)));
+    const y0: u32 = @intFromFloat(@max(0.0, @floor(rect.y)));
+    const x1: u32 = @min(width, @as(u32, @intFromFloat(@ceil(rect.x + rect.w))));
+    const y1: u32 = @min(height, @as(u32, @intFromFloat(@ceil(rect.y + rect.h))));
+    var diff: usize = 0;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const idx = (@as(usize, y) * @as(usize, width) + @as(usize, x)) * 4;
+            if (@abs(@as(i16, a[idx]) - @as(i16, b[idx])) > 2 or
+                @abs(@as(i16, a[idx + 1]) - @as(i16, b[idx + 1])) > 2 or
+                @abs(@as(i16, a[idx + 2]) - @as(i16, b[idx + 2])) > 2)
+            {
+                diff += 1;
+            }
+        }
+    }
+    return diff;
+}
+
+fn testMeanLuma(rgba: []const u8) f64 {
+    var sum: f64 = 0.0;
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i + 3 < rgba.len) : (i += 4) {
+        const luma = 0.2126 * @as(f64, @floatFromInt(rgba[i])) +
+            0.7152 * @as(f64, @floatFromInt(rgba[i + 1])) +
+            0.0722 * @as(f64, @floatFromInt(rgba[i + 2]));
+        sum += luma;
+        count += 1;
+    }
+    return if (count > 0) sum / @as(f64, @floatFromInt(count)) else 0.0;
+}
+
+test "VkContext GUI event-to-redraw pixel-diff integration tests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const width: u32 = 1280;
+    const height: u32 = 720;
+
+    const screenshot_dir: ?[]const u8 = if (builtin.link_libc) blk: {
+        const raw = std.c.getenv("P3_UI_SCREENSHOT_DIR");
+        break :blk if (raw) |ptr| std.mem.span(ptr) else null;
+    } else null;
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = width,
+        .height = height,
+    });
+    defer ctx.deinit();
+
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 1024);
+    defer overlay.deinit();
+    overlay.display_panel_open = false;
+
+    // 0. Welcome screen (Dark & Light)
+    var cam: camera.OrbitCamera = .{};
+    var ui_state = studio_overlay.UiSnapshotState{
+        .width = width,
+        .height = height,
+        .has_dataset = false,
+        .dataset_label = "",
+        .vertex_count = 0,
+        .cell_count = 0,
+        .scalar_min = 0.0,
+        .scalar_max = 1.0,
+        .step_index = 0,
+        .total_steps = 1,
+        .step_time = 0.0,
+        .is_playing = false,
+        .loop_enabled = true,
+        .fps = 15.0,
+        .slice_enabled = false,
+        .slice_axis = .z,
+        .slice_pos = 0.5,
+        .cam_basis = cam.basisVectors(),
+        .display = ctx.display,
+        .wide_lines_supported = ctx.supportsWideLines(),
+    };
+    {
+        const wverts = try overlay.buildVertices(ui_state);
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), wverts);
+        const wdark = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+        defer gpa.free(wdark);
+        try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "01_welcome_dark.png", wdark, width, height);
+
+        ui_state.display.setTheme(.light);
+        _ = ctx.setDisplayConfig(ui_state.display);
+        const wverts_l = try overlay.buildVertices(ui_state);
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), wverts_l);
+        const wlight = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+        defer gpa.free(wlight);
+        try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "02_welcome_light.png", wlight, width, height);
+        try std.testing.expect(testMeanLuma(wlight) > testMeanLuma(wdark) + 30.0);
+
+        ui_state.display.setTheme(.dark);
+        _ = ctx.setDisplayConfig(ui_state.display);
+    }
+
+    // 1. Load a POLY_LINE mesh (hello.vtk pattern) and exercise hover, press, and modal dismissal
+    var mesh = soa.SoaMesh.empty;
+    defer mesh.deinit(gpa);
+    const ring_pts = [_][3]f32{
+        .{ -1.0, -0.8, 0.0 },
+        .{ -0.4, 0.9, 0.1 },
+        .{ 0.3, -0.7, -0.1 },
+        .{ 0.9, 0.8, 0.0 },
+    };
+    for (ring_pts) |p| {
+        try mesh.appendVertex(gpa, .{ .x = p[0], .y = p[1], .z = p[2] });
+    }
+    try mesh.appendCell(gpa, .poly_line, &.{ 0, 1, 2, 3 });
+    try ctx.uploadSoaMesh(gpa, &mesh);
+    cam.applyPreset(ctx.layer_slots.items[0].mesh_bbox, .isometric);
+
+    ui_state.has_dataset = true;
+    ui_state.dataset_label = "hello.vtk";
+    ui_state.vertex_count = mesh.vertexCount();
+    ui_state.cell_count = mesh.cellCount();
+    ui_state.cam_basis = cam.basisVectors();
+    ui_state.display = ctx.display;
+
+    const layout = overlay.computeLayout(ui_state);
+    const open_btn = overlay.uiControlRect(ui_state, .{ .command = .open_file }).?;
+    const open_cx = open_btn.x + open_btn.w * 0.5;
+    const open_cy = open_btn.y + open_btn.h * 0.5;
+
+    var router: StudioPointerRouter = .{};
+
+    // The idle pointer: the center of the visible 3D area. (4, 4) was clear of
+    // every part before 011; the 011 menu bar covers it, and the gizmo moved
+    // under the picker's × (011 T066a).
+    const idle_rect = overlay.uiRegionRect(ui_state, .scene_visible).?;
+    const idle_x = idle_rect.x + idle_rect.w * 0.5;
+    const idle_y = idle_rect.y + idle_rect.h * 0.5;
+
+    // Baseline idle frame (pointer away from all buttons)
+    _ = router.handleMove(&overlay, &cam, ui_state, idle_x, idle_y);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_idle = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_idle);
+    try std.testing.expect(countNonBackgroundPixels(frame_idle) > 200);
+
+    // 2. Hover highlight without dragging -> needs_redraw == true & button pixels change
+    const hover_res = router.handleMove(&overlay, &cam, ui_state, open_cx, open_cy);
+    try std.testing.expect(hover_res.needs_redraw);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_hover = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_hover);
+    try std.testing.expect(testRectDiffCount(frame_idle, frame_hover, width, height, open_btn) > 20);
+
+    // 3. Pressed State Layer -> needs_redraw == true & button pixels change further
+    const down_res = router.handleDownLeft(&overlay, ui_state, open_cx, open_cy, false);
+    try std.testing.expect(down_res.needs_redraw);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_pressed = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_pressed);
+    try std.testing.expect(testRectDiffCount(frame_hover, frame_pressed, width, height, open_btn) > 20);
+
+    // Release opens file picker modal -> move pointer away back to idle coords
+    _ = router.handleUpLeft(&overlay, ui_state, open_cx, open_cy);
+    try std.testing.expect(overlay.isFilePickerOpen());
+    _ = router.handleMove(&overlay, &cam, ui_state, idle_x, idle_y);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_modal = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_modal);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "04_file_picker_modal.png", frame_modal, width, height);
+    try std.testing.expect(testRectDiffCount(frame_idle, frame_modal, width, height, layout.picker_card) > 5000);
+
+    // 4. 1-frame immediate modal close via ×, ［閉じる］, and outside click (zero drag)
+    const x_rect = studio_overlay.StudioOverlay.modalCloseXRect(layout.picker_card);
+    const close_rect = studio_overlay.StudioOverlay.pickerCloseRect(layout.picker_card);
+    const close_points = [_][2]f32{
+        .{ x_rect.x + x_rect.w * 0.5, x_rect.y + x_rect.h * 0.5 },
+        .{ close_rect.x + close_rect.w * 0.5, close_rect.y + close_rect.h * 0.5 },
+        .{ layout.picker_card.x - 80.0, layout.picker_card.y + 80.0 },
+    };
+    for (close_points) |pt| {
+        overlay.openFilePicker();
+        try std.testing.expect(overlay.isFilePickerOpen());
+        const d = router.handleDownLeft(&overlay, ui_state, pt[0], pt[1], false);
+        try std.testing.expect(d.needs_redraw);
+        try std.testing.expect(!overlay.isFilePickerOpen());
+        _ = router.handleUpLeft(&overlay, ui_state, pt[0], pt[1]);
+        // Back to the idle pointer, as for `frame_idle` (011 T066a).
+        _ = router.handleMove(&overlay, &cam, ui_state, idle_x, idle_y);
+
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+        const after_close = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+        defer gpa.free(after_close);
+        try std.testing.expect(testRectDiffCount(frame_modal, after_close, width, height, layout.picker_card) > 5000);
+        try std.testing.expectEqual(@as(usize, 0), testRectDiffCount(frame_idle, after_close, width, height, layout.picker_card));
+    }
+
+    // 4b. ［フォルダを開く］ (004 FR-006): without a native dialog the in-app
+    // picker opens in open-file mode, titled for a folder, with ［このフォルダを開く］.
+    // Since 011 T068 it is an item of the 「ファイル」 menu, not a toolbar button.
+    {
+        const file_menu = overlay.uiControlRect(ui_state, .{ .menu = .file }).?;
+        const mx = file_menu.x + file_menu.w * 0.5;
+        const my = file_menu.y + file_menu.h * 0.5;
+        _ = router.handleDownLeft(&overlay, ui_state, mx, my, false);
+        _ = router.handleUpLeft(&overlay, ui_state, mx, my);
+        const folder_btn = overlay.uiControlRect(ui_state, .{ .command = .open_folder }).?;
+        const fx = folder_btn.x + folder_btn.w * 0.5;
+        const fy = folder_btn.y + folder_btn.h * 0.5;
+        const fd = router.handleDownLeft(&overlay, ui_state, fx, fy, false);
+        try std.testing.expect(fd.needs_redraw);
+        _ = router.handleUpLeft(&overlay, ui_state, fx, fy);
+        try std.testing.expect(overlay.isFilePickerOpen());
+        try std.testing.expectEqual(studio_overlay.PickerMode.open_file, overlay.pickerMode());
+        try std.testing.expect(overlay.picker_for_open_folder);
+        _ = router.handleMove(&overlay, &cam, ui_state, idle_x, idle_y);
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+        const frame_folder = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+        defer gpa.free(frame_folder);
+        try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "04b_open_folder_picker.png", frame_folder, width, height);
+        // The menu closed with the picker open.
+        try std.testing.expect(overlay.uiRegionRect(ui_state, .menu_dropdown) == null);
+        // Not the ［開く］ picker: the title differs (「開くフォルダを選択」, not
+        // 「ファイルを選択」). The highlighted toolbar button compared before
+        // 011 T068 is gone.
+        try std.testing.expect(testRectDiffCount(frame_modal, frame_folder, width, height, layout.picker_card) > 20);
+        overlay.closeFilePicker();
+    }
+
+    // 5. Display Settings card + hello.vtk screenshot + Dark/Light toggle
+    overlay.display_panel_open = true;
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_display_dark = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_display_dark);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "03_hello_lines_display_dark.png", frame_display_dark, width, height);
+
+    const theme_rect = overlay.uiControlRect(ui_state, .{ .theme = .light }).?; // ライト (`UI-024`)
+    const theme_res = router.handleDownLeft(
+        &overlay,
+        ui_state,
+        theme_rect.x + theme_rect.w * 0.5,
+        theme_rect.y + theme_rect.h * 0.5,
+        false,
+    );
+    try std.testing.expect(theme_res.needs_redraw);
+    try std.testing.expectEqual(studio_overlay.UiAction{ .set_theme = .light }, theme_res.ui_act);
+    _ = router.handleUpLeft(&overlay, ui_state, theme_rect.x + theme_rect.w * 0.5, theme_rect.y + theme_rect.h * 0.5);
+
+    ui_state.display.setTheme(.light);
+    _ = ctx.setDisplayConfig(ui_state.display);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_display_light = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_display_light);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "03b_hello_lines_display_light.png", frame_display_light, width, height);
+    try std.testing.expect(testMeanLuma(frame_display_light) > testMeanLuma(frame_display_dark) + 30.0);
+
+    // 6. Export Modal screenshot (Dark theme, with 3 granular HUD toggles)
+    ui_state.display.setTheme(.dark);
+    _ = ctx.setDisplayConfig(ui_state.display);
+    overlay.display_panel_open = false;
+    overlay.openExportModal(.video);
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_export = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_export);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "05_export_modal.png", frame_export, width, height);
+
+    // 6b. H.264 chosen: the warning under the video settings (`EXP-016`).
+    const saved_settings = overlay.export_settings;
+    overlay.export_settings.setFormat(.mp4);
+    try std.testing.expect(overlay.export_settings.setCodec(.h264));
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_export_h264 = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_export_h264);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "05b_export_modal_h264_warning.png", frame_export_h264, width, height);
+    overlay.export_settings = saved_settings;
+
+    // 7. Export Progress & Completed Modal screenshots (FR-010)
+    overlay.beginExportProgress();
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_export_prog = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_export_prog);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "08a_export_progress_modal.png", frame_export_prog, width, height);
+
+    try overlay.finishExportCompleted("C:\\Users\\kitamura\\Downloads\\rbc_overlay.mp4");
+    // Which ffmpeg wrote it (`EXP-015`).
+    try overlay.setExportResultFfmpeg(.{ .path = "C:\\Program Files\\p3\\ffmpeg.exe", .source = .bundled });
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_export_done = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_export_done);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "08_export_completed_modal.png", frame_export_done, width, height);
+    overlay.dismissExportResult();
+
+    // The three export cards each change the picture: modal, 「書き出し中...」, completed.
+    try ctx.uploadUiOverlay(null, &.{});
+    const frame_no_ui = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_no_ui);
+    for ([_][]const u8{ frame_export, frame_export_prog, frame_export_done }) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f, frame_no_ui));
+    }
+    try std.testing.expect(!std.mem.eql(u8, frame_export, frame_export_prog));
+    try std.testing.expect(!std.mem.eql(u8, frame_export_prog, frame_export_done));
+
+    // 7b. Progress card redrawn during the export (FR-001): no 3D behind it, and
+    // the bar and the count follow the frames.
+    const card_12 = try overlay.buildExportProgressVertices(ui_state, .{ .frames_done = 12, .frames_total = 60, .stage = .frames, .spinner_tick = 0 });
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), card_12);
+    const frame_card_12 = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .skip_mesh = true });
+    defer gpa.free(frame_card_12);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "08b_export_progress_card.png", frame_card_12, width, height);
+    const card_48 = try overlay.buildExportProgressVertices(ui_state, .{ .frames_done = 48, .frames_total = 60, .stage = .frames, .spinner_tick = 0 });
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), card_48);
+    const frame_card_48 = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .skip_mesh = true });
+    defer gpa.free(frame_card_48);
+    const card_fin = try overlay.buildExportProgressVertices(ui_state, .{ .frames_done = 60, .frames_total = 60, .stage = .finishing, .spinner_tick = 3 });
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), card_fin);
+    const frame_card_fin = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .skip_mesh = true });
+    defer gpa.free(frame_card_fin);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "08c_export_finishing_card.png", frame_card_fin, width, height);
+    try std.testing.expect(!std.mem.eql(u8, frame_card_12, frame_card_48));
+    try std.testing.expect(!std.mem.eql(u8, frame_card_48, frame_card_fin));
+    try std.testing.expect(!std.mem.eql(u8, frame_card_12, frame_export_prog));
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+
+    // 8. YouTube-style FPS selector popup screenshot (FR-007)
+    ui_state.total_steps = 12;
+    ui_state.step_index = 4;
+    ui_state.fps = 30.0;
+    overlay.fps_popup_open = true;
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_fps = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_fps);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "06_fps_popup.png", frame_fps, width, height);
+    overlay.fps_popup_open = false;
+
+    // 9. Multi-layer VTK overlay + Layer panel screenshot (FR-011)
+    var mesh2 = soa.SoaMesh.empty;
+    defer mesh2.deinit(gpa);
+    const tri_pts = [_][3]f32{
+        .{ -0.7, -0.5, 0.35 },
+        .{ 0.7, -0.5, 0.35 },
+        .{ 0.0, 0.85, 0.35 },
+        .{ 0.0, 0.0, -0.65 },
+    };
+    const tri_scalars = [_]f32{ 0.1, 0.45, 0.95, 0.7 };
+    for (tri_pts, tri_scalars) |p, s| {
+        try mesh2.appendVertex(gpa, .{ .x = p[0], .y = p[1], .z = p[2], .scalar = s });
+    }
+    try mesh2.appendCell(gpa, .triangle, &.{ 0, 1, 2 });
+    try mesh2.appendCell(gpa, .triangle, &.{ 0, 1, 3 });
+    try mesh2.appendCell(gpa, .triangle, &.{ 1, 2, 3 });
+    try mesh2.appendCell(gpa, .triangle, &.{ 2, 0, 3 });
+    try ctx.ensureSlotCount(2);
+    try ctx.uploadSoaMeshToSlot(gpa, 1, &mesh2);
+    const layer_rows = [_]studio_overlay.LayerRowView{
+        .{ .id = 1, .name = "hello.vtk", .visible = true, .representation = .wireframe, .step_count = 1, .active = false },
+        .{ .id = 2, .name = "rbc_0004.vtu", .visible = true, .representation = .surface, .step_count = 12, .active = true },
+    };
+    ui_state.layers = &layer_rows;
+    ui_state.layer_count = layer_rows.len;
+    overlay.layer_panel_open = true;
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_layers = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_layers);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "07_layers_multilayer.png", frame_layers, width, height);
+
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "005 multi-simulation comparison: side-by-side, unified color scale, translucent tint, 3D offset, and compare HUD" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const width: u32 = 1280;
+    const height: u32 = 720;
+
+    const screenshot_dir: ?[]const u8 = if (builtin.link_libc) blk: {
+        const raw = std.c.getenv("P3_UI_SCREENSHOT_DIR");
+        break :blk if (raw) |ptr| std.mem.span(ptr) else null;
+    } else null;
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = width,
+        .height = height,
+    });
+    defer ctx.deinit();
+
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 1024);
+    defer overlay.deinit();
+    overlay.display_panel_open = false;
+    overlay.layer_panel_open = true;
+
+    var m0 = soa.SoaMesh{ .has_scalar = true };
+    defer m0.deinit(gpa);
+    for ([_][3]f32{ .{ -0.75, -0.65, -0.1 }, .{ 0.75, -0.65, -0.1 }, .{ 0.0, 0.85, -0.1 } }, [_]f32{ 0.0, 5.0, 10.0 }) |p, s| {
+        try m0.appendVertex(gpa, .{ .x = p[0], .y = p[1], .z = p[2], .scalar = s });
+    }
+    try m0.appendCell(gpa, .triangle, &.{ 0, 1, 2 });
+
+    var m1 = soa.SoaMesh{ .has_scalar = true };
+    defer m1.deinit(gpa);
+    for ([_][3]f32{ .{ -0.65, -0.55, 0.15 }, .{ 0.65, -0.55, 0.15 }, .{ 0.0, 0.75, 0.15 } }, [_]f32{ 5.0, 15.0, 25.0 }) |p, s| {
+        try m1.appendVertex(gpa, .{ .x = p[0], .y = p[1], .z = p[2], .scalar = s });
+    }
+    try m1.appendCell(gpa, .triangle, &.{ 0, 1, 2 });
+
+    try ctx.ensureSlotCount(2);
+    try ctx.uploadSoaMeshToSlot(gpa, 0, &m0);
+    try ctx.uploadSoaMeshToSlot(gpa, 1, &m1);
+
+    var cam: camera.OrbitCamera = .{};
+    cam.applyPreset(ctx.unionVisibleBBox().?, .front);
+
+    const st0 = layer_manager.computeMeshStats(&m0, 2, 10, 0.2);
+    // Layer 2 has its own step count, so its local step differs from layer 1's
+    // (the right HUD step line follows the active layer, FR-008).
+    const st1 = layer_manager.computeMeshStats(&m1, 3, 4, 0.75);
+
+    // The layer manager the Studio keeps; the worker copies each layer's
+    // `raw_bbox` and `stats` from its step cache (`studioWorkerMain` pass 1).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var lm: layer_manager.LayerManager = .{};
+    defer lm.deinit(gpa);
+    for ([_][]const u8{ "case_baseline.vtk", "case_modified.vtk" }) |name| {
+        try testWriteTriangleVtk(io, tmp.dir, name, 0.0, "p");
+        const path = try std.fs.path.join(gpa, &.{ root, name });
+        defer gpa.free(path);
+        _ = try lm.addFromPaths(io, gpa, &.{path}, null);
+    }
+    lm.comparison = .{ .layout = .overlay, .color_scale = .global_unified, .show_compare_hud = true };
+    lm.layers.items[0].raw_bbox = m0.computeBoundingBox();
+    lm.layers.items[1].raw_bbox = m1.computeBoundingBox();
+    lm.layers.items[0].stats = st0;
+    lm.layers.items[1].stats = st1;
+    var rows = [_]studio_overlay.LayerRowView{
+        .{
+            .id = 10,
+            .name = "case_baseline.vtu",
+            .visible = true,
+            .representation = .surface,
+            .step_count = 10,
+            .active = true,
+            .tint_rgb = layer_manager.paletteTint(0),
+            .stats = st0,
+        },
+        .{
+            .id = 11,
+            .name = "case_modified.vtu",
+            .visible = true,
+            .representation = .surface,
+            .step_count = 4,
+            .active = false,
+            .tint_rgb = layer_manager.paletteTint(1),
+            .stats = st1,
+        },
+    };
+
+    var ui_state = studio_overlay.UiSnapshotState{
+        .width = width,
+        .height = height,
+        .has_dataset = true,
+        .dataset_label = "case_baseline.vtu",
+        .vertex_count = 3,
+        .cell_count = 1,
+        .scalar_min = 0.0,
+        .scalar_max = 25.0,
+        .step_index = 2,
+        .total_steps = 10,
+        .step_time = 0.2,
+        .is_playing = false,
+        .loop_enabled = true,
+        .fps = 30.0,
+        .slice_enabled = false,
+        .slice_axis = .x,
+        .slice_pos = 0.5,
+        .cam_basis = cam.basisVectors(),
+        .display = ctx.display,
+        .layer_count = 2,
+        .layers = &rows,
+        .comparison = .{ .layout = .overlay, .color_scale = .global_unified, .show_compare_hud = true },
+    };
+
+    // 1. Unified vs Per-Layer scalar range changes rendered mesh colors (C1)
+    try ctx.setSlotEffectiveScalarRange(0, .{ .min = 0.0, .max = 25.0 });
+    try ctx.setSlotEffectiveScalarRange(1, .{ .min = 0.0, .max = 25.0 });
+    try ctx.uploadUiOverlay(null, &.{});
+    const frame_unified = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_unified);
+
+    try ctx.setSlotEffectiveScalarRange(0, null);
+    try ctx.setSlotEffectiveScalarRange(1, null);
+    const frame_per_layer = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_per_layer);
+    try std.testing.expect(testRectDiffCount(frame_unified, frame_per_layer, width, height, .{ .x = 400, .y = 150, .w = 480, .h = 420 }) > 500);
+
+    // 2. Side-by-Side split viewport renders geometry in both left and right panes (C2)
+    try ctx.setSlotEffectiveScalarRange(0, .{ .min = 0.0, .max = 25.0 });
+    try ctx.setSlotEffectiveScalarRange(1, .{ .min = 0.0, .max = 25.0 });
+    ui_state.comparison.layout = .side_by_side;
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_sbs = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam, .layout = .side_by_side });
+    defer gpa.free(frame_sbs);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "09_side_by_side_compare.png", frame_sbs, width, height);
+    try std.testing.expect(testRectDiffCount(frame_unified, frame_sbs, width, height, .{ .x = 0, .y = 0, .w = 1280, .h = 720 }) > 15_000);
+
+    // 3. (T014 c) Overlay mode with a 50 % translucent solid-tint layer (C3). The
+    // appearance is set on the layer manager and pushed to the GPU slots by
+    // `syncLiveSlotAppearances`, as the Studio loop does.
+    ui_state.comparison.layout = .overlay;
+    try std.testing.expectEqual(layer_manager.ComparisonLayoutMode.overlay, lm.comparison.layout);
+    lm.layers.items[1].appearance.color_mode = .solid_tint;
+    lm.layers.items[1].appearance.tint_rgb = layer_manager.paletteTint(1);
+    lm.layers.items[1].appearance.opacity = 1.0;
+    syncLiveSlotAppearances(&ctx, &lm);
+    try ctx.uploadUiOverlay(null, &.{});
+    const frame_opaque_tint = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_opaque_tint);
+
+    // 005 US1/AC3: layer 1 at opacity 0.45 with a solid tint.
+    lm.layers.items[1].appearance.opacity = 0.45;
+    syncLiveSlotAppearances(&ctx, &lm);
+    try std.testing.expectEqual(@as(f32, 0.45), ctx.layer_slots.items[1].appearance.opacity);
+    for (&rows, lm.layers.items) |*row, *layer| {
+        row.opacity = layer.appearance.opacity;
+        row.color_mode = layer.appearance.color_mode;
+        row.tint_rgb = layer.appearance.tint_rgb;
+        row.offset = layer.appearance.offset;
+    }
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_translucent = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_translucent);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "10_translucent_tint_overlay.png", frame_translucent, width, height);
+    try std.testing.expect(testRectDiffCount(frame_opaque_tint, frame_translucent, width, height, .{ .x = 450, .y = 200, .w = 380, .h = 320 }) > 1_000);
+
+    // 4. (T014 d) Auto-Space X: `autoSpaceLayersX` places the layers side by side
+    // from their `raw_bbox`; the offsets shift the slots without re-upload (C4).
+    lm.layers.items[1].appearance.opacity = 1.0;
+    lm.layers.items[1].appearance.color_mode = .scalar_colormap;
+    lm.autoSpaceLayersX();
+    syncLiveSlotAppearances(&ctx, &lm);
+    {
+        const off0 = lm.layers.items[0].appearance.offset[0];
+        const off1 = lm.layers.items[1].appearance.offset[0];
+        try std.testing.expect(off1 > off0);
+        try std.testing.expect(lm.layers.items[1].raw_bbox.min[0] + off1 > lm.layers.items[0].raw_bbox.max[0] + off0);
+        try std.testing.expectEqual(off1, ctx.layer_slots.items[1].appearance.offset[0]);
+    }
+    for (&rows, lm.layers.items) |*row, *layer| {
+        row.opacity = layer.appearance.opacity;
+        row.color_mode = layer.appearance.color_mode;
+        row.offset = layer.appearance.offset;
+    }
+    cam.applyPreset(ctx.unionVisibleBBox().?, .isometric);
+    ui_state.cam_basis = cam.basisVectors();
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_offset = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_offset);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "11_offset_parallel_compare.png", frame_offset, width, height);
+    try std.testing.expect(testRectDiffCount(frame_unified, frame_offset, width, height, .{ .x = 320, .y = 140, .w = 640, .h = 440 }) > 5_000);
+
+    // 5. StudioOverlay comparison controls hit-testing (C1..C5)
+    const sbs_btn = overlay.uiRevealControl(ui_state, .{ .compare = .side_by_side }).?;
+    const hit_sbs = overlay.handlePointerDown(sbs_btn.x + sbs_btn.w * 0.5, sbs_btn.y + sbs_btn.h * 0.5, ui_state);
+    _ = overlay.handlePointerUp(sbs_btn.x + sbs_btn.w * 0.5, sbs_btn.y + sbs_btn.h * 0.5, ui_state);
+    try std.testing.expectEqual(studio_overlay.UiAction{ .set_comparison_layout = .side_by_side }, hit_sbs.action);
+
+    const auto_btn = overlay.uiRevealControl(ui_state, .{ .compare = .auto_space }).?;
+    const hit_auto = overlay.handlePointerDown(auto_btn.x + auto_btn.w * 0.5, auto_btn.y + auto_btn.h * 0.5, ui_state);
+    _ = overlay.handlePointerUp(auto_btn.x + auto_btn.w * 0.5, auto_btn.y + auto_btn.h * 0.5, ui_state);
+    try std.testing.expectEqual(studio_overlay.UiAction.layers_auto_space_x, hit_auto.action);
+
+    // 6. Active-layer HUD sync (FR-008): focusing layer 2 rebinds the right HUD through
+    // `activeLayerHudFields`, the helper the Studio loop uses; the card's step line
+    // reads the active row (layer 1: 3 / 10, layer 2: 4 / 4).
+    var step_buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=0.20", studio_overlay.activeLayerStepLine(&step_buf, ui_state).?);
+    // The name, vertex, cell and step lines are in the left panel's 「データ」
+    // section (011 T070). 5. scrolled the panel to the comparison controls, so
+    // bring the section back into view and draw the layer-1 frame at that
+    // scroll: both frames compared below must share it (011 T070).
+    _ = overlay.uiRevealControl(ui_state, .{ .section = .data }).?;
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_before_hud = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_before_hud);
+    const data_body_before = overlay.uiRegionRect(ui_state, .{ .left_section_body = 0 }).?;
+    const step_rect_before = overlay.uiRegionRect(ui_state, .data_step_line).?;
+    try lm.setActive(1);
+    rows[0].active = false;
+    rows[1].active = true;
+    rows[1].color_mode = .scalar_colormap;
+    try std.testing.expectEqualStrings("ステップ: 4 / 4  t=0.75", studio_overlay.activeLayerStepLine(&step_buf, ui_state).?);
+    const primary_hud: StudioHudFields = .{
+        .dataset_label = ui_state.dataset_label,
+        .vertex_count = ui_state.vertex_count,
+        .cell_count = ui_state.cell_count,
+        .step_time = ui_state.step_time,
+    };
+    const hud = activeLayerHudFields(&rows, rows.len, primary_hud);
+    try std.testing.expectEqualStrings("case_modified.vtu", hud.dataset_label);
+    ui_state.dataset_label = hud.dataset_label;
+    ui_state.vertex_count = hud.vertex_count;
+    ui_state.cell_count = hud.cell_count;
+    ui_state.step_time = hud.step_time;
+    try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+    const frame_active_hud = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    defer gpa.free(frame_active_hud);
+    try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "12_active_layer_hud_sync.png", frame_active_hud, width, height);
+    const data_body = overlay.uiRegionRect(ui_state, .{ .left_section_body = 0 }).?;
+    const step_rect = overlay.uiRegionRect(ui_state, .data_step_line).?;
+    // Same rects: the scroll did not move between the two frames.
+    try std.testing.expectEqual(data_body_before, data_body);
+    try std.testing.expectEqual(step_rect_before, step_rect);
+    try std.testing.expect(testRectDiffCount(frame_before_hud, frame_active_hud, width, height, data_body) > 50);
+    try std.testing.expect(testRectDiffCount(frame_before_hud, frame_active_hud, width, height, step_rect) > 30);
+
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan 1.4 C ABI bindings (translated from system headers for Zig 0.17.1).
+// Entry points forward to runtime-loaded dispatch tables (see `Dispatch`).
+// ---------------------------------------------------------------------------
+
+test "pin (refactor step 6): ProgressPresenter.hook and ProgressPresenter.finish" {
+    // Pins the current behavior (refactor step 6): expected values are the current outputs, not the spec.
+    const gpa = std.testing.allocator;
+    var clk: TestProgressClock = .{ .step_ns = 10_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = gpa, .clock = &clk };
+    defer screen.deinit();
+    var p: ProgressPresenter = screen.presenter();
+    const hook = p.hook();
+    try std.testing.expectEqual(@intFromPtr(&p), @intFromPtr(hook.ctx));
+
+    // First report: drawn at once at the clock's start (1 s, spinner tick 10).
+    hook.func(hook.ctx, testProgress(0, 5, .frames));
+    // 10 ms later: not due.
+    hook.func(hook.ctx, testProgress(1, 5, .frames));
+    try std.testing.expectEqual(@as(usize, 1), screen.views.items.len);
+    try std.testing.expectEqual(@as(usize, 2), screen.drains);
+    try std.testing.expectEqual(studio_overlay.ExportProgressView{ .frames_done = 0, .frames_total = 5, .stage = .frames, .spinner_tick = 10 }, screen.views.items[0]);
+    try std.testing.expectEqual(@as(?i128, 1_000_000_000), p.last_redraw_ns);
+
+    // `finish` reads 1.02 s, sleeps 13_333_334 ns, and draws 5 / 5 at 1_043_333_334 ns.
+    p.finish(5);
+    try std.testing.expectEqual(@as(u32, 1), clk.sleeps);
+    try std.testing.expectEqual(@as(u64, 13_333_334), clk.slept_ns);
+    try std.testing.expectEqual(@as(usize, 2), screen.views.items.len);
+    try std.testing.expectEqual(studio_overlay.ExportProgressView{ .frames_done = 5, .frames_total = 5, .stage = .finishing, .spinner_tick = 10 }, screen.views.items[1]);
+    try std.testing.expectEqual(@as(?i128, 1_043_333_334), p.last_redraw_ns);
+    try std.testing.expectEqualSlices(u8, "dwdw", screen.calls.items);
+
+    // 5 / 5 already drawn: nothing more.
+    p.finish(5);
+    try std.testing.expectEqual(@as(usize, 2), screen.views.items.len);
+    try std.testing.expectEqual(@as(u32, 1), clk.sleeps);
+}
+
+/// Launches the full interactive 3D Studio window (`platform/window.zig`) with
+/// mouse orbit/pan/zoom, background dataset loading & plane slicing via
+/// `PlaybackController`, Japanese HUD/file-picker overlay via `StudioOverlay`,
+/// OS drag-and-drop, display settings (`DisplayConfig`), and PNG/MP4 export.
+pub fn runStudioWindow(
+    vk: *VkContext,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    initial_path: ?[]const u8,
+    opts: StudioWindowOptions,
+) !StudioRunStats {
+    var pw = try vk.openPresentWindow(gpa, opts.title);
+    defer pw.deinit(vk);
+    const win = pw.win;
+    const surface = pw.surface;
+
+    // The window may be larger than requested (Win32 Per-Monitor DPI scales the
+    // initial client area), so the swapchain starts from the real framebuffer size.
+    const fb_size = win.framebufferSize();
+    var sw = try SwapchainState.init(vk, surface, fb_size.w, fb_size.h);
+    defer sw.deinit(vk.device, vk.command_pool);
+
+    // UI scale of the window (FR-007), read again every loop iteration; the
+    // atlas starts at the side that fits glyphs at this scale.
+    var cur_ui_scale = ui_scale.clampUiScale(win.contentScale());
+    var overlay = try studio_overlay.StudioOverlay.init(
+        io,
+        gpa,
+        opts.font_bytes orelse default_font_bytes,
+        ui_scale.atlasDim(cur_ui_scale),
+    );
+    defer overlay.deinit();
+    // Remembered export folder (`last_export_dir`); without a config folder the
+    // export modal starts in the working folder.
+    overlay.initExportStateFromProcessEnv() catch {};
+
+    var loader = StudioLoader{
+        .io = io,
+        .gpa = gpa,
+    };
+    defer loader.deinit();
+
+    var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+    defer ctrl.deinit();
+
+    ctrl.setFps(opts.initial_fps);
+    // Keep the worker requests in step with a representation preset by the caller.
+    if (vk.display.representation != .auto) {
+        _ = ctrl.setRepresentation(vk.display.representation);
+    }
+    const init_slice: StudioCtrl.SliceConfig = .{
+        .enabled = opts.initial_slice_enabled,
+        .axis = opts.initial_slice_axis,
+        .normalized_pos = opts.initial_slice_pos,
+    };
+
+    var dataset_label_buf: [256]u8 = undefined;
+    var dataset_label_len: usize = 0;
+    var has_dataset = false;
+
+    var toast_buf: [160]u8 = undefined;
+    var toast_len: usize = 0;
+    var toast_remaining_ns: i96 = 0;
+
+    var catalog: StudioCatalog = .{};
+    var layer_rows: StudioLayerRows = .{};
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+    const text = StudioText{
+        .label_buf = &dataset_label_buf,
+        .label_len = &dataset_label_len,
+        .toast_buf = &toast_buf,
+        .toast_len = &toast_len,
+        .toast_remaining_ns = &toast_remaining_ns,
+    };
+    var has_fitted_cam = false;
+
+    // Two or more positional paths form ONE sequential layer (`openPaths`);
+    // otherwise `initial_path` opens as before.
+    var single_initial: [1][]const u8 = undefined;
+    const initial_list: []const []const u8 = blk: {
+        if (opts.initial_paths.len >= 2) break :blk opts.initial_paths;
+        const p = initial_path orelse break :blk &.{};
+        single_initial[0] = p;
+        break :blk single_initial[0..];
+    };
+    if (initial_list.len > 0) {
+        // `loadPrimaryPaths` starts from the latest requested slice.
+        _ = ctrl.updateSlice(init_slice);
+        if (loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, initial_list, "読込失敗")) {
+            // No load toast at startup (only failures are reported).
+            text.clearToast();
+
+            // `view --scalar` / `--time-var`. The scalar field count is known only after
+            // the worker parses the first step, so the scalar is resolved then.
+            const initial_axis: ?u32 = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                loader.pending_scalar = opts.initial_scalar;
+                const spec = opts.initial_time_var orelse break :blk null;
+                const seq = loader.primarySeq() orelse break :blk null;
+                if (seq.findTimeAxis(spec)) |id| break :blk id;
+                // `TimeValue` and CSV columns appear only after a scan; the worker runs it
+                // for the first request.
+                loader.pending_time_var = spec;
+                loader.scan_requested = true;
+                break :blk null;
+            };
+            if (initial_axis) |id| _ = ctrl.setTimeAxis(id);
+        }
+    } else {
+        _ = ctrl.resetDataset(1, init_slice);
+    }
+    // `--layer <path>`: each path is one extra overlay layer.
+    for (opts.layer_paths) |layer_path| {
+        addLayerPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{layer_path});
+    }
+    applyStudioStartupComparison(&loader, opts);
+
+    const worker_ctx = StudioWorkerCtx{
+        .ctrl = &ctrl,
+        .loader = &loader,
+    };
+    const worker_thread = try std.Thread.spawn(.{}, studioWorkerMain, .{&worker_ctx});
+    defer {
+        ctrl.requestShutdown();
+        worker_thread.join();
+    }
+
+    // Fitted at the aspect `host.fit_aspect` (`data-model.md` 10).
+    var cam: camera.OrbitCamera = .{};
+    var active_step_time: f64 = 0.0;
+    var active_raw_verts: usize = 0;
+    var active_raw_cells: usize = 0;
+    var active_slice_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
+    var active_slice_enabled: bool = opts.initial_slice_enabled;
+    // Layer 0's source bounds waiting for the first camera fit.
+    var fit_source: ?soa.BoundingBox = null;
+
+    var running = true;
+    var needs_redraw = true;
+    var frames_rendered: u32 = 0;
+
+    var router: StudioPointerRouter = .{};
+    // Status bar values (FR-009): memory read once a second, and the
+    // activity of the last drawn frame (a change draws again).
+    var memory_meter: StudioMemoryMeter = .{};
+    var drawn_activity: ?studio_overlay.UiSnapshotState.Activity = null;
+
+    var last_tick = std.Io.Clock.Timestamp.now(io, .awake);
+
+    while (running) {
+        const now_tick = std.Io.Clock.Timestamp.now(io, .awake);
+        const dt_ns = last_tick.durationTo(now_tick).raw.nanoseconds;
+        last_tick = now_tick;
+
+        // The window may have moved to a screen with another scale. Never
+        // during an export: that runs inside one iteration of this loop.
+        if (applyUiScaleChange(&overlay, &cur_ui_scale, win.contentScale())) needs_redraw = true;
+
+        if (toast_remaining_ns > 0) {
+            toast_remaining_ns -= dt_ns;
+            if (toast_remaining_ns <= 0) {
+                toast_remaining_ns = 0;
+                toast_len = 0;
+                needs_redraw = true;
+            }
+        }
+        // Undo lives only while its removal toast is on screen (expired or
+        // replaced by another toast: the stashed layer is released).
+        if (host.hasUndo() and !host.undoToastShown(text.shown())) host.dropUndo(gpa);
+
+        if (ctrl.tickPlaybackNs(dt_ns)) {
+            needs_redraw = true;
+        }
+
+        if (ctrl.takeRenderedResult()) |rendered| {
+            var payload = rendered.payload;
+            defer payload.deinit();
+
+            const n_layers = loader.layers.layerCount();
+            trimStudioSlots(vk, n_layers);
+            vk.ensureSlotCount(n_layers) catch {};
+
+            var need_wireframe_retry = false;
+            for (payload.entries) |*entry| {
+                const idx = loader.layers.findIndexById(entry.layer_id) orelse continue;
+                const layer = &loader.layers.layers.items[idx];
+                if (loadingLayerCommitted(host.loading_layer, layer.id, entry)) host.loading_layer = null;
+                vk.setSlotVisible(idx, layer.visible) catch {};
+                if (!layer.visible) continue;
+
+                if (entry.has_mesh) {
+                    if (uploadStudioEntry(vk, gpa, idx, entry)) |_| {
+                        loader.layers.markUploaded(idx, entry.local_step) catch {};
+                        loader.confirmGpuKey(io, layer.id, entry.key);
+                    } else |err| {
+                        loader.invalidateGpuKey(io, layer.id);
+                        toast_len = formatToast(&toast_buf, "GPU転送失敗: {s}", .{@errorName(err)});
+                        toast_remaining_ns = 3 * std.time.ns_per_s;
+                    }
+                } else if (entry.already_on_gpu) {
+                    loader.layers.markUploaded(idx, entry.local_step) catch {};
+                } else if (entry.failed) {
+                    toast_len = formatToast(&toast_buf, "レイヤー読込失敗: {s}", .{layer.name});
+                    toast_remaining_ns = 3 * std.time.ns_per_s;
+                }
+
+                if (vk.setSlotRepresentation(idx, layer.representation) catch false) {
+                    layer.uploaded_step = null;
+                    loader.invalidateGpuKey(io, layer.id);
+                    need_wireframe_retry = true;
+                }
+            }
+            if (need_wireframe_retry) {
+                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+            }
+
+            // Live-appearance rule (`layer_sync.qnt`): always apply live LayerAppearance
+            // and unified/per-layer effective scalar ranges from `loader.layers`.
+            syncLiveSlotAppearances(vk, &loader.layers);
+
+            if (payload.entries.len > 0) {
+                const active_idx = @min(loader.layers.active_layer_index, payload.entries.len - 1);
+                const ae = &payload.entries[active_idx];
+                active_step_time = ae.stats.step_time;
+                active_raw_verts = ae.stats.vertex_count;
+                active_raw_cells = ae.stats.cell_count;
+            }
+            active_slice_enabled = payload.slice_enabled;
+            active_slice_plane = payload.slice_plane_world;
+            if (!has_fitted_cam and payload.union_shifted_bbox.isValid()) {
+                fit_source = payload.union_shifted_bbox;
+            }
+
+            // Scalar / time variable names for the variable card, and the dataset
+            // shape the controller clamps `setActiveScalar` / `setTimeAxis` against.
+            var reset_shape: ?StudioCtrl.DatasetShape = null;
+            var scan_finished = false;
+            var initial_scalar_idx: ?usize = null;
+            var initial_time_axis: ?u32 = null;
+            var missing_scalar: ?[]const u8 = null;
+            var missing_time_var: ?[]const u8 = null;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                catalog.refreshLocked(&loader, true);
+                if (loader.primarySeq() != null and (loader.shape_scalar_count != catalog.primary_scalar_count or
+                    loader.shape_time_count != catalog.time_axis_count))
+                {
+                    loader.shape_scalar_count = catalog.primary_scalar_count;
+                    loader.shape_time_count = catalog.time_axis_count;
+                    reset_shape = .{
+                        .total_steps = catalog.total_steps,
+                        .scalar_field_count = catalog.primary_scalar_count,
+                        .time_axis_count = catalog.time_axis_count,
+                    };
+                }
+                scan_finished = loader.scan_done;
+                loader.scan_done = false;
+
+                if (loader.pending_scalar) |spec| {
+                    if (loader.primaryCachedMeshLocked()) |m| {
+                        loader.pending_scalar = null;
+                        if (dataset_sequence.findScalarField(m, spec)) |idx| {
+                            initial_scalar_idx = idx;
+                        } else {
+                            missing_scalar = spec;
+                        }
+                    }
+                }
+                if (loader.pending_time_var) |spec| {
+                    if (scan_finished) {
+                        loader.pending_time_var = null;
+                        const found = if (loader.primarySeq()) |sq| sq.findTimeAxis(spec) else null;
+                        if (found) |id| {
+                            initial_time_axis = id;
+                        } else {
+                            missing_time_var = spec;
+                        }
+                    }
+                }
+            }
+            if (reset_shape) |shape| {
+                // Keeps step / slice / representation / selections; stops playback.
+                _ = ctrl.resetDatasetShape(shape, ctrl.latestParams());
+            }
+            // After `resetDatasetShape`: it sets the counts these ids are clamped against.
+            if (initial_time_axis) |id| _ = ctrl.setTimeAxis(id);
+            if (initial_scalar_idx) |idx| {
+                vk.display.active_scalar_idx = idx;
+                if (loader.layers.layerCount() > 0) loader.layers.layers.items[0].active_scalar_idx = idx;
+                _ = ctrl.setActiveScalar(idx);
+            }
+            if (scan_finished) {
+                toast_len = formatToast(&toast_buf, "時間変数の候補: {d} 件", .{catalog.time_len});
+                toast_remaining_ns = 3 * std.time.ns_per_s;
+            }
+            if (missing_scalar) |spec| {
+                toast_len = formatToast(&toast_buf, "スカラー変数が見つかりません: {s}", .{spec});
+                toast_remaining_ns = 3 * std.time.ns_per_s;
+            } else if (missing_time_var) |spec| {
+                toast_len = formatToast(&toast_buf, "時間変数が見つかりません: {s}", .{spec});
+                toast_remaining_ns = 3 * std.time.ns_per_s;
+            }
+            needs_redraw = true;
+        }
+
+        // Scalar choices for a newly focused layer (or after a layer change):
+        // read directly from the in-memory `LayerStepCache` without re-parsing!
+        if (host.catalog_dirty) {
+            host.catalog_dirty = false;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                catalog.refreshLocked(&loader, true);
+            }
+            needs_redraw = true;
+        }
+
+        loader.layers.setGlobalStep(ctrl.playbackSnapshot().current_step);
+        syncLiveSlotAppearances(vk, &loader.layers);
+        if (fit_source) |src| {
+            fit_source = null;
+            cam = studioFitOpened(vk, &loader.layers, src, &host);
+            has_fitted_cam = true;
+            needs_redraw = true;
+        }
+        layer_rows.refresh(&loader.layers);
+
+        const snap_pb = ctrl.playbackSnapshot();
+        const snap_dbg = ctrl.debugState();
+        const cur_slice = snap_dbg.latest_req.slice;
+        const hud = activeLayerHudFields(layer_rows.view(), layer_rows.count, .{
+            .dataset_label = dataset_label_buf[0..dataset_label_len],
+            .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
+            .cell_count = active_raw_cells,
+            .step_time = active_step_time,
+        });
+        // A layer being added that is gone or hidden is no longer waited for.
+        if (host.loading_layer) |id| {
+            if (loadingLayerAbandoned(&loader.layers, id)) host.loading_layer = null;
+        }
+        const activity = studioActivity(overlay.exportModalPhase() == .exporting_progress, snap_dbg.worker_state == .busy, layer_rows.count, host.loading_layer != null);
+        if (drawn_activity != activity) needs_redraw = true;
+        if (memory_meter.tick(now_tick.raw.nanoseconds)) needs_redraw = true;
+        const ui_state = studio_overlay.UiSnapshotState{
+            .width = sw.extent.width,
+            .height = sw.extent.height,
+            .ui_scale = cur_ui_scale,
+            .has_dataset = has_dataset,
+            .dataset_label = hud.dataset_label,
+            .vertex_count = hud.vertex_count,
+            .cell_count = hud.cell_count,
+            .scalar_min = activeLayerScalarRange(vk, &loader.layers).min,
+            .scalar_max = activeLayerScalarRange(vk, &loader.layers).max,
+            .step_index = snap_pb.current_step,
+            .total_steps = snap_pb.total_steps,
+            .step_time = hud.step_time,
+            .is_playing = snap_pb.is_playing,
+            .loop_enabled = snap_pb.loop_enabled,
+            .fps = snap_pb.fps,
+            .slice_enabled = cur_slice.enabled,
+            .slice_axis = cur_slice.axis,
+            .slice_pos = cur_slice.normalized_pos,
+            .cam_basis = cam.basisVectors(),
+            .toast_text = if (toast_len > 0) toast_buf[0..toast_len] else null,
+            .toast_undo = host.undoToastShown(text.shown()),
+            .display = vk.display,
+            .wide_lines_supported = vk.supportsWideLines(),
+            .scalar_choices = catalog.scalars(),
+            .active_scalar_idx = activeLayerScalarIdx(&loader.layers, snap_pb.active_scalar_idx),
+            .time_axis_choices = catalog.timeAxes(),
+            .active_time_axis = snap_pb.time_axis_id,
+            .time_sources_scanned = catalog.scanned,
+            .layer_count = layer_rows.count,
+            .layers = layer_rows.view(),
+            .comparison = loader.layers.comparison,
+            .activity = activity,
+            .memory_mb = memory_meter.mb,
+            .gpu_name = vk.deviceName(),
+        };
+
+        while (win.pollEvent()) |ev| {
+            var ui_act: studio_overlay.UiAction = .none;
+            // The overlay opens its folder picker itself (export modal ［フォルダを選択］);
+            // the host notices the transition and offers the native dialog first.
+            const picker_was_open = overlay.isFilePickerOpen();
+            switch (ev) {
+                .close_requested => running = false,
+                .resize => |r| {
+                    if (r.w != sw.extent.width or r.h != sw.extent.height) {
+                        try sw.recreate(vk, surface, r.w, r.h);
+                        needs_redraw = true;
+                    }
+                },
+                .file_drop => |drop| {
+                    // `drop.path` is only valid until the next `pollEvent`; the loader copies it.
+                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{drop.path}, "D&D読込失敗");
+                    needs_redraw = true;
+                },
+                .file_drop_batch => |batch| {
+                    // Several files in one drop: ONE sequential layer (`openPaths`),
+                    // replacing the layers like a single drop. The paths are only valid
+                    // until the next `pollEvent`; the loader copies what it keeps.
+                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, batch.paths, "D&D読込失敗");
+                    needs_redraw = true;
+                },
+                .pointer_move => |p| {
+                    const r = router.handleMove(&overlay, &cam, ui_state, p.x, p.y);
+                    if (r.needs_redraw) needs_redraw = true;
+                    ui_act = r.ui_act;
+                },
+                .pointer_down => |b| switch (b.button) {
+                    .left => {
+                        const r = router.handleDownLeft(&overlay, ui_state, b.x, b.y, win.modifiers().shift);
+                        if (r.needs_redraw) needs_redraw = true;
+                        ui_act = r.ui_act;
+                    },
+                    .middle, .right => {
+                        router.handleDownPan(&overlay, ui_state, b.x, b.y);
+                    },
+                    .other => {},
+                },
+                .pointer_up => |b| {
+                    if (b.button == .left) {
+                        const r = router.handleUpLeft(&overlay, ui_state, b.x, b.y);
+                        if (r.needs_redraw) needs_redraw = true;
+                        ui_act = r.ui_act;
+                    }
+                    router.drag_mode = .none;
+                },
+                .wheel => |w| {
+                    const pos = win.pointerPosition();
+                    if (!overlay.handleScroll(pos.x, pos.y, w.delta_y, ui_state)) {
+                        cam.zoomWheel(w.delta_y);
+                    }
+                    needs_redraw = true;
+                },
+                .key_down => |k| switch (studioKeyAction(.{
+                    .key = k,
+                    .mods = win.modifiers(),
+                    .modal_open = studioModalOpen(&overlay),
+                    .text_input = overlay.isTextInputActive(),
+                    .exporting = overlay.exportModalPhase() == .exporting_progress,
+                })) {
+                    .none => {},
+                    // The export modal's file-name field takes keys before the shortcuts.
+                    .text_key => |tk| {
+                        const res = overlay.handleTextKey(tk);
+                        if (res.visual_changed) needs_redraw = true;
+                        ui_act = res.action;
+                    },
+                    // Closes the top-most one only; never exits the app (`FR-028`).
+                    .escape => if (overlay.handleEscape()) {
+                        needs_redraw = true;
+                    },
+                    .toggle_play => {
+                        _ = ctrl.togglePlay();
+                        needs_redraw = true;
+                    },
+                    .orbit => |d| {
+                        cam.orbitDrag(d[0], d[1]);
+                        needs_redraw = true;
+                    },
+                    // Ctrl+Z: same as clicking the layer-removal toast (`FR-015`).
+                    .undo_layer_change => ui_act = .undo_layer_change,
+                    .slice_step => |delta| {
+                        var sc = ctrl.debugState().latest_req.slice;
+                        sc.enabled = true;
+                        sc.normalized_pos = std.math.clamp(sc.normalized_pos + delta, 0.0, 1.0);
+                        _ = ctrl.updateSlice(sc);
+                        needs_redraw = true;
+                    },
+                    // As the menu item, nothing while it is Disabled (`FR-020`).
+                    .command => |cmd| {
+                        ui_act = overlay.runKeyCommand(cmd, ui_state);
+                        needs_redraw = true;
+                    },
+                },
+                .key_up => {},
+            }
+            if (!picker_was_open and overlay.isFilePickerOpen() and overlay.pickerMode() == .choose_folder) {
+                interceptFolderPicker(io, gpa, &overlay, &host);
+                needs_redraw = true;
+            }
+            if (ui_act == .command and ui_act.command == .toggle_fullscreen) {
+                // F11 / 「表示」>「全画面表示」 (FR-016): the size change comes as a resize event.
+                studioToggleFullscreen(win, &overlay, text);
+                needs_redraw = true;
+            } else if (ui_act != .none) {
+                try handleStudioUiAction(
+                    vk,
+                    io,
+                    gpa,
+                    ui_act,
+                    &overlay,
+                    &ctrl,
+                    &loader,
+                    &cam,
+                    &host,
+                    text,
+                    &has_dataset,
+                    &has_fitted_cam,
+                );
+                needs_redraw = true;
+                if (host.quit_requested) running = false;
+            }
+            // The layer-add fallback ends with the picker (closed or confirmed).
+            if (host.pending_layer_add and !overlay.isFilePickerOpen()) host.pending_layer_add = false;
+            if (host.reset_drag) {
+                // A native dialog may have swallowed the pointer release.
+                host.reset_drag = false;
+                router.drag_mode = .none;
+            }
+        }
+        // OS repaint requests (X11 Expose, Win32 WM_PAINT, initial show).
+        if (win.takeRedrawRequest()) needs_redraw = true;
+
+        if (needs_redraw or opts.max_frames != null) {
+            // Actions of this batch may have added / removed layers.
+            layer_rows.refresh(&loader.layers);
+            const pb_now = ctrl.playbackSnapshot();
+            const dbg_now = ctrl.debugState();
+            const sl_now = dbg_now.latest_req.slice;
+            const hud_now = activeLayerHudFields(layer_rows.view(), layer_rows.count, .{
+                .dataset_label = dataset_label_buf[0..dataset_label_len],
+                .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
+                .cell_count = active_raw_cells,
+                .step_time = active_step_time,
+            });
+            const draw_ui_state = studio_overlay.UiSnapshotState{
+                .width = sw.extent.width,
+                .height = sw.extent.height,
+                .ui_scale = cur_ui_scale,
+                .has_dataset = has_dataset,
+                .dataset_label = hud_now.dataset_label,
+                .vertex_count = hud_now.vertex_count,
+                .cell_count = hud_now.cell_count,
+                .scalar_min = activeLayerScalarRange(vk, &loader.layers).min,
+                .scalar_max = activeLayerScalarRange(vk, &loader.layers).max,
+                .step_index = pb_now.current_step,
+                .total_steps = pb_now.total_steps,
+                .step_time = hud_now.step_time,
+                .is_playing = pb_now.is_playing,
+                .loop_enabled = pb_now.loop_enabled,
+                .fps = pb_now.fps,
+                .slice_enabled = sl_now.enabled,
+                .slice_axis = sl_now.axis,
+                .slice_pos = sl_now.normalized_pos,
+                .cam_basis = cam.basisVectors(),
+                .toast_text = if (toast_len > 0) toast_buf[0..toast_len] else null,
+                .toast_undo = host.undoToastShown(text.shown()),
+                .display = vk.display,
+                .wide_lines_supported = vk.supportsWideLines(),
+                .scalar_choices = catalog.scalars(),
+                .active_scalar_idx = activeLayerScalarIdx(&loader.layers, pb_now.active_scalar_idx),
+                .time_axis_choices = catalog.timeAxes(),
+                .active_time_axis = pb_now.time_axis_id,
+                .time_sources_scanned = catalog.scanned,
+                .layer_count = layer_rows.count,
+                .layers = layer_rows.view(),
+                .comparison = loader.layers.comparison,
+                // Actions of this batch may have started an export or added a layer.
+                .activity = studioActivity(overlay.exportModalPhase() == .exporting_progress, dbg_now.worker_state == .busy, layer_rows.count, host.loading_layer != null),
+                .memory_mb = memory_meter.mb,
+                .gpu_name = vk.deviceName(),
+            };
+            drawn_activity = draw_ui_state.activity;
+            // The camera fits of this window's actions use this area (FR-032).
+            host.scene_rect = studioSceneRect(&overlay, draw_ui_state);
+            const verts = try overlay.buildVertices(draw_ui_state);
+            try vk.uploadUiOverlay(overlay.atlasPtr(), verts);
+
+            // Point size comes from `vk.display` (Display Settings card).
+            const render_params = RenderParams{
+                .slice_plane = active_slice_plane,
+                .slice_enabled = active_slice_enabled,
+                .orbit_camera = cam,
+                .layout = loader.layers.comparison.layout,
+                .ui_scale = cur_ui_scale,
+                .ui_segments = overlay.drawSegments(),
+                .scene_rect = studioSceneRect(&overlay, draw_ui_state),
+            };
+            sw.drawFrame(vk, render_params) catch |err| switch (err) {
+                error.OutOfDate => {
+                    try sw.recreate(vk, surface, sw.extent.width, sw.extent.height);
+                    continue;
+                },
+                else => return err,
+            };
+            frames_rendered += 1;
+            needs_redraw = false;
+
+            // `exportProgressFlushInv`: the blocking export starts only after a frame
+            // showing 「書き出し中...」 was presented (this `drawFrame` returned without
+            // error for vertices built in `exporting_progress`).
+            if (host.pending_export) |req| {
+                switch (pendingExportStep(overlay.exportModalPhase(), overlay.isExportProgressPainted(), true)) {
+                    .wait => needs_redraw = true,
+                    .drop => host.pending_export = null,
+                    .run => {
+                        host.pending_export = null;
+                        var real_clock: IoProgressClock = .{ .io = io };
+                        // The bands and panels under the scrim are drawn from a copy
+                        // of this frame's state, in an arena of this export (FR-009).
+                        var screen_arena = std.heap.ArenaAllocator.init(gpa);
+                        defer screen_arena.deinit();
+                        const screen = studioExportScreenState(screen_arena.allocator(), draw_ui_state) catch null;
+                        var target: GuiProgressTarget = .{ .vk = vk, .sw = &sw, .surface = surface, .win = win, .overlay = &overlay, .screen = screen, .memory = &memory_meter };
+                        var presenter = target.presenter(real_clock.clock());
+                        // 「3D 表示の大きさ」 is the scene area's physical size (SC-011-11).
+                        const scene = studioSceneRect(&overlay, draw_ui_state);
+                        const exit = exportFromStudioModalFitted(vk, &presenter, io, gpa, req, &overlay, &ctrl, &loader, &cam, host.fit_aspect, text, scene.w, scene.h, opts.ffmpeg_candidates);
+                        // Read after the last drain in `leave`, so a late resize counts.
+                        if (target.needs_recreate) {
+                            const fb = win.framebufferSize();
+                            if (fb.w > 0 and fb.h > 0) try sw.recreate(vk, surface, fb.w, fb.h);
+                        }
+                        if (exit.close_requested) running = false;
+                        // The slots hold export meshes now: upload every layer again
+                        // through a fresh atomic worker request.
+                        host.slot0_key = null;
+                        loader.clearAllGpuKeys(io);
+                        loader.layers.invalidateAllUploads();
+                        _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+                        host.blocked = true;
+                        needs_redraw = true;
+                    },
+                }
+            }
+
+            if (opts.max_frames) |limit| {
+                if (frames_rendered >= limit) {
+                    running = false;
+                }
+            }
+        } else {
+            // PlatformWindow has no blocking wait; idle briefly instead of spinning.
+            std.Io.sleep(io, .fromMilliseconds(4), .awake) catch {};
+        }
+
+        if (host.blocked) {
+            // Time spent in a native dialog or an export is not playback time.
+            host.blocked = false;
+            last_tick = std.Io.Clock.Timestamp.now(io, .awake);
+        }
+    }
+
+    _ = c.vkDeviceWaitIdle(vk.device);
+    const final_pb = ctrl.playbackSnapshot();
+    return .{
+        .frames_rendered = frames_rendered,
+        .validation_errors = vk.validationErrorCount(),
+        .final_step = final_pb.current_step,
+    };
+}

@@ -1,0 +1,121 @@
+//! P3 core library root module exporting I/O, data structures, SIMD parsers,
+//! plane slicing, Quint-verified job queue, Vulkan 1.4 renderer, and CLI commands.
+
+const std = @import("std");
+
+pub const platform_mmap = @import("platform").mmap;
+pub const platform_paths = @import("platform").paths;
+pub const platform_dialog = @import("platform").dialog;
+pub const platform_window = @import("platform").window;
+pub const process_memory = @import("platform").process_memory;
+pub const env_vars = @import("platform").env_vars;
+pub const mmap_file = @import("io").mmap_file;
+pub const zip_source = @import("io").zip_source;
+pub const tar_source = @import("io").tar_source;
+pub const soa_mesh = @import("data").soa_mesh;
+pub const gen_arena = @import("data").gen_arena;
+pub const dataset_sequence = @import("mesh").dataset_sequence;
+pub const layer_manager = @import("mesh").layer_manager;
+pub const simd_scan = @import("parse").simd_scan;
+pub const csv_parser = @import("parse").csv_parser;
+pub const vtk_legacy = @import("parse").vtk_legacy;
+pub const vtu_xml = @import("parse").vtu_xml;
+pub const pvd_parser = @import("parse").pvd_parser;
+pub const plane_slice = @import("mesh").plane_slice;
+pub const job_queue = @import("sync").job_queue;
+pub const playback_controller = @import("mesh").playback_controller;
+pub const camera = @import("render").camera;
+pub const scene_guides = @import("render").scene_guides;
+pub const vk_context = @import("render").vk_context;
+pub const mvp_math = @import("render").mvp_math;
+pub const vk_setup = @import("render").vk_setup;
+pub const vk_c = @import("render").vk_c;
+pub const ui_vertex = @import("render").ui_vertex;
+pub const studio_host = @import("studio").studio_host;
+pub const ttf_rasterizer = @import("font").ttf_rasterizer;
+pub const glyph_atlas = @import("font").glyph_atlas;
+pub const design_tokens = @import("base").design_tokens;
+pub const vector_icons = @import("ui").vector_icons;
+pub const ui_scale = @import("base").ui_scale;
+pub const studio_overlay = @import("ui").studio_overlay;
+pub const overlay_layout = @import("ui").overlay_layout;
+pub const text_utf8 = @import("ui").text_utf8;
+pub const picker_logic = @import("ui").picker_logic;
+pub const overlay_logic = @import("ui").overlay_logic;
+pub const ui_state = @import("ui").ui_state;
+pub const shell_layout = @import("base").shell_layout;
+pub const export_hud_layout = @import("ui").export_hud_layout;
+pub const menu_model = @import("ui").menu_model;
+pub const help_texts = @import("ui").help_texts;
+pub const overlay_texts = @import("ui").overlay_texts;
+pub const toolbar_model = @import("ui").toolbar_model;
+pub const png_writer = @import("export").png_writer;
+pub const apng_writer = @import("export").apng_writer;
+pub const jpeg_writer = @import("export").jpeg_writer;
+pub const gif_writer = @import("export").gif_writer;
+pub const svg_writer = @import("export").svg_writer;
+pub const video_exporter = @import("media").video_exporter;
+pub const svg_frames = @import("media").svg_frames;
+pub const frame_sink = @import("media").frame_sink;
+pub const frame_render = @import("media").frame_render;
+pub const ffmpeg_job = @import("media").ffmpeg_job;
+pub const export_config = @import("export_config");
+pub const ffmpeg_locator = @import("export").ffmpeg_locator;
+pub const mcp_server = @import("mcp").server;
+pub const tool_options = @import("mcp").tool_options;
+pub const dataset_summary = @import("mcp").dataset_summary;
+pub const commands = @import("cli").commands;
+pub const cli_flags = @import("cli").flags;
+pub const mesh_io = @import("cli").mesh_io;
+
+pub const version = @import("base").version;
+pub const versionString = version.versionString;
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = platform_mmap;
+    _ = platform_paths;
+    _ = platform_dialog;
+    _ = platform_window;
+    _ = process_memory;
+    _ = mmap_file;
+    _ = zip_source;
+    _ = tar_source;
+    _ = soa_mesh;
+    _ = gen_arena;
+    _ = dataset_sequence;
+    _ = layer_manager;
+    _ = simd_scan;
+    _ = csv_parser;
+    _ = vtk_legacy;
+    _ = vtu_xml;
+    _ = pvd_parser;
+    _ = plane_slice;
+    _ = job_queue;
+    _ = playback_controller;
+    _ = camera;
+    _ = scene_guides;
+    _ = vk_context;
+    _ = ttf_rasterizer;
+    _ = glyph_atlas;
+    _ = design_tokens;
+    _ = vector_icons;
+    _ = studio_overlay;
+    _ = shell_layout;
+    _ = export_hud_layout;
+    _ = menu_model;
+    _ = help_texts;
+    _ = png_writer;
+    _ = apng_writer;
+    _ = jpeg_writer;
+    _ = gif_writer;
+    _ = svg_writer;
+    _ = video_exporter;
+    _ = ffmpeg_locator;
+    _ = mcp_server;
+    _ = commands;
+}
+
+test "root smoke test" {
+    try std.testing.expectEqualStrings("0.1.0", versionString());
+}

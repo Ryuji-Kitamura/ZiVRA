@@ -1,0 +1,167 @@
+description = "Perform a non-destructive cross-feature consistency analysis across every specs/*/ feature, reporting duplicated, superseded, and conflicting requirements as input for consolidating the specification."
+
+prompt = """
+
+## User Input
+
+```text
+{{args}}
+```
+
+You **MUST** consider the user input before proceeding (if not empty). It may narrow the
+feature set (e.g. `004 005`) or name a focus (e.g. `layers`, `export`).
+
+## Goal
+
+`/speckit.analyze` checks one feature at a time. This command looks **across** all features
+under `specs/` and finds what has piled up between them: requirements restated in several
+features, requirements a later feature replaced or changed, requirements that still
+contradict each other, and references to things that no longer exist. The report is the
+input for consolidating the features into one current specification.
+
+## Operating Constraints
+
+**STRICTLY READ-ONLY**: Do **not** modify any files. Output a structured analysis report.
+Offer an optional consolidation plan (the user must explicitly approve before any edits).
+
+**Later features are evidence, not authority**: A later feature changing an earlier
+requirement is reported as `superseded` only when the later text explicitly replaces,
+removes, or redefines it (or the code shows the later behaviour). When it is unclear which
+one is in force, report `conflict`, not `superseded`.
+
+**Constitution Authority**: `.specify/memory/constitution.md` is non-negotiable. A
+requirement in any feature that conflicts with a MUST principle is CRITICAL. If the
+constitution is an unfilled template, skip constitution checks.
+
+## Execution Steps
+
+### 1. Collect Features
+
+From the repo root, list `specs/NNN-*/` directories (3+ digit numeric prefix, the same rule
+`create-new-feature.sh` uses) that contain `spec.md`, ordered by their numeric prefix. Apply
+the user-input filter if any. If `specs/current/spec.md` exists (the consolidated current
+specification), also load it as the BASELINE: report features whose requirements are not yet
+reflected in it, and baseline entries that a later feature contradicts. For each feature record:
+
+- FEATURE_ID = directory name (e.g. `004-ux-and-layers`) and its number (`004`)
+- SPEC, PLAN, TASKS, DATA_MODEL (`data-model.md`), CONTRACTS (`contracts/*.md`),
+  RESEARCH (`research.md`) — each optional except SPEC
+
+Do **not** use `check-prerequisites.sh` or `.specify/feature.json`: they select one feature.
+
+### 2. Load Artifacts (Progressive Disclosure)
+
+Per feature, load only:
+
+- **spec.md**: Overview / baseline statement, Functional Requirements, Success Criteria,
+  User Stories with acceptance scenarios, Edge Cases, Key Entities
+- **plan.md**: stated baseline, technical decisions, named files / modules
+- **data-model.md**: entity and field names with constraints
+- **contracts/**: CLI flags, MCP tools, exit codes, JSON field names
+- **tasks.md**: task IDs and their requirement references only (for coverage of
+  superseded requirements)
+
+Also load `.specify/memory/constitution.md`.
+
+### 3. Build the Cross-Feature Inventory
+
+- **Requirement inventory**: one key per requirement, qualified by feature:
+  `NNN/FR-###`, `NNN/SC-###`, `NNN/US#/AC#`. Record a one-line normalized statement of
+  what it obligates (subject, behaviour, measurable value).
+- **Topic clusters**: group requirements from different features that govern the same
+  behaviour (same file/module, same UI control, same CLI flag / MCP tool, same entity
+  field, same limit or threshold).
+- **Interface inventory**: CLI flags, subcommands, exit codes, MCP tool names and
+  parameters, file formats, entity fields — with the feature(s) defining each.
+- **Name inventory**: file paths, functions, types, UI labels the artifacts name.
+
+### 4. Detection Passes
+
+Limit to 60 findings total; aggregate the rest in an overflow summary.
+
+#### A. Cross-Feature Duplication
+- The same obligation restated in two or more features (same behaviour and values).
+  Name the most complete statement as the canonical one.
+
+#### B. Superseded / Changed Requirements
+- A later feature replaces, removes, narrows, widens, or changes a value of an earlier
+  requirement (thresholds, defaults, exit codes, UI layout, behaviour). Record
+  old → new, and whether the earlier feature's text still reads as in force.
+
+#### C. Unresolved Conflicts
+- Two features state incompatible obligations and neither explicitly overrides the other.
+
+#### D. Interface Drift
+- CLI flags / exit codes / MCP tools / JSON fields / entity fields defined differently in
+  different features (renamed, retyped, re-defaulted, removed without note).
+
+#### E. Stale References
+- File paths, functions, types, or UI labels named in an earlier feature that a later
+  feature or the current code renamed or removed. When checking code, search `src/` for
+  the name; report `not found` only after searching.
+
+#### F. Terminology Drift
+- The same concept named differently across features (Japanese and English labels
+  included), or one name used for different concepts.
+
+#### G. Constitution Alignment
+- Any requirement in any feature conflicting with a MUST principle.
+
+### 5. Severity Assignment
+
+- **CRITICAL**: constitution MUST violation; an unresolved conflict on core behaviour
+- **HIGH**: superseded requirement whose old text still reads as in force; interface drift
+  on CLI / MCP / file formats; conflict on a secondary behaviour
+- **MEDIUM**: cross-feature duplication; stale references; terminology drift on user-facing
+  labels
+- **LOW**: wording-only duplication, internal naming drift
+
+### 6. Produce the Cross-Feature Analysis Report
+
+Output Markdown (no file writes):
+
+## Cross-Feature Specification Analysis
+
+| ID | Category | Severity | Locations (feature/file:line) | Summary | Consolidation |
+|----|----------|----------|-------------------------------|---------|---------------|
+| B1 | Superseded | HIGH | 003/spec.md:L110, 005/spec.md:L98 | Old → new | Keep 005 wording; mark 003 superseded |
+
+(IDs are stable and prefixed by category letter.)
+
+**Requirement Status Map** — every inventoried requirement, one row each:
+
+| Requirement | Status | Canonical / Replaced By | Notes |
+|-------------|--------|-------------------------|-------|
+
+Status is one of `active` (only statement, still in force), `canonical` (the statement to
+keep among duplicates), `duplicate-of <key>`, `superseded-by <key>`, `conflict`,
+`obsolete` (removed by a later feature or code with no replacement).
+
+**Interface Summary** — the current definition of each CLI flag / exit code / MCP tool /
+entity field, the feature it comes from, and any earlier conflicting definition.
+
+**Metrics:**
+
+- Features analysed, requirements inventoried
+- Counts by status (active / canonical / duplicate / superseded / conflict / obsolete)
+- Counts by finding category and severity
+- Estimated size of a consolidated spec (requirements remaining after removing
+  duplicates and superseded entries)
+
+### 7. Offer Consolidation
+
+Ask the user whether to draft a consolidated current specification from the Requirement
+Status Map (keeping `active` and `canonical` entries, resolving `conflict` entries only with
+the user's decision). Do NOT write it automatically.
+
+## Operating Principles
+
+- **NEVER modify files**
+- **NEVER hallucinate**: cite feature/file:line for every finding; report absent sections
+  as absent
+- **Deterministic results**: rerunning without changes should give the same IDs and counts
+- **Report zero issues gracefully**
+
+## Context
+
+{{args}}"""

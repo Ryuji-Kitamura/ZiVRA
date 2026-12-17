@@ -1,0 +1,26 @@
+# Tasks: 配布ライセンスと動画書き出しの見直し（`007-license-and-video`）
+
+- [x] T001 現行仕様（`specs/current/spec.md`）に 007 の差分を反映する。追加: PLAT-005〜007・EXP-014〜016。変更: EXP-002・EXP-012・EXP-AC02・EXP-AC06・CLI・MCP・`ExportConfig`。
+- [x] T002 [US4] `LICENSE`（gnu.org の GPL-3.0 の全文）、`README.md`（GPL-3.0-or-later、同梱物の名前・版・ライセンス・入手先）、`licenses/`（ソースの tarball から取り出したライセンス文と、Gen Interface JP の OFL）を置く。
+- [x] T003 [US1] ffmpeg のビルド環境を置く（`tools/ffmpeg/Dockerfile`・`build.sh`・`sources.txt`）。ソースの版を固定し、sha256 を照合する。LGPL の構成で、VP9・AV1 のエンコーダだけを入れる。
+  - FFmpeg 9 は標準入力の `-` を `fd:` で開くため、プロトコルに `fd` を足した（PLAT-006 にも追記）。
+- [x] T004 [US1] 5 つのターゲットで ffmpeg をビルドする。
+  - 結果: 5 つともビルドできた。macOS 向けは `zig cc` でクロスコンパイルした。手を入れた点は plan.md の Risks を参照。
+  - 確かめたこと:
+    - x86_64-linux: e2e の試験（T010）。
+    - aarch64-linux: qemu-user で起動し、エンコーダの一覧と VP9 のエンコードを確かめた。
+    - x86_64-windows: wine で起動し、エンコーダの一覧と SVT-AV1 のエンコードを確かめた。手元の Windows では、スマートアプリコントロールが署名の無い exe を止めるため動かせなかった（Code Integrity のイベント 3118）。
+    - macOS の 2 つ: 依存先が `libSystem.B.dylib` だけで、VP9・AV1 の 3 つのエンコーダが入り、GPL のフラグが無い。arm64 版は ad-hoc 署名のハッシュが中身と合う（2,923 ページ）。
+  - 未確認: macOS での起動（macOS の実機が無いため）。
+- [x] T005 [US1] 既定のコーデックを MP4・MKV は AV1、WebM は VP9 にする（`video_exporter.defaultCodecFor`、GUI の `ExportSettings`）。
+- [x] T006 [US2] ffmpeg の探し方（EXP-014）: `ffmpeg_locator.resolve` と `video_exporter.chooseFfmpeg`。試験: 指定・環境変数・同梱・PATH の順、指定したものだけを使うこと、エンコーダの有無と起動の失敗での理由。
+- [x] T007 [US2] `--ffmpeg <path>` を `view`・`export`・`mcp` と GUI 起動（`p3 --ffmpeg <path> [<path>...]`）に足し、`main` から環境変数を渡す。MCP のツールには ffmpeg のパスの引数を足さない。
+- [x] T008 [US2] 使った ffmpeg を出す（EXP-015）: CLI の `ffmpeg:` 行、MCP の `ffmpeg_source`・`ffmpeg_path`、GUI の書き出し完了の「ffmpeg: 同梱（<path>）」。連番PNG に切り替えたときも、試した ffmpeg を出す。
+- [x] T009 [US3] H.264・H.265 の注意書き（EXP-016）: GUI はコーデックの行のすぐ下、CLI は標準エラー、MCP は `warnings`。試験: 選んだときだけ出て、VP9・AV1 では出ない。
+- [x] T010 [US1] 同梱の ffmpeg を使う別の試験 `tools/ffmpeg/e2e.sh`（`zig build test` の既定には入れない）。PATH に ffmpeg が無い環境で MP4（AV1）・WebM（VP9）・MKV（AV1）を書き出し、ffprobe でコーデック・解像度・フレーム数を確かめる。あわせて SC-007-2 と、EXP-014〜016 の CLI での振る舞いを確かめる。
+  - 結果: 22 項目すべて通った。
+- [x] T011 [US4] 配布物をまとめる `tools/package.sh <target>`（PLAT-007）。5 つのターゲットの zip / tar.gz を作り、中身（p3、ffmpeg、`LICENSE`、`README.md`、`licenses/`、ffmpeg の configure の引数）を確かめた。
+  - 直したこと: 最初は Linux 向けの p3 を `-Dtarget=x86_64-linux` で作っていた。Zig はこれを musl の静的リンクで作るため、`libvulkan.so.1` を読み込めず、起動すると `VulkanLibraryNotFound` で終わった。Linux 向けは `-gnu`（glibc）で作るように直した。
+  - 確かめたこと: 作り直した x86_64-linux の配布物を展開して WSLg で起動し、窓が開くことと、Vulkan のドライバ（lavapipe）が読み込まれることを確かめた。
+- [x] T012 スクリーンショットで、書き出しモーダルの注意書き（H.264 を選んだとき）と、書き出し完了の ffmpeg の行を目で確かめる。
+- [x] T013 ゲート: `zig build test`（339/339）、5 つのクロスビルド、validation error 0 件、`tools/ffmpeg/e2e.sh`（22/22）。Quint のモデルと、モデルが表す並行制御には触れていないため、Quint は流していない。

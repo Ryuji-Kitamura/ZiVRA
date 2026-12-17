@@ -1,0 +1,17 @@
+//! Module `platform` (refactor step 7): OS differences: memory maps, folders, dialogs, process memory, windows.
+
+pub const dialog = @import("dialog.zig");
+pub const mmap = @import("mmap.zig");
+pub const paths = @import("paths.zig");
+pub const process_memory = @import("process_memory.zig");
+pub const window = @import("window.zig");
+pub const env_vars = @import("env_vars.zig");
+
+comptime {
+    _ = dialog;
+    _ = mmap;
+    _ = paths;
+    _ = process_memory;
+    _ = window;
+    _ = env_vars;
+}
