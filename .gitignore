@@ -17,3 +17,6 @@ dist/
 /.refactor/
 # spec-kit integration catalog cache.
 /.specify/integrations/.cache/
+
+# Windows NTFS Zone.Identifier metadata streams
+*:Zone.Identifier
