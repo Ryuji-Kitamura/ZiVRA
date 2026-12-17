@@ -61,14 +61,17 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist\win64 | Out-Null
           Copy-Item dist\p3-win64.exe dist\win64\p3.exe
-          # Download LGPL/shared-free essentials ffmpeg build (no GPL libx264/x265) if desired,
-          # or replace with custom tools/ffmpeg/build.sh artifact.
-          $ffUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-          Invoke-WebRequest -Uri $ffUrl -OutFile dist\ffmpeg.zip
-          Expand-Archive -Path dist\ffmpeg.zip -DestinationPath dist\ff_tmp -Force
-          $ffExe = Get-ChildItem -Path dist\ff_tmp -Filter ffmpeg.exe -Recurse | Select-Object -First 1
-          if ($ffExe) {
-            Copy-Item $ffExe.FullName dist\win64\ffmpeg.exe
+          # Download LGPL ffmpeg.exe from GitHub Releases (BtbN/FFmpeg-Builds)
+          $ffUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          try {
+            Invoke-WebRequest -Uri $ffUrl -OutFile dist\ffmpeg.zip -MaximumRedirection 5
+            Expand-Archive -Path dist\ffmpeg.zip -DestinationPath dist\ff_tmp -Force
+            $ffExe = Get-ChildItem -Path dist\ff_tmp -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+            if ($ffExe) {
+              Copy-Item $ffExe.FullName dist\win64\ffmpeg.exe
+            }
+          } catch {
+            Write-Warning "Failed to download ffmpeg.exe: $_"
           }
 
       - name: Build Inno Setup installer
