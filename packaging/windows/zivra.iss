@@ -1,4 +1,4 @@
-; Inno Setup script for ZiVRA (p3) Windows 64-bit Installer
+; Inno Setup script for ZiVRA (zvr) Windows 64-bit Installer
 ; Build with: iscc /DAppVersion=0.1.0 /DStagingDir=..\..\dist\win64 packaging\windows\zivra.iss
 
 #ifndef AppVersion
@@ -12,7 +12,7 @@
 #define AppName "ZiVRA"
 #define AppPublisher "Ryuji-Kitamura"
 #define AppURL "https://github.com/Ryuji-Kitamura/ZiVRA"
-#define AppExeName "p3.exe"
+#define AppExeName "zvr.exe"
 
 [Setup]
 AppId={{8F4E6C2A-3B7D-4A91-9E12-7C5D8A3F1B04}

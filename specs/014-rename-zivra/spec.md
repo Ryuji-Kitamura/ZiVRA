@@ -10,10 +10,10 @@
 - 名前が出てくるのは、過去の spec（`specs/001`〜`013`）を除くと、`src/`・`tools/`・`build.zig`・`build.zig.zon`・`README.md`・`.gitignore`・`.github/workflows/release.yml`・`packaging/windows/zivra.iss`・`specs/current/spec.md`（81 行）・`specs/backlog.md`・`.specify/memory/constitution.md`（題名）。
 - 画面に見せる名前: 窓のタイトル「P3」（`src/platform/window.zig:137`）、データを開く前の見出し「P3 Viewer」（`src/ui/studio_overlay.zig:2051`・`:6966`）、メニューとカードの「p3 について」（`src/ui/menu_model.zig:141`・`:401`、`src/ui/studio_overlay.zig:4057`）、その中の「P3 3D Studio」（`src/ui/overlay_texts.zig:53`）。
 - CLI: 実行ファイル `p3`（`build.zig:50`）、`p3 --version` の「p3 0.1.0」（`src/cli/commands.zig:420`）、ヘルプと警告の文。
-- MCP: サーバーの名前 `p3-mcp`（`src/mcp/server.zig:36`）と、ツール 13 個（`p3_add_layer`・`p3_configure_comparison`・`p3_configure_layer`・`p3_export`・`p3_export_media`・`p3_inspect_dataset`・`p3_load_dataset`・`p3_render_snapshot`・`p3_set_camera`・`p3_set_display`・`p3_set_slice`・`p3_set_timestep`・`p3_set_time_variable`）。
+- MCP: サーバーの名前 `p3-mcp`（`src/mcp/server.zig:36`）と、ツール 12 個（`p3_add_layer`・`p3_configure_comparison`・`p3_configure_layer`・`p3_export_media`・`p3_inspect_dataset`・`p3_load_dataset`・`p3_render_snapshot`・`p3_set_camera`・`p3_set_display`・`p3_set_slice`・`p3_set_timestep`・`p3_set_time_variable`）。
 - 環境変数 4 つ: `P3_FFMPEG`（ffmpeg の場所）、`P3_UI_SCREENSHOT_DIR`・`P3_XDND_DATA`（試験と開発用）、`P3_BIN`（`tools/` のスクリプト）。
 - 設定のフォルダ: `~/.config/p3`（`$XDG_CONFIG_HOME/p3`）・`%APPDATA%\p3`・`~/Library/Application Support/p3`（`src/export_config/export_config.zig:983-1003`、`src/ui/studio_overlay.zig:9110`）。
-- 既定の出力の名前: `p3_snapshot*.png`・`p3_export_frames/`（`.gitignore:9-10`）。
+- 既定の出力の名前: GUI の書き出しの既定の名前 `p3_export`（`src/ui/overlay_layout.zig:631`。`p3_export.png`、連番PNG は `p3_export_frames/`）。`.gitignore:9-10` は `p3_snapshot*.png`・`p3_export_frames/` を外している（2026-12-18 に足した。最初の版は `.gitignore` だけを見て `p3_snapshot` を既定の名前と書いていた）。
 - Vulkan に渡す名前 `p3`・`p3-vulkan`（`src/render/vk_context.zig:543-545`）。
 - Zig のモジュール名 `p3`（`build.zig:31`・`:56`、`src/main.zig:2`）とパッケージ名 `.p3`（`build.zig.zon:2`）。
 - 配布: `packaging/windows/zivra.iss` の `AppExeName "p3.exe"`、`.github/workflows/release.yml` の `p3.exe`・`p3-win64.exe`・tar に入れる `p3`。
@@ -60,7 +60,7 @@
 **Acceptance Scenarios**:
 
 1. **Given** ビルドした成果物、**When** `zvr --version` を実行、**Then** 「zvr 0.1.0」と出る。実行ファイルの名前は `zvr`（Windows は `zvr.exe`）。
-2. **Given** `zvr mcp`、**When** `tools/list` を呼ぶ、**Then** 13 個のツールがすべて `zvr_` で始まり、`p3_` で始まるものは無い。サーバーの名前は `zvr-mcp`。
+2. **Given** `zvr mcp`、**When** `tools/list` を呼ぶ、**Then** 12 個のツールがすべて `zvr_` で始まり、`p3_` で始まるものは無い。サーバーの名前は `zvr-mcp`。
 3. **Given** `zvr mcp`、**When** `p3_inspect_dataset` を呼ぶ、**Then** 知らないツールとして、今の知らないツールと同じエラーを返す。
 4. **Given** `ZVR_FFMPEG` に ffmpeg のパスを入れた、**When** 動画を書き出す、**Then** その ffmpeg を使う。`P3_FFMPEG` だけを入れたときは、入れていないときと同じに探す。
 
@@ -68,7 +68,7 @@
 
 ### User Story 3 — 設定と既定の出力が新しい名前の場所に置かれる（Priority: P2）
 
-最後に書き出したフォルダなどの設定は、`ZiVRA` のフォルダに置かれる。名前を指定しない書き出しは `zvr_snapshot*.png`・`zvr_export_frames/` になる。
+最後に書き出したフォルダなどの設定は、`ZiVRA` のフォルダに置かれる。GUI の書き出しの既定の名前は `zvr_export`（例: `zvr_export.png`、連番PNG は `zvr_export_frames/`）になる。
 
 **Why this priority**: 利用者のディスクに残る名前で、後から変えると利用者の手間が増えるから。
 
@@ -78,7 +78,7 @@
 
 1. **Given** Linux で `XDG_CONFIG_HOME` が無い、**When** 書き出しを 1 回する、**Then** 最後に書き出したフォルダは `~/.config/ZiVRA/` の下に書かれる。Windows は `%APPDATA%\ZiVRA\`、macOS は `~/Library/Application Support/ZiVRA/`。
 2. **Given** 古い `~/.config/p3/` に設定がある、**When** 起動する、**Then** それは読まず、設定が無いときと同じに動く。古いフォルダは消さない。
-3. **Given** 名前を指定しない静止画の書き出し、**When** 書き出す、**Then** ファイルの名前が `zvr_snapshot` で始まる。
+3. **Given** GUI の書き出しのモーダル、**When** 名前の欄を見る、**Then** 既定の名前が `zvr_export`。同じ名前があると `zvr_export_001.png` のように連番が付く。
 
 ---
 
@@ -128,10 +128,10 @@ Windows のエクスプローラー・タスクバー・ショートカット、
 
 - **FR-001**: 画面に見せる名前は「ZiVRA」とする。窓のタイトル、データを開く前の見出し、ヘルプのメニューの項目とカードの見出し（「ZiVRA について」）、そのカードの 1 行目（「ZiVRA」）、README の題名と本文の名前。
 - **FR-002**: 実行ファイルの名前は `zvr`（Windows は `zvr.exe`）とする。`--version` は「zvr 0.1.0」と出す。ヘルプ・警告・エラーの文の中のコマンドの名前も `zvr` にする。
-- **FR-003**: MCP のサーバーの名前は `zvr-mcp`、ツールの名前は `zvr_` で始める（13 個。`p3_` の部分だけを `zvr_` に変え、残りの名前・引数・返り値は変えない）。
+- **FR-003**: MCP のサーバーの名前は `zvr-mcp`、ツールの名前は `zvr_` で始める（12 個。`p3_` の部分だけを `zvr_` に変え、残りの名前・引数・返り値は変えない）。
 - **FR-004**: 環境変数は `ZVR_FFMPEG`・`ZVR_UI_SCREENSHOT_DIR`・`ZVR_XDND_DATA`・`ZVR_BIN` とする。意味は今の `P3_*` と同じ。
 - **FR-005**: 設定のフォルダは、Linux・BSD は `$XDG_CONFIG_HOME/ZiVRA`（無ければ `~/.config/ZiVRA`）、Windows は `%APPDATA%\ZiVRA`（無ければ `%USERPROFILE%\AppData\Roaming\ZiVRA`）、macOS は `~/Library/Application Support/ZiVRA` とする。中のファイルの名前は変えない。
-- **FR-006**: 名前を指定しない書き出しの既定の名前は `zvr_snapshot*.png`・`zvr_export_frames/` とする（今の `p3_` の部分だけを変える）。
+- **FR-006**: GUI の書き出しの既定の名前は `zvr_export` とする（今の `p3_export` の `p3_` の部分だけを変える。連番PNG のフォルダは `zvr_export_frames/`）。`.gitignore` の `p3_snapshot*.png`・`p3_export_frames/` も `zvr_` にする。
 - **FR-007**: 古い名前（`p3` の実行ファイル名、`p3_*` の MCP ツール、`P3_*` の環境変数、`p3` の設定フォルダ）は受け付けず、別名や読み替えも作らない。古い設定フォルダは読まず、消しもしない。
 - **FR-008**: Vulkan に渡すアプリとエンジンの名前、Zig のモジュール名とパッケージ名も `zvr` にする。
 - **FR-009**: Windows のインストーラー（`packaging/windows/zivra.iss`）とリリースの workflow（`.github/workflows/release.yml`）は、実行ファイル `zvr.exe`・`zvr` を前提にする。配布物の名前の `ZiVRA-…` はそのまま。
@@ -152,6 +152,7 @@ main（`c9d6f4e`）から、名前に関わる外から見える振る舞いが�
 - 設定のフォルダが変わり、今の設定（最後に書き出したフォルダなど）は引き継がれない。
 - 名前を指定しない書き出しのファイルの名前が変わる。
 - 3 つの OS で、アプリにアイコンが付く（今はどの OS でも無い）。
+- 書き出した SVG・Animated SVG の中のカラーバーの `class` と `id` が `p3-colorbar` → `zvr-colorbar` に変わる（SVG のバイト列が変わる。PNG などの画素は変わらない。2026-12-18、実装で分かった）。
 
 ### Key Entities
 
@@ -163,9 +164,9 @@ main（`c9d6f4e`）から、名前に関わる外から見える振る舞いが�
 ### Measurable Outcomes
 
 - **SC-001**: 過去の spec（`specs/001`〜`013`）と `specs/014-rename-zivra` を除くリポジトリの中で、プログラム自身の名前としての `p3`・`P3` が 0 件になる（利用者のデータの例など、名前でないものは件数と理由を記録する）。
-- **SC-002**: 既存の試験が、名前を変えたうえで 100% 通る（013 の終わりの 775 件と同じ件数）。
+- **SC-002**: 既存の試験が、名前を変えたうえで 100% 通る（分岐元 `c9d6f4e` を空のボリュームで流した 855 件と同じ件数。013 の記録の 775 件は、cached の 3 つの試験の実行ファイルを数えていない。2026-12-18 に直した）。
 - **SC-003**: GUI の 4 か所（窓のタイトル・見出し・ヘルプのメニュー・カード）で「ZiVRA」が見える。
-- **SC-004**: `zvr mcp` の 13 個のツールがすべて `zvr_` で始まり、`p3_` のツールを呼ぶと知らないツールのエラーになる。
+- **SC-004**: `zvr mcp` の 12 個のツールがすべて `zvr_` で始まり、`p3_` のツールを呼ぶと知らないツールのエラーになる。
 - **SC-005**: Windows の `zvr.exe` と、Linux（WSLg）の GUI の窓で、ZiVRA のアイコンが見える（macOS は利用者が確かめる）。
 
 ## Assumptions

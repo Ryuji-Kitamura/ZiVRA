@@ -36,7 +36,7 @@
 
 ## 6. 試験と確かめ
 
-- Decision: `zig build test` が 013 の終わりと同じ件数（775）で通ること、5 つのクロスビルド（x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos）、`git grep` で名前としての `p3` が残っていないこと、WSLg の GUI で名前とアイコンを見ること。ICO の読み取りには試験を足す（件数は増える）。
+- Decision: `zig build test` が 分岐元と同じ件数（空のボリュームで 855。013 の記録の 775 は cached の試験の実行ファイルを数えていない）で通ること、5 つのクロスビルド（x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos）、`git grep` で名前としての `p3` が残っていないこと、WSLg の GUI で名前とアイコンを見ること。ICO の読み取りには試験を足す（件数は増える）。
 - Rationale: 名前の変更は振る舞いを変えないので、今の試験がそのまま確かめになる。
 - Alternatives considered: Quint のモデルを作る → 状態の移り変わりは変わらないので作らない（憲章 III の対象外）。今の 8 つのモデルは書き換えず、今のまま通ることだけ確かめる。
 

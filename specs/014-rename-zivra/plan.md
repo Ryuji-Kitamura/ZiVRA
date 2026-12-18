@@ -84,7 +84,7 @@ README.md .gitignore specs/current/spec.md specs/backlog.md .specify/memory/cons
 
 ## 進め方（W0〜W5）
 
-- W0: docker のイメージにタグを足す（`zvr-dev`・`zvr-ffmpeg-build`。`research.md` 7 節）。今の試験の件数（775）を確かめる。
+- W0: docker のイメージにタグを足す（`zvr-dev`・`zvr-ffmpeg-build`。`research.md` 7 節）。今の試験の件数を確かめる（空のボリュームで 855。013 の記録の 775 は cached の試験の実行ファイルを数えていない値）。
 - W1: コードの名前（Zig のモジュール・パッケージ、実行ファイル、CLI、MCP、環境変数、既定の出力、設定のフォルダ、Vulkan の名前）と、その試験。ここでビルドと試験を通す。
 - W2: 見せる名前（窓のタイトル、見出し、ヘルプのメニューとカード）。画面のハッシュの試験が変わるものは、変わった理由（文字が変わっただけ）を記録して直す。
 - W3: アイコン（`tools/icon/build.sh`、`assets/icon/`、ICO の読み取りと試験、Win32・X11・macOS への渡し）。

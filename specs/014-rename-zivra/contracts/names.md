@@ -10,7 +10,7 @@
 ## MCP（`zvr mcp`）
 
 - `serverInfo.name`: `zvr-mcp`
-- ツール: `zvr_add_layer`・`zvr_configure_comparison`・`zvr_configure_layer`・`zvr_export`・`zvr_export_media`・`zvr_inspect_dataset`・`zvr_load_dataset`・`zvr_render_snapshot`・`zvr_set_camera`・`zvr_set_display`・`zvr_set_slice`・`zvr_set_timestep`・`zvr_set_time_variable`（13 個。引数と返り値は今と同じ）
+- ツール: `zvr_add_layer`・`zvr_configure_comparison`・`zvr_configure_layer`・`zvr_export_media`・`zvr_inspect_dataset`・`zvr_load_dataset`・`zvr_render_snapshot`・`zvr_set_camera`・`zvr_set_display`・`zvr_set_slice`・`zvr_set_timestep`・`zvr_set_time_variable`（12 個。引数と返り値は今と同じ）
 - `p3_*` を呼ぶと、今の知らないツールと同じ「Unknown tool」の JSON-RPC のエラー。
 
 ## 環境変数
@@ -27,4 +27,4 @@
 
 ## 既定の出力の名前
 
-- `zvr_snapshot*.png`・`zvr_export_frames/`
+- GUI の書き出しの既定の名前: `zvr_export`（例: `zvr_export.png`、連番PNG は `zvr_export_frames/`、重なると `zvr_export_001.png`）

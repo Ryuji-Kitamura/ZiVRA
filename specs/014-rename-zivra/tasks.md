@@ -36,7 +36,7 @@
 
 ## Phase 3: US2 — CLI と MCP を zvr の名前で使える（P1、担当 code）
 
-- [ ] T005 [US2] 試験を先に直す: `--version` が「zvr 0.1.0」（`src/main.zig`・`src/cli/commands.zig`）、MCP の `tools/list` の 13 個が `zvr_` で始まりサーバー名が `zvr-mcp`、`p3_inspect_dataset` が「Unknown tool」（`src/mcp/server.zig`）、`ZVR_FFMPEG` で ffmpeg を見つけ `P3_FFMPEG` では見つけない（`src/export/ffmpeg_locator.zig`）。赤を確かめる。根拠: FR-002〜FR-004・FR-007、`contracts/names.md`
+- [ ] T005 [US2] 試験を先に直す: `--version` が「zvr 0.1.0」（`src/main.zig`・`src/cli/commands.zig`）、MCP の `tools/list` の 12 個が `zvr_` で始まりサーバー名が `zvr-mcp`、`p3_inspect_dataset` が「Unknown tool」（`src/mcp/server.zig`）、`ZVR_FFMPEG` で ffmpeg を見つけ `P3_FFMPEG` では見つけない（`src/export/ffmpeg_locator.zig`）。赤を確かめる。根拠: FR-002〜FR-004・FR-007、`contracts/names.md`
 - [ ] T006 [US2] 実装: `src/cli/`（`commands.zig`・`flags.zig`・`mesh_io.zig`）、`src/mcp/`（`server.zig`・`tool_options.zig`）、`src/base/version.zig`、`src/root.zig` の名前と、ヘルプ・警告・エラーの文のコマンド名。T005 が緑。根拠: FR-002・FR-003
 - [ ] T007 [US2] 環境変数を `ZVR_*` にする（`src/export/ffmpeg_locator.zig` ほか、`src/ui/` と `src/platform/window.zig` を除く所。`P3_UI_SCREENSHOT_DIR` は `src/render/vk_context.zig`）。`src/ui/` の中の `P3_FFMPEG` の表示は担当 ui が直す。根拠: FR-004
 - [ ] T008 [US2] 残りの `src/`（`src/render/`（Vulkan の `pApplicationName`・`pEngineName`）、`src/media/`、`src/export/svg_writer.zig`、`src/mesh/`、`src/studio/`）の名前と、試験の中のデータとしての `p3`（`research.md` 1 節）。担当 code のファイルで `git grep -n -I -E '\bp3\b|P3|p3_|p3-'` が 0 件。根拠: FR-008、SC-001
@@ -45,7 +45,7 @@
 
 ## Phase 4: US3 — 設定と既定の出力が新しい名前（P2、担当 code と ui）
 
-- [ ] T009 [US3] 試験を先に直す: 設定のフォルダが `ZiVRA`（Linux・Windows・macOS の 3 つ、`src/export_config/export_config.zig`・`src/media/video_exporter.zig` の試験）、既定の出力が `zvr_snapshot`・`zvr_export_frames`。赤を確かめる。担当 code。根拠: FR-005・FR-006
+- [ ] T009 [US3] 試験を先に直す: 設定のフォルダが `ZiVRA`（Linux・Windows・macOS の 3 つ、`src/export_config/export_config.zig`・`src/media/video_exporter.zig` の試験）、既定の出力の名前の例が `zvr_export`（`src/media/video_exporter.zig` の連番の試験など）。GUI の既定の名前（`src/ui/overlay_layout.zig:631`）は担当 ui。赤を確かめる。担当 code。根拠: FR-005・FR-006
 - [ ] T010 [US3] 実装: `src/export_config/export_config.zig:983-1003` のフォルダ名、既定の出力の名前。T009 が緑。担当 code。根拠: FR-005・FR-006
 - [ ] T011 [P] [US3] `src/ui/studio_overlay.zig:9110` の設定のフォルダ名を `ZiVRA` にする（試験も）。担当 ui。根拠: FR-005
 
@@ -81,7 +81,7 @@
 ## Phase 8: まとめと確かめ
 
 - [ ] T024 4 つの担当のブランチを `014-rename-zivra` にまとめる（ぶつかったら担当の分け方に沿って直す）。worktree を片付ける。
-- [ ] T025 `zig build test --summary all` がすべて通る（775 と、T016 で足した試験）。根拠: SC-002、FR-012
+- [ ] T025 `zig build test --summary all` がすべて通る（分岐元の 855 と、T016 で足した試験）。根拠: SC-002、FR-012
 - [ ] T026 [P] 5 つのクロスビルド（x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos）が通り、x86_64-windows の `zvr.exe` に ICON のリソースが入っている。根拠: 憲章 VI、FR-015
 - [ ] T027 [P] 名前の残り: `quickstart.md` 1 の `git grep` が 0 件（残すものは件数と理由を記録）。根拠: SC-001
 - [ ] T028 `quickstart.md` 4〜7・9・10 を確かめる（CLI・MCP・環境変数・設定のフォルダ・配布物・アイコンの作り直し）。根拠: SC-004
