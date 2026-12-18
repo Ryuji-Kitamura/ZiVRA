@@ -160,7 +160,7 @@ const HelpGeo = struct {
 };
 
 /// The help card in the middle of the window: the shortcut list in two
-/// columns when it is wide enough, or the lines of 「p3 について」.
+/// columns when it is wide enough, or the lines of 「ZiVRA について」.
 pub fn helpGeoFor(screen_w: f32, screen_h: f32, which: HelpCard) HelpGeo {
     const w = @min(help_card_max_w, @max(1.0, screen_w - help_screen_margins));
     const cols: usize = if (which == .shortcuts and w >= help_two_cols_min_w) 2 else 1;
@@ -628,7 +628,7 @@ pub const svg_modes = [_]svg_writer.SvgMode{ .auto, .vector, .hybrid };
 pub const video_codecs = [_]export_config.VideoCodec{ .h264, .h265, .vp9, .av1 };
 pub const encoder_presets = [_]export_config.EncoderPreset{ .fast, .medium, .slow };
 pub const max_loop_count: u16 = 999;
-pub const default_export_file_name = "p3_export";
+pub const default_export_file_name = "zvr_export";
 pub const max_export_name_len: usize = 128;
 /// Digits accepted in a 「その他」 field (`data-model.md` 2.2).
 pub const max_size_edit_digits: u8 = 5;

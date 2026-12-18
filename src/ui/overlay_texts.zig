@@ -49,8 +49,8 @@ pub fn helpShortcutKeys(row: HelpShortcut, os: menu_model.Os) []const u8 {
     return if (row.cmd) |cmd| menu_model.shortcutLabel(cmd, os) else row.keys;
 }
 
-/// Lines of 「p3 について」 (FR-018): the version and where the license documents are.
-pub const help_about_lines = [_][]const u8{ "P3 3D Studio", "版: " ++ @import("base").version.versionString(), "同梱のライセンスの文書: licenses フォルダ" };
+/// Lines of 「ZiVRA について」 (FR-018): the name, the version and where the license documents are.
+pub const help_about_lines = [_][]const u8{ "ZiVRA", "版: " ++ @import("base").version.versionString(), "同梱のライセンスの文書: licenses フォルダ" };
 
 /// Longest GPU name Vulkan gives, with its NUL
 /// (`VK_MAX_PHYSICAL_DEVICE_NAME_SIZE`).
