@@ -540,9 +540,9 @@ pub const VkContext = struct {
         const app_info = c.VkApplicationInfo{
             .sType = c.VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pNext = null,
-            .pApplicationName = "p3",
+            .pApplicationName = "zvr",
             .applicationVersion = c.VK_MAKE_API_VERSION(0, 0, 1, 0),
-            .pEngineName = "p3-vulkan",
+            .pEngineName = "zvr-vulkan",
             .engineVersion = c.VK_MAKE_API_VERSION(0, 0, 1, 0),
             .apiVersion = c.VK_MAKE_API_VERSION(0, 1, 4, 0),
         };
@@ -2724,7 +2724,7 @@ test "VkContext.writePpm writes valid P6 PPM header and RGB payload" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const path = "/tmp/p3-vk-context-test.ppm";
+    const path = "/tmp/zvr-vk-context-test.ppm";
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
     const rgba = [_]u8{
@@ -3148,9 +3148,9 @@ test "guides on: floor and box pixels, the box uncut by the slice (011 T044, gre
     }
     const whole = frames[0];
     const sliced = frames[1];
-    // `P3_UI_SCREENSHOT_DIR` keeps the frames for a look.
+    // `ZVR_UI_SCREENSHOT_DIR` keeps the frames for a look.
     const shot_dir: ?[]const u8 = if (builtin.link_libc) blk: {
-        const raw = std.c.getenv("P3_UI_SCREENSHOT_DIR");
+        const raw = std.c.getenv("ZVR_UI_SCREENSHOT_DIR");
         break :blk if (raw) |ptr| std.mem.span(ptr) else null;
     } else null;
     const io = std.testing.io;
@@ -3385,7 +3385,7 @@ test "buildOrbitMvp / buildOrbitEye: aspect 0.852 and wider keep the 010 matrix 
 
 test "buildOrbitMvp: taller than 0.852 keeps both ends of a wide plate in view (011 T052a, green in T054a)" {
     const cam: CameraParams = .{ .yaw_rad = 0, .pitch_rad = 0 };
-    // `p3 view --headless --width 720 --height 1280`, and a pane of 0.6.
+    // `zvr view --headless --width 720 --height 1280`, and a pane of 0.6.
     for ([_][2]u32{ .{ 720, 1280 }, .{ 60, 100 } }) |sz| {
         const mvp = buildOrbitMvp(t052a_plate, cam, sz[0], sz[1]);
         for ([_][3]f32{ .{ 0, 0, 0 }, .{ 0, 1, 0 }, .{ 4, 0, 0 }, .{ 4, 1, 0 } }) |p| {

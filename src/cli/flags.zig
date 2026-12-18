@@ -41,20 +41,20 @@ pub fn nsToMs(ns: i96) f64 {
 
 pub fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
-        \\p3 - High-speed VTK (.vtk/.vtu/.vtp/.vti/.vts/.vtr) / CSV / PVD / ZIP analyzer, slicer, 3D Studio & MCP server
+        \\zvr - High-speed VTK (.vtk/.vtu/.vtp/.vti/.vts/.vtr) / CSV / PVD / ZIP analyzer, slicer, 3D Studio & MCP server
         \\
         \\Usage:
-        \\  p3 inspect <path-or-zip> [--step <N> | --all-steps] [--time-var <name|index>] [--json]
-        \\  p3 slice <path-or-zip> [--axis <x|y|z>] [--pos <float>] [--tol <float>] [-o|--out <file.csv|file.vtk|file.vtu>] [--step <N>] [--scalar <name|point:name|cell:name>]
-        \\  p3 convert <path-or-zip> [-o] <output.csv|output.vtk|output.vtu> [--step <N>]
-        \\  p3 [--ffmpeg <path>] [<path-or-zip>...]   (no subcommand: open in the Studio GUI; no arguments: welcome screen)
-        \\  p3 view [<path-or-zip>...] [--layer <overlay-path>...] [--width <W>] [--height <H>] [--fps <5..120>] [--headless] [--frames <N>] [--yaw <deg>] [--pitch <deg>] [--axis <x|y|z>] [--pos <float>] [--out <image.ppm>] [--software] [--ffmpeg <path>]
+        \\  zvr inspect <path-or-zip> [--step <N> | --all-steps] [--time-var <name|index>] [--json]
+        \\  zvr slice <path-or-zip> [--axis <x|y|z>] [--pos <float>] [--tol <float>] [-o|--out <file.csv|file.vtk|file.vtu>] [--step <N>] [--scalar <name|point:name|cell:name>]
+        \\  zvr convert <path-or-zip> [-o] <output.csv|output.vtk|output.vtu> [--step <N>]
+        \\  zvr [--ffmpeg <path>] [<path-or-zip>...]   (no subcommand: open in the Studio GUI; no arguments: welcome screen)
+        \\  zvr view [<path-or-zip>...] [--layer <overlay-path>...] [--width <W>] [--height <H>] [--fps <5..120>] [--headless] [--frames <N>] [--yaw <deg>] [--pitch <deg>] [--axis <x|y|z>] [--pos <float>] [--out <image.ppm>] [--software] [--ffmpeg <path>]
         \\           [--repr <auto|surface|wireframe|points>] [--scalar <name|point:name|cell:name>] [--time-var <TimeValue|timestep|col_name|index>]
         \\           [--theme <dark|light>] [--bg <theme|dark|light|black|white|#RRGGBB>] [--point-size <1..32>] [--line-width <1..8>]
         \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
         \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--compare-hud | --no-compare-hud] [--auto-space-x]
         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
-        \\  p3 export <path-or-zip> [--layer <overlay-path>...] -o <output-file-or-dir> [--format <png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv>]
+        \\  zvr export <path-or-zip> [--layer <overlay-path>...] -o <output-file-or-dir> [--format <png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv>]
         \\           [--mode <snapshot|timeseries|turntable|slice-sweep>] [--width <W>] [--height <H>] [--fps <F>] [--frames <N>]
         \\           [--png-level <store|fast|default|best>] [--jpg-quality <1..100>] [--svg-mode <auto|vector|hybrid>] [--svg-max-primitives <N>]
         \\           [--codec <h264|h265|vp9|av1>] [--crf <0..63>] [--encoder-preset <fast|medium|slow>] [--loop <0|N>] [--ffmpeg <path>] [--ffmpeg-fallback <fail|png-seq>]
@@ -67,10 +67,10 @@ pub fn printUsage(w: *std.Io.Writer) !void {
         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
         \\  (several positional paths = one sequential layer; each --layer <path> = one more overlay layer)
         \\  (layer index <i>: 0 = the positional path(s), 1.. = each --layer in order)
-        \\  p3 mcp [--software] [--ffmpeg <path>]
-        \\  p3 --version | help
+        \\  zvr mcp [--software] [--ffmpeg <path>]
+        \\  zvr --version | help
         \\  (video codec: av1 for mp4/mkv, vp9 for webm by default; h264/h265 are not in the bundled ffmpeg)
-        \\  (ffmpeg: --ffmpeg, else P3_FFMPEG, else the ffmpeg next to p3, else ffmpeg on PATH)
+        \\  (ffmpeg: --ffmpeg, else ZVR_FFMPEG, else the ffmpeg next to zvr, else ffmpeg on PATH)
         \\
     );
 }

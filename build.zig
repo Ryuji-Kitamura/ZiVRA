@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
 
     const shader_step = b.step("shaders", "Compile and validate SPIR-V shaders (falls back to shaders/spv/*.spv)");
 
-    const mod = b.addModule("p3", .{
+    const mod = b.addModule("zvr", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -47,17 +47,17 @@ pub fn build(b: *std.Build) void {
     // (std.DynLib), so no system libraries are linked here (FR-015).
 
     const exe = b.addExecutable(.{
-        .name = "p3",
+        .name = "zvr",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "p3", .module = mod },
+                .{ .name = "zvr", .module = mod },
             },
         }),
     });
-    // Windows GUI subsystem (FR-005): double-clicking p3.exe opens no console
+    // Windows GUI subsystem (FR-005): double-clicking zvr.exe opens no console
     // window. CLI launches attach to the parent console at runtime
     // (`src/cli/commands.zig`).
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
-    const run_step = b.step("run", "Run the p3 CLI");
+    const run_step = b.step("run", "Run the zvr CLI");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());

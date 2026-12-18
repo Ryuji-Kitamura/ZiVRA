@@ -1,7 +1,7 @@
 .{
-    .name = .p3,
+    .name = .zvr,
     .version = "0.1.0",
-    .fingerprint = 0xd1360a1fd2cb71ca,
+    .fingerprint = 0x6149faf486b8eca7,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{

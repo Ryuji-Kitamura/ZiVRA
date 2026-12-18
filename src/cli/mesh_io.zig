@@ -217,7 +217,7 @@ fn writeCsv(w: *std.Io.Writer, mesh: *const soa.SoaMesh) !void {
 
 fn writeVtkAscii(w: *std.Io.Writer, mesh: *const soa.SoaMesh) !void {
     try w.writeAll("# vtk DataFile Version 4.2\n");
-    try w.writeAll("p3 exported mesh\n");
+    try w.writeAll("zvr exported mesh\n");
     try w.writeAll("ASCII\n");
     try w.writeAll("DATASET UNSTRUCTURED_GRID\n");
 

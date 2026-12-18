@@ -1,13 +1,13 @@
-//! Built-in stdio JSON-RPC 2.0 Model Context Protocol (MCP) server (`p3 mcp`).
+//! Built-in stdio JSON-RPC 2.0 Model Context Protocol (MCP) server (`zvr mcp`).
 //!
 //! Exposes 12 tools for autonomous AI dataset loading, multi-step inspection,
 //! camera/slice/timestep control, display settings (representation, scalar,
 //! theme, background, point size, line width), time variable selection, lazy
 //! headless Vulkan PNG / JPG / SVG snapshot rendering with `StudioOverlay` HUD,
 //! media export in 11 formats (`specs/003-cross-platform/contracts/cli-and-mcp.md`),
-//! multi-layer overlays (`p3_add_layer` / `p3_configure_layer`,
+//! multi-layer overlays (`zvr_add_layer` / `zvr_configure_layer`,
 //! `specs/004-ux-and-layers/contracts/cli-and-mcp.md`), and multi-simulation
-//! comparison (`p3_configure_comparison`,
+//! comparison (`zvr_configure_comparison`,
 //! `specs/005-simulation-comparison/contracts/cli-and-mcp.md`).
 //! Zero debug logs ever touch `stdout`.
 
@@ -33,7 +33,7 @@ const tool_options = @import("tool_options.zig");
 const dataset_summary = @import("dataset_summary.zig");
 
 pub const protocol_version = "2024-11-05";
-pub const server_name = "p3-mcp";
+pub const server_name = "zvr-mcp";
 pub const server_version = "0.1.0";
 
 const max_line_bytes: usize = 16 * 1024 * 1024;
@@ -70,7 +70,7 @@ pub const McpServer = struct {
     font_bytes: []const u8,
     prefer_software: bool,
 
-    /// Loaded layers (FR-011). Layer 0 is the dataset of `p3_load_dataset` and owns
+    /// Loaded layers (FR-011). Layer 0 is the dataset of `zvr_load_dataset` and owns
     /// the base sequence (`baseSeq`); `current_step` / `current_mesh` describe layer 0
     /// and GPU slot 0. Layer `i` is drawn from GPU slot `i`.
     layers: layer_manager.LayerManager = .{},
@@ -104,8 +104,8 @@ pub const McpServer = struct {
     /// reported by `writeCallFailure` (tool error) or `writeRenderFailure`
     /// (JSON-RPC error) as `failed to load layer <id> (<name>): <error>`.
     layer_load_failure: ?LayerLoadFailure = null,
-    /// Where video exports look for ffmpeg, fixed when `p3 mcp` starts
-    /// (`--ffmpeg` / `P3_FFMPEG` / bundled / PATH, `EXP-014`). No tool argument
+    /// Where video exports look for ffmpeg, fixed when `zvr mcp` starts
+    /// (`--ffmpeg` / `ZVR_FFMPEG` / bundled / PATH, `EXP-014`). No tool argument
     /// changes it, so a client cannot start an arbitrary program.
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
 
@@ -149,7 +149,7 @@ pub const McpServer = struct {
         }
     }
 
-    /// Base (layer 0) sequence, or `null` before `p3_load_dataset`.
+    /// Base (layer 0) sequence, or `null` before `zvr_load_dataset`.
     pub fn baseSeq(self: *McpServer) ?*dataset_sequence.DatasetSequence {
         if (self.layers.layerCount() == 0) return null;
         return &self.layers.layers.items[0].seq;
@@ -277,53 +277,53 @@ pub const McpServer = struct {
             },
         } else empty_map;
 
-        if (std.mem.eql(u8, tool_name, "p3_load_dataset")) {
+        if (std.mem.eql(u8, tool_name, "zvr_load_dataset")) {
             self.callLoadDataset(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_load_dataset failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_load_dataset failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_inspect_dataset")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_inspect_dataset")) {
             self.callInspectDataset(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_inspect_dataset failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_inspect_dataset failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_set_camera")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_set_camera")) {
             self.callSetCamera(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_set_camera failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_set_camera failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_set_slice")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_set_slice")) {
             self.callSetSlice(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_set_slice failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_set_slice failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_set_timestep")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_set_timestep")) {
             self.callSetTimestep(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_set_timestep failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_set_timestep failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_set_display")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_set_display")) {
             self.callSetDisplay(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_set_display failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_set_display failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_set_time_variable")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_set_time_variable")) {
             self.callSetTimeVariable(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_set_time_variable failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_set_time_variable failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_render_snapshot")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_render_snapshot")) {
             self.callRenderSnapshot(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try self.writeRenderFailure(out_w, id_val, "p3_render_snapshot", err);
+                try self.writeRenderFailure(out_w, id_val, "zvr_render_snapshot", err);
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_export_media")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_export_media")) {
             self.callExportMedia(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try self.writeRenderFailure(out_w, id_val, "p3_export_media", err);
+                try self.writeRenderFailure(out_w, id_val, "zvr_export_media", err);
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_add_layer")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_add_layer")) {
             self.callAddLayer(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_add_layer failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_add_layer failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_configure_layer")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_configure_layer")) {
             self.callConfigureLayer(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "p3_configure_layer failed: {s}", .{@errorName(err)});
+                try writeToolError(out_w, id_val, "zvr_configure_layer failed: {s}", .{@errorName(err)});
             };
-        } else if (std.mem.eql(u8, tool_name, "p3_configure_comparison")) {
+        } else if (std.mem.eql(u8, tool_name, "zvr_configure_comparison")) {
             self.callConfigureComparison(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try self.writeCallFailure(out_w, id_val, "p3_configure_comparison", err);
+                try self.writeCallFailure(out_w, id_val, "zvr_configure_comparison", err);
             };
         } else {
             try writeJsonRpcError(out_w, id_val, JsonRpcErrorCode.invalid_params, "Unknown tool");
@@ -339,7 +339,7 @@ pub const McpServer = struct {
     ) !void {
         const path_list = switch (pathListArg(req_alloc, args)) {
             .ok => |list| list,
-            .missing => return writeToolError(out_w, id_val, "p3_load_dataset requires non-empty string 'path' or non-empty string array 'paths'", .{}),
+            .missing => return writeToolError(out_w, id_val, "zvr_load_dataset requires non-empty string 'path' or non-empty string array 'paths'", .{}),
             .invalid => |msg| return writeToolError(out_w, id_val, "{s}", .{msg}),
         };
         const time_var = getOptionalString(args, "time_variable") catch {
@@ -371,7 +371,7 @@ pub const McpServer = struct {
 
         if (self.current_mesh) |*old_m| old_m.deinit(self.gpa);
         self.current_mesh = null;
-        // The comparison settings (`p3_configure_comparison`) carry over to the new dataset.
+        // The comparison settings (`zvr_configure_comparison`) carry over to the new dataset.
         new_layers.comparison = self.layers.comparison;
         self.layers.deinit(self.gpa);
         if (self.dataset_path) |old_p| self.gpa.free(old_p);
@@ -446,7 +446,7 @@ pub const McpServer = struct {
         id_val: std.json.Value,
     ) !void {
         const seq = (self.baseSeq() orelse {
-            return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+            return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
         });
 
         const all_steps = (getOptionalBool(args, "all_steps") catch {
@@ -622,7 +622,7 @@ pub const McpServer = struct {
         id_val: std.json.Value,
     ) !void {
         const enabled = getRequiredBool(args, "enabled") catch {
-            return writeToolError(out_w, id_val, "p3_set_slice requires boolean 'enabled'", .{});
+            return writeToolError(out_w, id_val, "zvr_set_slice requires boolean 'enabled'", .{});
         };
 
         if (getOptionalString(args, "axis") catch {
@@ -683,13 +683,13 @@ pub const McpServer = struct {
         id_val: std.json.Value,
     ) !void {
         const seq = (self.baseSeq() orelse {
-            return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+            return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
         });
 
         const step = (getOptionalU32(args, "step") catch {
             return writeToolError(out_w, id_val, "Invalid 'step' integer", .{});
         }) orelse {
-            return writeToolError(out_w, id_val, "p3_set_timestep requires integer 'step'", .{});
+            return writeToolError(out_w, id_val, "zvr_set_timestep requires integer 'step'", .{});
         };
 
         // `step` is on the shared timeline: `max(1, max_i stepCount_i)` steps, the
@@ -809,7 +809,7 @@ pub const McpServer = struct {
         if (scalar_arg) |text| {
             if (!clear_scalar) {
                 const mesh = &(self.current_mesh orelse {
-                    return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+                    return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
                 });
                 if (dataset_sequence.findScalarField(mesh, text) == null) {
                     return writeToolError(out_w, id_val, "Unknown scalar field '{s}'", .{text});
@@ -847,10 +847,10 @@ pub const McpServer = struct {
         id_val: std.json.Value,
     ) !void {
         const spec = getRequiredString(args, "time_variable") catch {
-            return writeToolError(out_w, id_val, "p3_set_time_variable requires non-empty string 'time_variable'", .{});
+            return writeToolError(out_w, id_val, "zvr_set_time_variable requires non-empty string 'time_variable'", .{});
         };
         const seq = self.baseSeq() orelse {
-            return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+            return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
         };
         const axis_id = seq.findTimeAxis(spec) orelse {
             return writeToolError(out_w, id_val, "Unknown time variable '{s}'", .{spec});
@@ -1020,7 +1020,7 @@ pub const McpServer = struct {
         if (save_path) |sp| {
             var write_failure: video_exporter.WriteFailure = .{};
             writeSnapshotFile(self.io, sp, image_bytes, &write_failure) catch |err| {
-                return writeWriteFailure(out_w, id_val, "p3_render_snapshot", err, &write_failure);
+                return writeWriteFailure(out_w, id_val, "zvr_render_snapshot", err, &write_failure);
             };
             saved_full_path = try video_exporter.absolutePathAlloc(self.io, req_alloc, sp);
         }
@@ -1044,7 +1044,7 @@ pub const McpServer = struct {
         try sjw.write(hud.gizmo);
         try sjw.objectField("show_info");
         try sjw.write(hud.info);
-        // The shared timeline, the same as `p3_set_timestep` (`FR-014`).
+        // The shared timeline, the same as `zvr_set_timestep` (`FR-014`).
         try sjw.objectField("current_step");
         try sjw.write(self.layers.global_step);
         try sjw.objectField("total_steps");
@@ -1139,11 +1139,11 @@ pub const McpServer = struct {
     ) !void {
         // Mutable: `exportMedia` may call `selectTimeAxis` on it.
         const seq = self.baseSeq() orelse {
-            return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+            return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
         };
 
         const output_path = getRequiredString(args, "output_path") catch {
-            return writeToolError(out_w, id_val, "p3_export_media requires non-empty string 'output_path'", .{});
+            return writeToolError(out_w, id_val, "zvr_export_media requires non-empty string 'output_path'", .{});
         };
         // `null` when omitted: `resolveOutputPlan` decides from the format and the steps (FR-012).
         const mode: ?video_exporter.AnimationMode = if (getOptionalString(args, "mode") catch {
@@ -1193,7 +1193,7 @@ pub const McpServer = struct {
             // Shared timeline step (the base step with a single layer).
             .step = self.layers.global_step,
             .show_hud = true,
-            // Same coloring and time labels as `p3_render_snapshot`.
+            // Same coloring and time labels as `zvr_render_snapshot`.
             .active_scalar_spec = if (self.active_scalar_spec) |spec| spec else null,
             .time_axis_id = seq.activeTimeAxis(),
             // Overlays, or one layer with a comparison layout / appearance: every
@@ -1211,7 +1211,7 @@ pub const McpServer = struct {
             .invalid_ffmpeg_fallback => |text| return writeToolErrorText(
                 out_w,
                 id_val,
-                try std.fmt.allocPrint(req_alloc, "p3_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{text}),
+                try std.fmt.allocPrint(req_alloc, "zvr_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{text}),
             ),
         }
 
@@ -1229,8 +1229,8 @@ pub const McpServer = struct {
             if (err == error.UnknownOutputExtension) {
                 var sentence_buf: [video_exporter.unknown_extension_buf_len]u8 = undefined;
                 const sentence = video_exporter.formatUnknownExtension(&sentence_buf, output_path, .mcp);
-                return writeToolFailedSentence(out_w, id_val, "p3_export_media", sentence) catch |e| switch (e) {
-                    error.MessageTooLong => writeToolErrorText(out_w, id_val, "p3_export_media failed: UnknownOutputExtension"),
+                return writeToolFailedSentence(out_w, id_val, "zvr_export_media", sentence) catch |e| switch (e) {
+                    error.MessageTooLong => writeToolErrorText(out_w, id_val, "zvr_export_media failed: UnknownOutputExtension"),
                     else => e,
                 };
             }
@@ -1259,7 +1259,7 @@ pub const McpServer = struct {
 
         // `zoom` is already in the camera's distance, so it is not passed again
         // as `cfg.zoom` (FR-033, plan Design 1.2); the aspect factor is applied
-        // once by `drawCamera`, as for `p3_render_snapshot` (FR-032).
+        // once by `drawCamera`, as for `zvr_render_snapshot` (FR-032).
         cfg.zoom = 1.0;
         const draw_cam = self.drawCamera(width, height);
 
@@ -1287,7 +1287,7 @@ pub const McpServer = struct {
             }
             // Before the write failure: `FfmpegFailed` records the removed video too.
             if (try writeFfmpegFailure(req_alloc, out_w, id_val, err, cfg, resolved_format, output_path)) return;
-            return writeWriteFailure(out_w, id_val, "p3_export_media", err, &write_failure);
+            return writeWriteFailure(out_w, id_val, "zvr_export_media", err, &write_failure);
         };
         defer res.deinit(self.gpa);
 
@@ -1358,7 +1358,7 @@ pub const McpServer = struct {
         // Validate every argument before opening anything.
         const path_list = switch (pathListArg(req_alloc, args)) {
             .ok => |list| list,
-            .missing => return writeToolError(out_w, id_val, "p3_add_layer requires non-empty string 'path' or non-empty string array 'paths'", .{}),
+            .missing => return writeToolError(out_w, id_val, "zvr_add_layer requires non-empty string 'path' or non-empty string array 'paths'", .{}),
             .invalid => |msg| return writeToolError(out_w, id_val, "{s}", .{msg}),
         };
         const name_arg = getOptionalString(args, "name") catch {
@@ -1376,7 +1376,7 @@ pub const McpServer = struct {
             return writeToolError(out_w, id_val, "Invalid 'visible' boolean", .{});
         };
         if (self.layers.layerCount() == 0) {
-            return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+            return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
         }
 
         const name: ?[]const u8 = if (name_arg) |n| (if (n.len == 0) null else n) else null;
@@ -1468,7 +1468,7 @@ pub const McpServer = struct {
         };
 
         if (self.layers.layerCount() == 0) {
-            return writeToolError(out_w, id_val, "No dataset loaded; call p3_load_dataset first", .{});
+            return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
         }
 
         // Without `layer_id` the call only reports the layers.
@@ -1476,7 +1476,7 @@ pub const McpServer = struct {
             if (args.get("action") != null or visible != null or repr != null or scalar_arg != null or
                 opacity != null or color_mode != null or tint_rgb != null or offset != null)
             {
-                return writeToolError(out_w, id_val, "p3_configure_layer requires integer 'layer_id' to change a layer", .{});
+                return writeToolError(out_w, id_val, "zvr_configure_layer requires integer 'layer_id' to change a layer", .{});
             }
             return self.writeLayersResult(req_alloc, out_w, id_val);
         };
@@ -1506,7 +1506,7 @@ pub const McpServer = struct {
                 if (offset) |v| try self.layers.setOffset(index, v);
                 if (scalar_arg) |text| {
                     if (index == 0) {
-                        // Layer 0 is colored through `active_scalar_spec`, like `p3_set_display`.
+                        // Layer 0 is colored through `active_scalar_spec`, like `zvr_set_display`.
                         try self.setBaseScalarSpec(if (clear_scalar) null else text);
                         try self.layers.setActiveScalar(0, self.active_scalar_idx);
                     } else {
@@ -1520,9 +1520,9 @@ pub const McpServer = struct {
         try self.writeLayersResult(req_alloc, out_w, id_val);
     }
 
-    /// `p3_configure_comparison` (`FR-010`, `FR-011`, `FR-013`, `FR-014`): sets the
+    /// `zvr_configure_comparison` (`FR-010`, `FR-011`, `FR-013`, `FR-014`): sets the
     /// layout, color scale mode, and comparison HUD, and resets or auto-spaces the
-    /// layer offsets along +X. Works before `p3_load_dataset` too (no layers).
+    /// layer offsets along +X. Works before `zvr_load_dataset` too (no layers).
     fn callConfigureComparison(
         self: *McpServer,
         req_alloc: std.mem.Allocator,
@@ -1791,7 +1791,7 @@ pub const McpServer = struct {
         try writeToolError(out_w, id_val, "{s} failed: {s}", .{ tool, @errorName(err) });
     }
 
-    /// Failure of `p3_render_snapshot` / `p3_export_media`. A layer step that failed
+    /// Failure of `zvr_render_snapshot` / `zvr_export_media`. A layer step that failed
     /// to load is a JSON-RPC error (`-32603`) with the message
     /// `failed to load layer <id> (<name>): <error>` (005 `cli-and-mcp.md` §2.3,
     /// `FR-015`); any other error stays the tool error `<tool> failed: <error>`.
@@ -1815,7 +1815,7 @@ pub const McpServer = struct {
         try writeToolError(out_w, id_val, "{s} failed: {s}", .{ tool, @errorName(err) });
     }
 
-    /// Right-HUD card fields of `p3_render_snapshot`. With two or more layers they
+    /// Right-HUD card fields of `zvr_render_snapshot`. With two or more layers they
     /// are the active layer's own (`FR-008`), never a sum over the layers; with one
     /// layer they come from the base dataset's current step.
     fn snapshotHudFields(self: *McpServer) SnapshotHudFields {
@@ -1983,7 +1983,7 @@ pub const McpServer = struct {
         return aspect;
     }
 
-    /// The camera `p3_render_snapshot` and `p3_export_media` draw `width` x
+    /// The camera `zvr_render_snapshot` and `zvr_export_media` draw `width` x
     /// `height` with: `cam` (fitted on load / `preset`, then `zoom`) with its
     /// distance multiplied once by `fitScale(drawAspect)` (`FR-032`, `FR-033`,
     /// plan Design 1.1-1.2). At an aspect of ~0.9626 and wider `fitScale` is 1
@@ -2313,63 +2313,63 @@ fn handleToolsList(out_w: *std.Io.Writer, id_val: std.json.Value) !void {
     try jw.objectField("tools");
     try jw.beginArray();
 
-    // 1. p3_load_dataset
-    try writeToolDef(&jw, "p3_load_dataset", "Load a VTK (.vtk/.vtu/.vtp/.vti/.vts/.vtr) or CSV file, directory sequence, .pvd collection, or .zip archive; reports scalar fields, time variables, and the recommended representation.",
+    // 1. zvr_load_dataset
+    try writeToolDef(&jw, "zvr_load_dataset", "Load a VTK (.vtk/.vtu/.vtp/.vti/.vts/.vtr) or CSV file, directory sequence, .pvd collection, or .zip archive; reports scalar fields, time variables, and the recommended representation.",
         \\{"type":"object","properties":{"path":{"type":"string","description":"Path to dataset file, directory, .pvd, .zip, .tar, .tar.gz/.tgz archive, or single .gz file."},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Several files loaded as one natural-sorted timeseries (base layer 0); used instead of path."},"time_variable":{"type":"string","description":"Time variable to activate (e.g. TimeValue, timestep, t, sequence_index)."}}}
     );
 
-    // 2. p3_inspect_dataset
-    try writeToolDef(&jw, "p3_inspect_dataset", "Inspect point/cell counts, time values on the active time variable, all scalar field min/max, topology (triangles/lines/points), and centroids for a step or all steps.",
+    // 2. zvr_inspect_dataset
+    try writeToolDef(&jw, "zvr_inspect_dataset", "Inspect point/cell counts, time values on the active time variable, all scalar field min/max, topology (triangles/lines/points), and centroids for a step or all steps.",
         \\{"type":"object","properties":{"all_steps":{"type":"boolean","description":"Inspect every timestep in the loaded dataset."},"step":{"type":"integer","minimum":0,"description":"0-based timestep index to inspect."}}}
     );
 
-    // 3. p3_set_camera
-    try writeToolDef(&jw, "p3_set_camera", "Adjust camera preset, orbit angles, zoom factor, or look-at target.",
+    // 3. zvr_set_camera
+    try writeToolDef(&jw, "zvr_set_camera", "Adjust camera preset, orbit angles, zoom factor, or look-at target.",
         \\{"type":"object","properties":{"preset":{"type":"string","enum":["isometric","front","top","side","fit"]},"yaw_deg":{"type":"number"},"pitch_deg":{"type":"number"},"zoom":{"type":"number","exclusiveMinimum":0},"target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}
     );
 
-    // 4. p3_set_slice
-    try writeToolDef(&jw, "p3_set_slice", "Enable or configure axis-aligned plane slicing on the active dataset.",
+    // 4. zvr_set_slice
+    try writeToolDef(&jw, "zvr_set_slice", "Enable or configure axis-aligned plane slicing on the active dataset.",
         \\{"type":"object","properties":{"enabled":{"type":"boolean"},"axis":{"type":"string","enum":["x","y","z"]},"normalized_pos":{"type":"number","minimum":0.0,"maximum":1.0}},"required":["enabled"]}
     );
 
-    // 5. p3_set_timestep
-    try writeToolDef(&jw, "p3_set_timestep", "Switch active dataset timestep index.",
+    // 5. zvr_set_timestep
+    try writeToolDef(&jw, "zvr_set_timestep", "Switch active dataset timestep index.",
         \\{"type":"object","properties":{"step":{"type":"integer","minimum":0}},"required":["step"]}
     );
 
-    // 6. p3_set_display
-    try writeToolDef(&jw, "p3_set_display", "Change representation, coloring scalar, theme, background, point size, or line width.",
+    // 6. zvr_set_display
+    try writeToolDef(&jw, "zvr_set_display", "Change representation, coloring scalar, theme, background, point size, or line width.",
         \\{"type":"object","properties":{"representation":{"type":"string","enum":["auto","surface","wireframe","points"]},"scalar":{"type":"string","description":"name, point:name, or cell:name; empty string or none restores the default coloring."},"theme":{"type":"string","enum":["dark","light"]},"background":{"type":"string","description":"theme|dark|light|black|white or #RRGGBB."},"point_size":{"type":"number","minimum":1,"maximum":32},"line_width":{"type":"number","minimum":1,"maximum":8},"grid_floor":{"type":"boolean","description":"Draw a grid floor under the visible layers."},"bounding_box":{"type":"boolean","description":"Draw the bounding box of the visible layers."}}}
     );
 
-    // 7. p3_set_time_variable
-    try writeToolDef(&jw, "p3_set_time_variable", "Select the time variable source (TimeValue, timestep, a CSV column, or sequence_index).",
+    // 7. zvr_set_time_variable
+    try writeToolDef(&jw, "zvr_set_time_variable", "Select the time variable source (TimeValue, timestep, a CSV column, or sequence_index).",
         \\{"type":"object","properties":{"time_variable":{"type":"string"}},"required":["time_variable"]}
     );
 
-    // 8. p3_render_snapshot
-    try writeToolDef(&jw, "p3_render_snapshot", "Render an offscreen Vulkan snapshot as Base64 PNG, JPG, or SVG with optional HUD and disk save.",
+    // 8. zvr_render_snapshot
+    try writeToolDef(&jw, "zvr_render_snapshot", "Render an offscreen Vulkan snapshot as Base64 PNG, JPG, or SVG with optional HUD and disk save.",
         \\{"type":"object","properties":{"width":{"type":"integer","minimum":64,"maximum":7680},"height":{"type":"integer","minimum":64,"maximum":4320},"save_path":{"type":"string"},"format":{"type":"string","enum":["png","jpg","svg"]},"png_compression":{"type":"string","enum":["store","fast","default","best"]},"jpg_quality":{"type":"integer","minimum":1,"maximum":100},"show_hud":{"type":"boolean"},"show_colorbar":{"type":"boolean"},"show_gizmo":{"type":"boolean"},"show_info":{"type":"boolean"}}}
     );
 
-    // 9. p3_export_media
-    try writeToolDef(&jw, "p3_export_media", "Export a snapshot, timeseries, turntable, or slice-sweep to PNG/JPG/PPM/SVG, APNG/GIF/Animated SVG/PNG sequence, or MP4/WebM/MKV via ffmpeg.",
+    // 9. zvr_export_media
+    try writeToolDef(&jw, "zvr_export_media", "Export a snapshot, timeseries, turntable, or slice-sweep to PNG/JPG/PPM/SVG, APNG/GIF/Animated SVG/PNG sequence, or MP4/WebM/MKV via ffmpeg.",
         \\{"type":"object","properties":{"output_path":{"type":"string"},"format":{"type":"string","enum":["png","jpg","ppm","svg","apng","gif","animated_svg","png_sequence","mp4","webm","mkv"]},"mode":{"type":"string","enum":["snapshot","timeseries","turntable","slice-sweep"]},"width":{"type":"integer","minimum":64,"maximum":7680},"height":{"type":"integer","minimum":64,"maximum":4320},"fps":{"type":"integer","minimum":1,"maximum":120},"frames":{"type":"integer","minimum":1},"png_compression":{"type":"string","enum":["store","fast","default","best"]},"jpg_quality":{"type":"integer","minimum":1,"maximum":100},"svg_mode":{"type":"string","enum":["auto","vector","hybrid"]},"codec":{"type":"string","enum":["h264","h265","vp9","av1"]},"crf":{"type":"integer","minimum":0,"maximum":63},"encoder_preset":{"type":"string","enum":["fast","medium","slow"]},"loop":{"type":"integer","minimum":0,"maximum":65535},"ffmpeg_fallback":{"type":"string","enum":["fail","png_sequence","png-seq"]},"show_hud":{"type":"boolean"},"show_colorbar":{"type":"boolean"},"show_gizmo":{"type":"boolean"},"show_info":{"type":"boolean"}},"required":["output_path"]}
     );
 
-    // 10. p3_add_layer
-    try writeToolDef(&jw, "p3_add_layer", "Overlay another dataset (single file, folder, .zip, .tar/.tar.gz, or several sequential paths) as a new layer while keeping the existing layers; all layers share the camera and timeline.",
+    // 10. zvr_add_layer
+    try writeToolDef(&jw, "zvr_add_layer", "Overlay another dataset (single file, folder, .zip, .tar/.tar.gz, or several sequential paths) as a new layer while keeping the existing layers; all layers share the camera and timeline.",
         \\{"type":"object","properties":{"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1},"name":{"type":"string"},"representation":{"type":"string","enum":["auto","surface","wireframe","points"]},"scalar":{"type":"string","description":"name, point:name, or cell:name; empty string or none keeps the default coloring."},"visible":{"type":"boolean"}}}
     );
 
-    // 11. p3_configure_layer
-    try writeToolDef(&jw, "p3_configure_layer", "Show or hide a layer, change its representation, coloring scalar, opacity, color mode, tint, or 3D offset, make it the active layer, or remove it; without layer_id, returns every layer.",
+    // 11. zvr_configure_layer
+    try writeToolDef(&jw, "zvr_configure_layer", "Show or hide a layer, change its representation, coloring scalar, opacity, color mode, tint, or 3D offset, make it the active layer, or remove it; without layer_id, returns every layer.",
         \\{"type":"object","properties":{"layer_id":{"type":"integer","minimum":0},"action":{"type":"string","enum":["update","remove","set_active"]},"visible":{"type":"boolean"},"representation":{"type":"string","enum":["auto","surface","wireframe","points"]},"scalar":{"type":"string","description":"name, point:name, or cell:name; empty string or none restores the default coloring."},"opacity":{"type":"number","description":"Layer opacity, clamped to [0.05, 1.0]."},"color_mode":{"type":"string","enum":["scalar","tint"]},"tint_rgb":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":3,"maxItems":3,"description":"Solid tint [r, g, b] in [0, 1] used by color_mode tint."},"offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"World-space translation [dx, dy, dz]."}}}
     );
 
-    // 12. p3_configure_comparison
-    try writeToolDef(&jw, "p3_configure_comparison", "Configure multi-simulation comparison: overlay or synchronized side-by-side layout, unified or per-layer color scale, the comparison stats HUD, and automatic +X spacing or reset of layer offsets.",
+    // 12. zvr_configure_comparison
+    try writeToolDef(&jw, "zvr_configure_comparison", "Configure multi-simulation comparison: overlay or synchronized side-by-side layout, unified or per-layer color scale, the comparison stats HUD, and automatic +X spacing or reset of layer offsets.",
         \\{"type":"object","properties":{"layout":{"type":"string","enum":["overlay","side-by-side"]},"color_scale":{"type":"string","enum":["unified","per-layer"]},"show_compare_hud":{"type":"boolean"},"auto_space_x":{"type":"boolean"},"reset_offsets":{"type":"boolean"}}}
     );
 
@@ -2431,7 +2431,7 @@ fn writeToolError(
     try writeToolErrorText(out_w, id_val, msg);
 }
 
-/// Writes the `p3_export_media` tool error for a video that ffmpeg could not
+/// Writes the `zvr_export_media` tool error for a video that ffmpeg could not
 /// write under `ffmpeg_fallback = .fail` (`contracts/cli-and-mcp.md` 3.1) and
 /// returns true; false when `err` is not one of the three ffmpeg errors. The
 /// sentence carries paths, so it is built in `arena`, not in `writeToolError`'s buffer.
@@ -2449,7 +2449,7 @@ fn writeFfmpegFailure(
     const reason = tool_options.ffmpegFailureReason(&reason_buf, err, codec) orelse return false;
     const frames_dir = try video_exporter.resolveSequenceDirAlloc(arena, output_path);
     var msg: std.Io.Writer.Allocating = .init(arena);
-    try msg.writer.print("p3_export_media failed: {s}. tried ffmpeg: ", .{reason});
+    try msg.writer.print("zvr_export_media failed: {s}. tried ffmpeg: ", .{reason});
     try tool_options.writeTriedFfmpeg(&msg.writer, cfg.ffmpeg_candidates);
     try msg.writer.print(". Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_dir});
     try writeToolErrorText(out_w, id_val, msg.written());
@@ -2485,7 +2485,7 @@ fn writeToolFailedSentence(out_w: *std.Io.Writer, id_val: std.json.Value, tool: 
     try writeToolErrorText(out_w, id_val, msg);
 }
 
-/// Writes `bytes` to `path` for `p3_render_snapshot`, creating the parent folder
+/// Writes `bytes` to `path` for `zvr_render_snapshot`, creating the parent folder
 /// first (FR-010). The folder, the open, or the write that fails is recorded in
 /// `failure` (`data-model.md` 3.2).
 fn writeSnapshotFile(io: std.Io, path: []const u8, bytes: []const u8, failure: *video_exporter.WriteFailure) !void {
@@ -2859,7 +2859,7 @@ test "McpServer JSON-RPC protocol: initialize, notification, ping, tools/list, a
         try std.testing.expectEqual(@as(i64, 1), obj.get("id").?.integer);
         const res = obj.get("result").?.object;
         try std.testing.expectEqualStrings(protocol_version, res.get("protocolVersion").?.string);
-        try std.testing.expectEqualStrings(server_name, res.get("serverInfo").?.object.get("name").?.string);
+        try std.testing.expectEqualStrings("zvr-mcp", res.get("serverInfo").?.object.get("name").?.string);
         try std.testing.expectEqual(false, res.get("capabilities").?.object.get("tools").?.object.get("listChanged").?.bool);
     }
 
@@ -2892,23 +2892,32 @@ test "McpServer JSON-RPC protocol: initialize, notification, ping, tools/list, a
         try std.testing.expectEqual(@as(usize, 12), tools.len);
 
         const expected_names = [_][]const u8{
-            "p3_load_dataset",
-            "p3_inspect_dataset",
-            "p3_set_camera",
-            "p3_set_slice",
-            "p3_set_timestep",
-            "p3_set_display",
-            "p3_set_time_variable",
-            "p3_render_snapshot",
-            "p3_export_media",
-            "p3_add_layer",
-            "p3_configure_layer",
-            "p3_configure_comparison",
+            "zvr_load_dataset",
+            "zvr_inspect_dataset",
+            "zvr_set_camera",
+            "zvr_set_slice",
+            "zvr_set_timestep",
+            "zvr_set_display",
+            "zvr_set_time_variable",
+            "zvr_render_snapshot",
+            "zvr_export_media",
+            "zvr_add_layer",
+            "zvr_configure_layer",
+            "zvr_configure_comparison",
         };
         for (expected_names, 0..) |ename, i| {
             try std.testing.expectEqualStrings(ename, tools[i].object.get("name").?.string);
             try std.testing.expect(tools[i].object.get("inputSchema").? == .object);
         }
+    }
+
+    // 4b. The old `p3_*` names are not accepted (014 FR-007): an unknown tool.
+    {
+        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_inspect_dataset\",\"arguments\":{}}}");
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("Unknown tool", parsed.value.object.get("error").?.object.get("message").?.string);
     }
 
     // 5. Malformed JSON -> -32700 Parse error
@@ -2972,14 +2981,14 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
 
     // Calling inspect before load returns isError: true cleanly.
     {
-        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_inspect_dataset\",\"arguments\":{}}}");
+        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"zvr_inspect_dataset\",\"arguments\":{}}}");
         defer gpa.free(resp);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
         defer parsed.deinit();
         try std.testing.expect(parsed.value.object.get("result").?.object.get("isError").?.bool);
     }
 
-    // 1. p3_load_dataset on ZIP
+    // 1. zvr_load_dataset on ZIP
     {
         var req_aw: std.Io.Writer.Allocating = .init(gpa);
         defer req_aw.deinit();
@@ -2994,7 +3003,7 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
         try rjw.objectField("params");
         try rjw.beginObject();
         try rjw.objectField("name");
-        try rjw.write("p3_load_dataset");
+        try rjw.write("zvr_load_dataset");
         try rjw.objectField("arguments");
         try rjw.beginObject();
         try rjw.objectField("path");
@@ -3019,9 +3028,9 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
         try std.testing.expectEqual(@as(i64, 1), s.get("cells").?.integer);
     }
 
-    // 2. p3_inspect_dataset all_steps = true verifies natural sort order step_1 -> step_2 -> step_10
+    // 2. zvr_inspect_dataset all_steps = true verifies natural sort order step_1 -> step_2 -> step_10
     {
-        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_inspect_dataset\",\"arguments\":{\"all_steps\":true}}}");
+        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"zvr_inspect_dataset\",\"arguments\":{\"all_steps\":true}}}");
         defer gpa.free(resp);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
@@ -3038,9 +3047,9 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
         try std.testing.expectEqual(@as(i64, 3), steps[2].object.get("points").?.integer);
     }
 
-    // 3. p3_set_camera
+    // 3. zvr_set_camera
     {
-        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_set_camera\",\"arguments\":{\"preset\":\"front\",\"yaw_deg\":45.0,\"pitch_deg\":20.0,\"zoom\":2.0}}}");
+        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"zvr_set_camera\",\"arguments\":{\"preset\":\"front\",\"yaw_deg\":45.0,\"pitch_deg\":20.0,\"zoom\":2.0}}}");
         defer gpa.free(resp);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
@@ -3062,9 +3071,9 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
         try std.testing.expectApproxEqAbs(@as(f64, 20.0), pitch_val, 1e-3);
     }
 
-    // 4. p3_set_slice on tetrahedron at z = 0.25 -> non-zero intersection points
+    // 4. zvr_set_slice on tetrahedron at z = 0.25 -> non-zero intersection points
     {
-        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_set_slice\",\"arguments\":{\"enabled\":true,\"axis\":\"z\",\"normalized_pos\":0.25}}}");
+        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"zvr_set_slice\",\"arguments\":{\"enabled\":true,\"axis\":\"z\",\"normalized_pos\":0.25}}}");
         defer gpa.free(resp);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
@@ -3077,9 +3086,9 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
         try std.testing.expect(slice_json.value.object.get("slice_vertices").?.integer > 0);
     }
 
-    // 5. p3_set_timestep to step 2 (step_10.vtk) + out-of-range check
+    // 5. zvr_set_timestep to step 2 (step_10.vtk) + out-of-range check
     {
-        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_set_timestep\",\"arguments\":{\"step\":2}}}");
+        const resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"zvr_set_timestep\",\"arguments\":{\"step\":2}}}");
         defer gpa.free(resp);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
@@ -3090,7 +3099,7 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
         try std.testing.expectEqual(@as(i64, 2), step_json.value.object.get("step").?.integer);
         try std.testing.expectEqualStrings("step_10.vtk", step_json.value.object.get("label").?.string);
 
-        const err_resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"p3_set_timestep\",\"arguments\":{\"step\":99}}}");
+        const err_resp = try runLineAlloc(&server, gpa, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"zvr_set_timestep\",\"arguments\":{\"step\":99}}}");
         defer gpa.free(err_resp);
         const err_parsed = try std.json.parseFromSlice(std.json.Value, gpa, err_resp, .{});
         defer err_parsed.deinit();
@@ -3098,7 +3107,7 @@ test "McpServer dataset load, inspect, camera, slice, and timestep tools on in-m
     }
 }
 
-test "McpServer p3_render_snapshot and p3_export_media produce valid PNGs with 0 validation errors" {
+test "McpServer zvr_render_snapshot and zvr_export_media produce valid PNGs with 0 validation errors" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -3143,7 +3152,7 @@ test "McpServer p3_render_snapshot and p3_export_media produce valid PNGs with 0
         try rjw.objectField("params");
         try rjw.beginObject();
         try rjw.objectField("name");
-        try rjw.write("p3_load_dataset");
+        try rjw.write("zvr_load_dataset");
         try rjw.objectField("arguments");
         try rjw.beginObject();
         try rjw.objectField("path");
@@ -3171,7 +3180,7 @@ test "McpServer p3_render_snapshot and p3_export_media produce valid PNGs with 0
         try rjw.objectField("params");
         try rjw.beginObject();
         try rjw.objectField("name");
-        try rjw.write("p3_render_snapshot");
+        try rjw.write("zvr_render_snapshot");
         try rjw.objectField("arguments");
         try rjw.beginObject();
         try rjw.objectField("width");
@@ -3234,7 +3243,7 @@ test "McpServer p3_render_snapshot and p3_export_media produce valid PNGs with 0
         try rjw.objectField("params");
         try rjw.beginObject();
         try rjw.objectField("name");
-        try rjw.write("p3_export_media");
+        try rjw.write("zvr_export_media");
         try rjw.objectField("arguments");
         try rjw.beginObject();
         try rjw.objectField("output_path");
@@ -3426,7 +3435,7 @@ test "display, background, and dataset format parsers accept the contract values
     try std.testing.expectEqualStrings("vtp_xml", xmlDatasetLabel(.poly_data));
 }
 
-test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect without Vulkan" {
+test "McpServer zvr_set_display, zvr_set_time_variable, and extended load/inspect without Vulkan" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -3451,20 +3460,20 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
     defer server.deinit();
 
     // Tools that need a dataset fail cleanly before one is loaded.
-    try std.testing.expect(isToolError(try callToolResult(&server, arena, 1, "p3_set_time_variable", "{\"time_variable\":\"index\"}")));
-    try std.testing.expect(isToolError(try callToolResult(&server, arena, 2, "p3_set_display", "{\"scalar\":\"temp\"}")));
+    try std.testing.expect(isToolError(try callToolResult(&server, arena, 1, "zvr_set_time_variable", "{\"time_variable\":\"index\"}")));
+    try std.testing.expect(isToolError(try callToolResult(&server, arena, 2, "zvr_set_display", "{\"scalar\":\"temp\"}")));
 
     // Unknown time variable on load is rejected and leaves no dataset loaded.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"time_variable\":\"no_such_axis\"}}", .{quoted_path});
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 3, "p3_load_dataset", args)));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 3, "zvr_load_dataset", args)));
         try std.testing.expect(server.baseSeq() == null);
     }
 
     // Load with TimeValue as the time variable.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"time_variable\":\"TimeValue\"}}", .{quoted_path});
-        const result = try callToolResult(&server, arena, 4, "p3_load_dataset", args);
+        const result = try callToolResult(&server, arena, 4, "zvr_load_dataset", args);
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         try std.testing.expectEqual(@as(i64, 2), info.get("total_steps").?.integer);
@@ -3494,7 +3503,7 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
 
     // Inspect reports time values on the active time variable and topology per step.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 5, "p3_inspect_dataset", "{\"all_steps\":true}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 5, "zvr_inspect_dataset", "{\"all_steps\":true}"));
         const steps = info.get("steps").?.array.items;
         try std.testing.expectEqual(@as(usize, 2), steps.len);
         try std.testing.expectApproxEqAbs(@as(f64, 1.5), jsonNumber(steps[1].object.get("time_value").?), 1e-9);
@@ -3504,16 +3513,16 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
 
     // Switch the time variable.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 6, "p3_set_time_variable", "{\"time_variable\":\"index\"}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 6, "zvr_set_time_variable", "{\"time_variable\":\"index\"}"));
         try std.testing.expectEqualStrings("sequence_index", info.get("active_time_variable").?.string);
         try std.testing.expectEqual(@as(i64, 2), info.get("total_steps").?.integer);
         const range = info.get("time_range").?.object;
         try std.testing.expectApproxEqAbs(@as(f64, 0.0), jsonNumber(range.get("start").?), 1e-9);
         try std.testing.expectApproxEqAbs(@as(f64, 1.0), jsonNumber(range.get("end").?), 1e-9);
 
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "p3_set_time_variable", "{\"time_variable\":\"bogus\"}")));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 8, "p3_set_time_variable", "{}")));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 9, "p3_set_time_variable", "{\"time_variable\":3}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "zvr_set_time_variable", "{\"time_variable\":\"bogus\"}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 8, "zvr_set_time_variable", "{}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 9, "zvr_set_time_variable", "{\"time_variable\":3}")));
     }
 
     // Display settings, including a cell scalar.
@@ -3522,7 +3531,7 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
             &server,
             arena,
             10,
-            "p3_set_display",
+            "zvr_set_display",
             "{\"representation\":\"wireframe\",\"scalar\":\"cell:pressure\",\"theme\":\"light\",\"background\":\"#ff8000\",\"point_size\":8,\"line_width\":2.5}",
         ));
         try std.testing.expectEqualStrings("wireframe", info.get("representation").?.string);
@@ -3538,7 +3547,7 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
 
     // The active scalar follows timestep changes.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 11, "p3_set_timestep", "{\"step\":1}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 11, "zvr_set_timestep", "{\"step\":1}"));
         try std.testing.expectEqualStrings("cell:pressure", info.get("active_scalar").?.string);
         try std.testing.expectApproxEqAbs(@as(f64, 9.5), jsonNumber(info.get("scalar_range").?.object.get("max").?), 1e-6);
     }
@@ -3558,7 +3567,7 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
             "{\"representation\":\"points\",\"point_size\":-1}",
         };
         for (bad, 0..) |args, i| {
-            try std.testing.expect(isToolError(try callToolResult(&server, arena, 20 + @as(u32, @intCast(i)), "p3_set_display", args)));
+            try std.testing.expect(isToolError(try callToolResult(&server, arena, 20 + @as(u32, @intCast(i)), "zvr_set_display", args)));
         }
         try std.testing.expectEqual(vk_context.RepresentationMode.wireframe, server.display.representation);
         try std.testing.expectEqual(@as(f32, 8.0), server.display.point_size_px);
@@ -3566,7 +3575,7 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
 
     // Clearing the scalar restores the parser's default point scalars.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 40, "p3_set_display", "{\"scalar\":\"\"}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 40, "zvr_set_display", "{\"scalar\":\"\"}"));
         try std.testing.expect(info.get("active_scalar").? == .null);
         try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, server.current_mesh.?.scalars());
     }
@@ -3591,13 +3600,13 @@ test "McpServer p3_set_display, p3_set_time_variable, and extended load/inspect 
         };
         for (bad, 0..) |extra, i| {
             const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},{s}}}", .{ quoted_out, extra });
-            try std.testing.expect(isToolError(try callToolResult(&server, arena, 50 + @as(u32, @intCast(i)), "p3_export_media", args)));
+            try std.testing.expect(isToolError(try callToolResult(&server, arena, 50 + @as(u32, @intCast(i)), "zvr_export_media", args)));
         }
         try std.testing.expect(server.vk == null);
     }
 }
 
-test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format and saved_full_path" {
+test "McpServer zvr_render_snapshot jpg/svg and zvr_export_media gif report format and saved_full_path" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -3628,15 +3637,15 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
 
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{quoted_zip});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
     }
     // Wireframe needs the edge buffer: setDisplayConfig before uploadSoaMesh.
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_set_display", "{\"representation\":\"wireframe\",\"background\":\"white\",\"scalar\":\"temp\"}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_set_display", "{\"representation\":\"wireframe\",\"background\":\"white\",\"scalar\":\"temp\"}")));
 
     // JPG snapshot saved to disk.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"width\":128,\"height\":96,\"format\":\"jpg\",\"jpg_quality\":80,\"save_path\":{s}}}", .{quoted_jpg});
-        const result = try callToolResult(&server, arena, 3, "p3_render_snapshot", args);
+        const result = try callToolResult(&server, arena, 3, "zvr_render_snapshot", args);
         try std.testing.expect(!isToolError(result));
         const img = result.get("content").?.array.items[0].object;
         try std.testing.expectEqualStrings("image/jpeg", img.get("mimeType").?.string);
@@ -3654,7 +3663,7 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
 
     // SVG snapshot (vector for this tiny mesh), no save path.
     {
-        const result = try callToolResult(&server, arena, 4, "p3_render_snapshot", "{\"width\":128,\"height\":96,\"format\":\"svg\"}");
+        const result = try callToolResult(&server, arena, 4, "zvr_render_snapshot", "{\"width\":128,\"height\":96,\"format\":\"svg\"}");
         try std.testing.expect(!isToolError(result));
         const img = result.get("content").?.array.items[0].object;
         try std.testing.expectEqualStrings("image/svg+xml", img.get("mimeType").?.string);
@@ -3668,14 +3677,14 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
     }
 
     // Snapshot argument rejection.
-    try std.testing.expect(isToolError(try callToolResult(&server, arena, 5, "p3_render_snapshot", "{\"format\":\"gif\"}")));
-    try std.testing.expect(isToolError(try callToolResult(&server, arena, 6, "p3_render_snapshot", "{\"jpg_quality\":101}")));
-    try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "p3_render_snapshot", "{\"png_compression\":\"max\"}")));
+    try std.testing.expect(isToolError(try callToolResult(&server, arena, 5, "zvr_render_snapshot", "{\"format\":\"gif\"}")));
+    try std.testing.expect(isToolError(try callToolResult(&server, arena, 6, "zvr_render_snapshot", "{\"jpg_quality\":101}")));
+    try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "zvr_render_snapshot", "{\"png_compression\":\"max\"}")));
 
     // Built-in animated GIF export.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"format\":\"gif\",\"mode\":\"timeseries\",\"width\":96,\"height\":64,\"frames\":2,\"fps\":5,\"loop\":1}}", .{quoted_gif});
-        const result = try callToolResult(&server, arena, 8, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, 8, "zvr_export_media", args);
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         try std.testing.expectEqualStrings("gif", info.get("actual_format").?.string);
@@ -3695,27 +3704,27 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
     // "png_sequence"` it falls back to the PNG sequence, names the ffmpeg it tried,
     // and H.264 adds the warning.
     {
-        server.ffmpeg_candidates = &.{.{ .path = "p3-no-such-ffmpeg-binary-for-test", .source = .option }};
+        server.ffmpeg_candidates = &.{.{ .path = "zvr-no-such-ffmpeg-binary-for-test", .source = .option }};
         const mp4_path = try arena.dupe(u8, try tmpSubPath(io, tmp, "clip.mp4", &path_buf));
         const quoted_mp4 = try jsonStringAlloc(arena, mp4_path);
         const base_args = try std.fmt.allocPrint(arena, "\"output_path\":{s},\"format\":\"mp4\",\"mode\":\"timeseries\",\"codec\":\"h264\",\"width\":96,\"height\":64,\"frames\":2,\"fps\":5", .{quoted_mp4});
         const frames_path = try std.fmt.allocPrint(arena, "{s}_frames", .{mp4_path[0 .. mp4_path.len - ".mp4".len]});
         {
-            const fail = try callToolResult(&server, arena, 8, "p3_export_media", try std.fmt.allocPrint(arena, "{{{s}}}", .{base_args}));
+            const fail = try callToolResult(&server, arena, 8, "zvr_export_media", try std.fmt.allocPrint(arena, "{{{s}}}", .{base_args}));
             try std.testing.expect(isToolError(fail));
-            const want = try std.fmt.allocPrint(arena, "p3_export_media failed: ffmpeg not found. tried ffmpeg: option p3-no-such-ffmpeg-binary-for-test. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_path});
+            const want = try std.fmt.allocPrint(arena, "zvr_export_media failed: ffmpeg not found. tried ffmpeg: option zvr-no-such-ffmpeg-binary-for-test. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_path});
             try std.testing.expectEqualStrings(want, toolResultText(fail));
             try std.testing.expect(!testPathExists(io, mp4_path));
             try std.testing.expect(!testPathExists(io, frames_path));
         }
         const args = try std.fmt.allocPrint(arena, "{{{s},\"ffmpeg_fallback\":\"png_sequence\"}}", .{base_args});
-        const result = try callToolResult(&server, arena, 9, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, 9, "zvr_export_media", args);
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         try std.testing.expectEqualStrings("png_sequence", info.get("actual_format").?.string);
         try std.testing.expectEqualStrings("ffmpeg_not_found", info.get("fallback_reason").?.string);
         try std.testing.expectEqualStrings("option", info.get("ffmpeg_source").?.string);
-        try std.testing.expectEqualStrings("p3-no-such-ffmpeg-binary-for-test", info.get("ffmpeg_path").?.string);
+        try std.testing.expectEqualStrings("zvr-no-such-ffmpeg-binary-for-test", info.get("ffmpeg_path").?.string);
         const warnings = info.get("warnings").?.array.items;
         try std.testing.expectEqual(@as(usize, 1), warnings.len);
         try std.testing.expectEqualStrings("H.264・H.265 は同梱の ffmpeg に含まれていません。指定した ffmpeg か、PATH にある ffmpeg を使います。", warnings[0].string);
@@ -3724,7 +3733,7 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 }
 
-test "013 FR-025 (MCP): p3_render_snapshot's HUD time of a Float32 VTU on TimeValue carries step_time_float32" {
+test "013 FR-025 (MCP): zvr_render_snapshot's HUD time of a Float32 VTU on TimeValue carries step_time_float32" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3748,13 +3757,13 @@ test "013 FR-025 (MCP): p3_render_snapshot's HUD time of a Float32 VTU on TimeVa
     var server = McpServer.init(io, gpa, font_mf.data, true);
     defer server.deinit();
     const load = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"time_variable\":\"TimeValue\"}}", .{quoted});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", load)));
     const hud = server.snapshotHudFields();
     try std.testing.expect(hud.step_time_float32);
     try std.testing.expectEqual(@as(f64, @as(f32, 0.1)), hud.step_time);
 }
 
-test "013 FR-025 (MCP): with a NaN VTU time the JSON of p3_render_snapshot stays byte for byte as before (step_time 0, as p3 info keeps it in 013)" {
+test "013 FR-025 (MCP): with a NaN VTU time the JSON of zvr_render_snapshot stays byte for byte as before (step_time 0, as zvr info keeps it in 013)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3778,10 +3787,10 @@ test "013 FR-025 (MCP): with a NaN VTU time the JSON of p3_render_snapshot stays
     var server = McpServer.init(io, gpa, font_mf.data, true);
     defer server.deinit();
     const load = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"time_variable\":\"TimeValue\"}}", .{quoted});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", load)));
     const layer_args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"b\"}}", .{quoted});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_add_layer", layer_args)));
-    const result = try callToolResult(&server, arena, 3, "p3_render_snapshot", "{\"width\":96,\"height\":64}");
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_add_layer", layer_args)));
+    const result = try callToolResult(&server, arena, 3, "zvr_render_snapshot", "{\"width\":96,\"height\":64}");
     try std.testing.expect(!isToolError(result));
     var text: []const u8 = "";
     for (result.get("content").?.array.items) |item| {
@@ -3796,7 +3805,7 @@ test "013 FR-025 (MCP): with a NaN VTU time the JSON of p3_render_snapshot stays
 }
 
 /// Loads `vtk_path` into a new server, runs `tool` with `args` (skipped when
-/// `tool` is empty), and returns the bytes of the SVG `p3_export_media` writes
+/// `tool` is empty), and returns the bytes of the SVG `zvr_export_media` writes
 /// to `svg_path` (013 T012).
 fn test013ExportSvgAlloc(
     io: std.Io,
@@ -3810,17 +3819,17 @@ fn test013ExportSvgAlloc(
     var server = McpServer.init(io, std.testing.allocator, font, true);
     defer server.deinit();
     const load = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{quoted_vtk});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", load)));
     if (tool.len > 0) try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, tool, args)));
     const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"format\":\"svg\",\"width\":96,\"height\":64}}", .{try jsonStringAlloc(arena, svg_path)});
-    const result = try callToolResult(&server, arena, 3, "p3_export_media", export_args);
+    const result = try callToolResult(&server, arena, 3, "zvr_export_media", export_args);
     try std.testing.expect(!isToolError(result));
     try std.testing.expectEqualStrings("svg", (try toolTextJson(arena, result)).get("actual_format").?.string);
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
     return std.Io.Dir.cwd().readFileAlloc(io, svg_path, arena, .limited(4 * 1024 * 1024));
 }
 
-test "013 T012 (MCP): p3_configure_layer sets layer 0 to wireframe and the p3_export_media SVG of one layer is drawn as lines, like p3_set_display (research.md 1.2)" {
+test "013 T012 (MCP): zvr_configure_layer sets layer 0 to wireframe and the zvr_export_media SVG of one layer is drawn as lines, like zvr_set_display (research.md 1.2)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3840,8 +3849,8 @@ test "013 T012 (MCP): p3_configure_layer sets layer 0 to wireframe and the p3_ex
     const auto_path = try arena.dupe(u8, try tmpSubPath(io, tmp, "auto.svg", &path_buf));
 
     // The global default (unchanged by 013) and layer 0's own representation.
-    const display = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, display_path, "p3_set_display", "{\"representation\":\"wireframe\"}");
-    const layer = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, layer_path, "p3_configure_layer", "{\"layer_id\":0,\"representation\":\"wireframe\"}");
+    const display = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, display_path, "zvr_set_display", "{\"representation\":\"wireframe\"}");
+    const layer = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, layer_path, "zvr_configure_layer", "{\"layer_id\":0,\"representation\":\"wireframe\"}");
     const auto = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, auto_path, "", "");
     // Wireframe differs from auto (faces), so the equality below means lines.
     try std.testing.expect(!std.mem.eql(u8, display, auto));
@@ -3869,8 +3878,8 @@ test "fuzz mcp jsonrpc line handler" {
 }
 
 /// Feeds fuzzed `arguments` to the tools added or extended in 003. Without a
-/// dataset none of them reaches Vulkan or the file system (`p3_load_dataset`
-/// and `p3_render_snapshot` are left out for that reason).
+/// dataset none of them reaches Vulkan or the file system (`zvr_load_dataset`
+/// and `zvr_render_snapshot` are left out for that reason).
 fn fuzzMcpToolArguments(_: void, smith: *std.testing.Smith) !void {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -3880,7 +3889,7 @@ fn fuzzMcpToolArguments(_: void, smith: *std.testing.Smith) !void {
     if (len < 2) return;
     const input = buf[0..len];
 
-    const tools = [_][]const u8{ "p3_set_display", "p3_set_time_variable", "p3_export_media", "p3_inspect_dataset" };
+    const tools = [_][]const u8{ "zvr_set_display", "zvr_set_time_variable", "zvr_export_media", "zvr_inspect_dataset" };
     const keys = [_][]const u8{
         "representation", "scalar",      "theme",      "background",     "point_size", "line_width",
         "time_variable",  "output_path", "format",     "png_compression", "jpg_quality", "svg_mode",
@@ -3940,7 +3949,7 @@ test "resolveHudOptions: show_hud sets all elements and per-element flags overri
     try std.testing.expect(parseLayerAction("delete") == null);
 }
 
-test "McpServer paths load, p3_add_layer, p3_configure_layer, and shared timeline without Vulkan" {
+test "McpServer paths load, zvr_add_layer, zvr_configure_layer, and shared timeline without Vulkan" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -3967,16 +3976,16 @@ test "McpServer paths load, p3_add_layer, p3_configure_layer, and shared timelin
     // Layers need a base dataset; neither path nor paths is an argument error.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{path_s});
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 1, "p3_add_layer", args)));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 2, "p3_load_dataset", "{}")));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 3, "p3_load_dataset", "{\"paths\":[]}")));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 4, "p3_configure_layer", "{}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 1, "zvr_add_layer", args)));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 2, "zvr_load_dataset", "{}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 3, "zvr_load_dataset", "{\"paths\":[]}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 4, "zvr_configure_layer", "{}")));
     }
 
     // `paths` loads one sequential base layer (2 steps).
     {
         const args = try std.fmt.allocPrint(arena, "{{\"paths\":[{s},{s}]}}", .{ path_a, path_b });
-        const result = try callToolResult(&server, arena, 5, "p3_load_dataset", args);
+        const result = try callToolResult(&server, arena, 5, "zvr_load_dataset", args);
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         try std.testing.expectEqual(@as(i64, 2), info.get("total_steps").?.integer);
@@ -3986,7 +3995,7 @@ test "McpServer paths load, p3_add_layer, p3_configure_layer, and shared timelin
     // Overlay a static (1-step) layer, hidden, drawn as points.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"static\",\"representation\":\"points\",\"visible\":false}}", .{path_s});
-        const result = try callToolResult(&server, arena, 6, "p3_add_layer", args);
+        const result = try callToolResult(&server, arena, 6, "zvr_add_layer", args);
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         try std.testing.expectEqual(@as(i64, 1), info.get("layer_id").?.integer);
@@ -4004,53 +4013,53 @@ test "McpServer paths load, p3_add_layer, p3_configure_layer, and shared timelin
     // Invalid arguments and an unknown scalar leave the layers unchanged.
     {
         const bad_repr = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"representation\":\"mesh\"}}", .{path_s});
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "p3_add_layer", bad_repr)));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "zvr_add_layer", bad_repr)));
         const bad_scalar = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"scalar\":\"no_such_field\"}}", .{path_s});
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 8, "p3_add_layer", bad_scalar)));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 8, "zvr_add_layer", bad_scalar)));
         try std.testing.expectEqual(@as(usize, 2), server.layers.layerCount());
     }
 
     // Without layer_id: the layer list; with other fields but no layer_id: an error.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 9, "p3_configure_layer", "{}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 9, "zvr_configure_layer", "{}"));
         try std.testing.expectEqual(@as(i64, 2), info.get("global_total_steps").?.integer);
         try std.testing.expectEqual(@as(i64, 0), info.get("global_step").?.integer);
         try std.testing.expectEqual(@as(usize, 2), info.get("layers").?.array.items.len);
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 10, "p3_configure_layer", "{\"visible\":true}")));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 11, "p3_configure_layer", "{\"layer_id\":99}")));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 12, "p3_configure_layer", "{\"layer_id\":1,\"action\":\"delete\"}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 10, "zvr_configure_layer", "{\"visible\":true}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 11, "zvr_configure_layer", "{\"layer_id\":99}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 12, "zvr_configure_layer", "{\"layer_id\":1,\"action\":\"delete\"}")));
     }
 
     // Show layer 1 and make it active; color it and the base by a scalar.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 13, "p3_configure_layer", "{\"layer_id\":1,\"action\":\"set_active\",\"visible\":true,\"scalar\":\"temp\"}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 13, "zvr_configure_layer", "{\"layer_id\":1,\"action\":\"set_active\",\"visible\":true,\"scalar\":\"temp\"}"));
         const layers = info.get("layers").?.array.items;
         try std.testing.expect(layers[1].object.get("visible").?.bool);
         try std.testing.expect(layers[1].object.get("active").?.bool);
         try std.testing.expectEqual(@as(usize, 1), server.layers.active_layer_index);
         try std.testing.expect(server.layers.layers.items[1].active_scalar_idx != null);
 
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 14, "p3_configure_layer", "{\"layer_id\":0,\"scalar\":\"cell:pressure\"}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 14, "zvr_configure_layer", "{\"layer_id\":0,\"scalar\":\"cell:pressure\"}")));
         try std.testing.expect(server.active_scalar_idx != null);
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 15, "p3_configure_layer", "{\"layer_id\":0,\"scalar\":\"no_such_field\"}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 15, "zvr_configure_layer", "{\"layer_id\":0,\"scalar\":\"no_such_field\"}")));
     }
 
     // The timestep is on the shared timeline; the static layer stays at step 0.
     {
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 16, "p3_set_timestep", "{\"step\":1}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 16, "zvr_set_timestep", "{\"step\":1}")));
         try std.testing.expectEqual(@as(u32, 1), server.layers.global_step);
         try std.testing.expectEqual(@as(u32, 1), server.current_step);
         try std.testing.expectEqual(@as(u32, 0), server.layers.localStep(1, server.layers.global_step));
-        try std.testing.expect(isToolError(try callToolResult(&server, arena, 17, "p3_set_timestep", "{\"step\":2}")));
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 17, "zvr_set_timestep", "{\"step\":2}")));
     }
 
     // Remove the overlay, then the base: no dataset is left.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 18, "p3_configure_layer", "{\"layer_id\":1,\"action\":\"remove\"}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 18, "zvr_configure_layer", "{\"layer_id\":1,\"action\":\"remove\"}"));
         try std.testing.expectEqual(@as(usize, 1), info.get("layers").?.array.items.len);
         try std.testing.expectEqual(@as(i64, 2), info.get("global_total_steps").?.integer);
 
-        const last = try toolTextJson(arena, try callToolResult(&server, arena, 19, "p3_configure_layer", "{\"layer_id\":0,\"action\":\"remove\"}"));
+        const last = try toolTextJson(arena, try callToolResult(&server, arena, 19, "zvr_configure_layer", "{\"layer_id\":0,\"action\":\"remove\"}"));
         try std.testing.expectEqual(@as(usize, 0), last.get("layers").?.array.items.len);
         try std.testing.expectEqual(@as(i64, 0), last.get("global_total_steps").?.integer);
         try std.testing.expect(server.baseSeq() == null);
@@ -4087,7 +4096,7 @@ test "comparison layout, color scale, and color mode parsers follow the 005 cont
     try std.testing.expect(std.unicode.utf8ValidateSlice(failure.name()));
 }
 
-test "McpServer p3_configure_comparison, p3_configure_layer appearance, and layer load errors without Vulkan" {
+test "McpServer zvr_configure_comparison, zvr_configure_layer appearance, and layer load errors without Vulkan" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -4112,9 +4121,9 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
     var server = McpServer.init(io, gpa, &.{}, true);
     defer server.deinit();
 
-    // Settings made before p3_load_dataset carry over to the dataset.
+    // Settings made before zvr_load_dataset carry over to the dataset.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 1, "p3_configure_comparison", "{\"layout\":\"side-by-side\",\"color_scale\":\"per-layer\"}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 1, "zvr_configure_comparison", "{\"layout\":\"side-by-side\",\"color_scale\":\"per-layer\"}"));
         try std.testing.expectEqualStrings("side-by-side", info.get("layout").?.string);
         try std.testing.expectEqualStrings("per-layer", info.get("color_scale").?.string);
         try std.testing.expect(info.get("show_compare_hud").?.bool);
@@ -4122,7 +4131,7 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
         try std.testing.expectEqual(@as(i64, 0), info.get("layer_count").?.integer);
 
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{path_a});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_load_dataset", args)));
         try std.testing.expectEqual(layer_manager.ComparisonLayoutMode.side_by_side, server.layers.comparison.layout);
     }
 
@@ -4136,7 +4145,7 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
             "{\"reset_offsets\":\"true\"}",
         };
         for (bad, 0..) |args, i| {
-            try std.testing.expect(isToolError(try callToolResult(&server, arena, 10 + @as(u32, @intCast(i)), "p3_configure_comparison", args)));
+            try std.testing.expect(isToolError(try callToolResult(&server, arena, 10 + @as(u32, @intCast(i)), "zvr_configure_comparison", args)));
         }
         try std.testing.expectEqual(layer_manager.ComparisonLayoutMode.side_by_side, server.layers.comparison.layout);
         try std.testing.expectEqual(layer_manager.ColorScaleMode.per_layer, server.layers.comparison.color_scale);
@@ -4145,8 +4154,8 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
     // Overlay b.vtk; the unified range spans both layers (temp 10..40, pressure 100..300).
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"model_b\"}}", .{path_b});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 20, "p3_add_layer", args)));
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 21, "p3_configure_comparison", "{\"layout\":\"overlay\",\"color_scale\":\"unified\",\"show_compare_hud\":false}"));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 20, "zvr_add_layer", args)));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 21, "zvr_configure_comparison", "{\"layout\":\"overlay\",\"color_scale\":\"unified\",\"show_compare_hud\":false}"));
         try std.testing.expectEqualStrings("overlay", info.get("layout").?.string);
         try std.testing.expectEqualStrings("unified", info.get("color_scale").?.string);
         try std.testing.expect(!info.get("show_compare_hud").?.bool);
@@ -4159,7 +4168,7 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
 
     // Per-layer appearance: opacity is clamped, tint / offset are reported back.
     {
-        const info = try toolTextJson(arena, try callToolResult(&server, arena, 30, "p3_configure_layer", "{\"layer_id\":1,\"opacity\":0.01,\"color_mode\":\"tint\",\"tint_rgb\":[1,0.5,0],\"offset\":[3,0,-1]}"));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 30, "zvr_configure_layer", "{\"layer_id\":1,\"opacity\":0.01,\"color_mode\":\"tint\",\"tint_rgb\":[1,0.5,0],\"offset\":[3,0,-1]}"));
         const layer = info.get("layers").?.array.items[1].object;
         try std.testing.expectApproxEqAbs(@as(f64, 0.05), jsonNumber(layer.get("opacity").?), 1e-6);
         try std.testing.expectEqualStrings("tint", layer.get("color_mode").?.string);
@@ -4176,7 +4185,7 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
             "{\"opacity\":0.5}",
         };
         for (bad, 0..) |args, i| {
-            try std.testing.expect(isToolError(try callToolResult(&server, arena, 31 + @as(u32, @intCast(i)), "p3_configure_layer", args)));
+            try std.testing.expect(isToolError(try callToolResult(&server, arena, 31 + @as(u32, @intCast(i)), "zvr_configure_layer", args)));
         }
         try std.testing.expectApproxEqAbs(@as(f32, 0.05), server.layers.layers.items[1].appearance.opacity, 1e-6);
         try std.testing.expectEqual(@as(f32, 3.0), server.layers.layers.items[1].appearance.offset[0]);
@@ -4184,14 +4193,14 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
 
     // Auto-space X separates the layers along +X; reset_offsets clears them again.
     {
-        _ = try toolTextJson(arena, try callToolResult(&server, arena, 40, "p3_configure_comparison", "{\"auto_space_x\":true}"));
+        _ = try toolTextJson(arena, try callToolResult(&server, arena, 40, "zvr_configure_comparison", "{\"auto_space_x\":true}"));
         const off0 = server.layers.layers.items[0].appearance.offset;
         const off1 = server.layers.layers.items[1].appearance.offset;
         const bbox0 = layer_manager.shiftedBoundingBox(server.layers.layers.items[0].raw_bbox, off0);
         const bbox1 = layer_manager.shiftedBoundingBox(server.layers.layers.items[1].raw_bbox, off1);
         try std.testing.expect(bbox1.min[0] > bbox0.max[0]);
 
-        _ = try toolTextJson(arena, try callToolResult(&server, arena, 41, "p3_configure_comparison", "{\"reset_offsets\":true}"));
+        _ = try toolTextJson(arena, try callToolResult(&server, arena, 41, "zvr_configure_comparison", "{\"reset_offsets\":true}"));
         for (server.layers.layers.items) |*layer| {
             try std.testing.expectEqual([3]f32{ 0.0, 0.0, 0.0 }, layer.appearance.offset);
         }
@@ -4200,18 +4209,18 @@ test "McpServer p3_configure_comparison, p3_configure_layer appearance, and laye
     // A layer whose step cannot be parsed is named in the error; removing it recovers.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{path_x});
-        const added = try toolTextJson(arena, try callToolResult(&server, arena, 50, "p3_add_layer", args));
+        const added = try toolTextJson(arena, try callToolResult(&server, arena, 50, "zvr_add_layer", args));
         try std.testing.expectEqual(@as(i64, 2), added.get("layer_id").?.integer);
 
-        const result = try callToolResult(&server, arena, 51, "p3_configure_comparison", "{\"layout\":\"side-by-side\"}");
+        const result = try callToolResult(&server, arena, 51, "zvr_configure_comparison", "{\"layout\":\"side-by-side\"}");
         try std.testing.expect(isToolError(result));
         const msg = result.get("content").?.array.items[0].object.get("text").?.string;
         try std.testing.expect(std.mem.indexOf(u8, msg, "failed to load layer 2 (broken.vtk): ") != null);
         // The failed call changed nothing.
         try std.testing.expectEqual(layer_manager.ComparisonLayoutMode.overlay, server.layers.comparison.layout);
 
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 52, "p3_configure_layer", "{\"layer_id\":2,\"action\":\"remove\"}")));
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 53, "p3_configure_comparison", "{\"layout\":\"side-by-side\"}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 52, "zvr_configure_layer", "{\"layer_id\":2,\"action\":\"remove\"}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 53, "zvr_configure_comparison", "{\"layout\":\"side-by-side\"}")));
     }
 
     try std.testing.expect(server.vk == null);
@@ -4254,19 +4263,19 @@ test "McpServer multi-layer Vulkan snapshot: layer_stats, shared timeline, side-
     // Base: 2 steps (temp 1..4, then 5..8). Overlay: 1 step (temp 10..40, mean 25).
     {
         const args = try std.fmt.allocPrint(arena, "{{\"paths\":[{s},{s}]}}", .{ path_a, path_b });
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
         const layer_args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"model_b.vtk\"}}", .{path_s});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_add_layer", layer_args)));
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "p3_set_timestep", "{\"step\":1}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_add_layer", layer_args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "zvr_set_timestep", "{\"step\":1}")));
     }
 
     // Side-by-Side, unified scale, translucent tinted overlay with an offset.
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "p3_configure_comparison", "{\"layout\":\"side-by-side\",\"color_scale\":\"unified\",\"show_compare_hud\":true}")));
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 5, "p3_configure_layer", "{\"layer_id\":1,\"opacity\":0.5,\"color_mode\":\"tint\",\"tint_rgb\":[0.96,0.62,0.04],\"offset\":[3,0,0]}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "zvr_configure_comparison", "{\"layout\":\"side-by-side\",\"color_scale\":\"unified\",\"show_compare_hud\":true}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 5, "zvr_configure_layer", "{\"layer_id\":1,\"opacity\":0.5,\"color_mode\":\"tint\",\"tint_rgb\":[0.96,0.62,0.04],\"offset\":[3,0,0]}")));
 
     {
         const args = try std.fmt.allocPrint(arena, "{{\"width\":192,\"height\":128,\"save_path\":{s}}}", .{path_png});
-        const result = try callToolResult(&server, arena, 6, "p3_render_snapshot", args);
+        const result = try callToolResult(&server, arena, 6, "zvr_render_snapshot", args);
         try std.testing.expect(!isToolError(result));
         const img = result.get("content").?.array.items[0].object;
         const b64 = img.get("data").?.string;
@@ -4312,9 +4321,9 @@ test "McpServer multi-layer Vulkan snapshot: layer_stats, shared timeline, side-
 
     // Hidden layers are left out of layer_stats; an overlay snapshot also renders.
     {
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 7, "p3_configure_layer", "{\"layer_id\":1,\"visible\":false}")));
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 8, "p3_configure_comparison", "{\"layout\":\"overlay\",\"color_scale\":\"per-layer\"}")));
-        const result = try callToolResult(&server, arena, 9, "p3_render_snapshot", "{\"width\":128,\"height\":96,\"show_hud\":false}");
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 7, "zvr_configure_layer", "{\"layer_id\":1,\"visible\":false}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 8, "zvr_configure_comparison", "{\"layout\":\"overlay\",\"color_scale\":\"per-layer\"}")));
+        const result = try callToolResult(&server, arena, 9, "zvr_render_snapshot", "{\"width\":128,\"height\":96,\"show_hud\":false}");
         try std.testing.expect(!isToolError(result));
         const summary = try toolTextJson(arena, result);
         try std.testing.expectEqual(@as(usize, 1), summary.get("layer_stats").?.array.items.len);
@@ -4326,16 +4335,16 @@ test "McpServer multi-layer Vulkan snapshot: layer_stats, shared timeline, side-
     // `cli-and-mcp.md` §2.3) for snapshot and export; removing it renders again.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{path_x});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 10, "p3_add_layer", args)));
-        const resp = try callToolResponse(&server, arena, 11, "p3_render_snapshot", "{\"width\":128,\"height\":96}");
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 10, "zvr_add_layer", args)));
+        const resp = try callToolResponse(&server, arena, 11, "zvr_render_snapshot", "{\"width\":128,\"height\":96}");
         try expectJsonRpcInternalError(resp, 11, "failed to load layer 2 (broken.vtk): UnsupportedDataset");
 
         const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":128,\"height\":96}}", .{path_export});
-        const export_resp = try callToolResponse(&server, arena, 14, "p3_export_media", export_args);
+        const export_resp = try callToolResponse(&server, arena, 14, "zvr_export_media", export_args);
         try expectJsonRpcInternalError(export_resp, 14, "failed to load layer 2 (broken.vtk): UnsupportedDataset");
 
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 12, "p3_configure_layer", "{\"layer_id\":2,\"action\":\"remove\"}")));
-        const again = try callToolResult(&server, arena, 13, "p3_render_snapshot", "{\"width\":128,\"height\":96}");
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 12, "zvr_configure_layer", "{\"layer_id\":2,\"action\":\"remove\"}")));
+        const again = try callToolResult(&server, arena, 13, "zvr_render_snapshot", "{\"width\":128,\"height\":96}");
         try std.testing.expect(!isToolError(again));
         try std.testing.expectEqual(@as(usize, 2), server.vk.?.slotCount());
     }
@@ -4343,7 +4352,7 @@ test "McpServer multi-layer Vulkan snapshot: layer_stats, shared timeline, side-
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 }
 
-test "McpServer p3_export_media: an extra layer failing in a later frame is a JSON-RPC error" {
+test "McpServer zvr_export_media: an extra layer failing in a later frame is a JSON-RPC error" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -4378,17 +4387,17 @@ test "McpServer p3_export_media: an extra layer failing in a later frame is a JS
 
     {
         const args = try std.fmt.allocPrint(arena, "{{\"paths\":[{s},{s}]}}", .{ path_a, path_b });
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
         const layer_args = try std.fmt.allocPrint(arena, "{{\"paths\":[{s},{s}],\"name\":\"model_b\"}}", .{ path_m0, path_m1 });
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_add_layer", layer_args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_add_layer", layer_args)));
     }
 
     // The current step (0) of every layer loads, so a snapshot succeeds.
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "p3_render_snapshot", "{\"width\":96,\"height\":64}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "zvr_render_snapshot", "{\"width\":96,\"height\":64}")));
 
     // The timeseries export reaches step 1 of layer 1 in its second frame.
     const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"format\":\"gif\",\"mode\":\"timeseries\",\"width\":96,\"height\":64,\"frames\":2,\"fps\":5}}", .{path_gif});
-    const resp = try callToolResponse(&server, arena, 4, "p3_export_media", args);
+    const resp = try callToolResponse(&server, arena, 4, "zvr_export_media", args);
     try expectJsonRpcInternalError(resp, 4, "failed to load layer 1 (model_b): UnsupportedDataset");
 }
 
@@ -4436,16 +4445,16 @@ test "McpServer snapshot HUD card shows the active layer's own counts, not the s
     defer server.deinit();
 
     // One layer: the base dataset's own counts.
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{path_s}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{path_s}))));
     {
         const card = server.snapshotHudFields();
         try std.testing.expectEqual(@as(usize, 4), card.vertex_count);
         try std.testing.expectEqual(@as(usize, 1), card.cell_count);
     }
 
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_add_layer", try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"large\"}}", .{path_l}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_add_layer", try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"large\"}}", .{path_l}))));
     try std.testing.expectEqual(@as(usize, 2), server.layers.visibleLayerCount());
-    // The statistics `p3_render_snapshot` refreshes before drawing (no Vulkan needed).
+    // The statistics `zvr_render_snapshot` refreshes before drawing (no Vulkan needed).
     try server.refreshLayerStats();
 
     // Layer 0 active: 4 / 1, not 12 / 3.
@@ -4458,7 +4467,7 @@ test "McpServer snapshot HUD card shows the active layer's own counts, not the s
     }
 
     // Focusing layer 1 through the MCP tool switches the card to 8 / 2.
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "p3_configure_layer", "{\"layer_id\":1,\"action\":\"set_active\"}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "zvr_configure_layer", "{\"layer_id\":1,\"action\":\"set_active\"}")));
     try std.testing.expectEqual(@as(usize, 1), server.layers.active_layer_index);
     try server.refreshLayerStats();
     {
@@ -4587,7 +4596,7 @@ fn writeTestTriangleGrid(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, su
     try dir.writeFile(io, .{ .sub_path = sub_path, .data = text.written() });
 }
 
-test "SC-009-6/SC-009-7 (MCP): p3_render_snapshot and p3_export_media create a missing parent and name the write that failed" {
+test "SC-009-6/SC-009-7 (MCP): zvr_render_snapshot and zvr_export_media create a missing parent and name the write that failed" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -4610,13 +4619,13 @@ test "SC-009-6/SC-009-7 (MCP): p3_render_snapshot and p3_export_media create a m
     defer server.deinit();
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/a.vtk", .{d}))});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
     }
 
     const Tool = struct { name: []const u8, path_key: []const u8, extra: []const u8 };
     const tools = [_]Tool{
-        .{ .name = "p3_render_snapshot", .path_key = "save_path", .extra = "\"width\":64,\"height\":64" },
-        .{ .name = "p3_export_media", .path_key = "output_path", .extra = "\"width\":64,\"height\":64" },
+        .{ .name = "zvr_render_snapshot", .path_key = "save_path", .extra = "\"width\":64,\"height\":64" },
+        .{ .name = "zvr_export_media", .path_key = "output_path", .extra = "\"width\":64,\"height\":64" },
     };
     // A folder name long enough that the sentence passes 512 bytes.
     const long_name: [200]u8 = @splat('l');
@@ -4679,7 +4688,7 @@ test "SC-009-6/SC-009-7 (MCP): p3_render_snapshot and p3_export_media create a m
     {
         const out = try std.fmt.allocPrint(arena, "{s}/never.gif", .{d});
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"mode\":\"snapshot\",\"width\":64,\"height\":64}}", .{try jsonStringAlloc(arena, out)});
-        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
         try std.testing.expect(isToolError(result));
         try std.testing.expectEqualStrings("Invalid export settings: FormatModeMismatch", toolResultText(result));
     }
@@ -4716,7 +4725,7 @@ test "012 FR-028 (MCP, T049): a video into a folder without write permission is 
     defer server.deinit();
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/a.vtk", .{d}))});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
     }
     const fake_candidates = [_]ffmpeg_locator.Candidate{.{ .path = fake, .source = .option }};
     server.ffmpeg_candidates = &fake_candidates;
@@ -4727,11 +4736,11 @@ test "012 FR-028 (MCP, T049): a video into a folder without write permission is 
     for ([_][]const u8{ "a.mp4", "a.mp4", "a.webm" }, [_][]const u8{ "", ",\"ffmpeg_fallback\":\"png_sequence\"", "" }) |name, extra| {
         const out = try std.fmt.allocPrint(arena, "{s}/ro/{s}", .{ d, name });
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"mode\":\"turntable\",\"frames\":2,\"width\":64,\"height\":64{s}}}", .{ try jsonStringAlloc(arena, out), extra });
-        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
         id += 1;
         errdefer std.debug.print("{s}{s}: {s}\n", .{ name, extra, toolResultText(result) });
         try std.testing.expect(isToolError(result));
-        try expectSentenceWithName(toolResultText(result), "p3_export_media failed: 保存先に書き込む権限がありません: ", out, &permission_error_names);
+        try expectSentenceWithName(toolResultText(result), "zvr_export_media failed: 保存先に書き込む権限がありません: ", out, &permission_error_names);
         try std.testing.expect(!testPathExists(io, out));
         try std.testing.expect(!testPathExists(io, try video_exporter.resolveSequenceDirAlloc(arena, out)));
         try std.testing.expect(!testPathExists(io, mark));
@@ -4741,7 +4750,7 @@ test "012 FR-028 (MCP, T049): a video into a folder without write permission is 
     {
         const out = try std.fmt.allocPrint(arena, "{s}/ok.mp4", .{d});
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"mode\":\"turntable\",\"frames\":2,\"width\":64,\"height\":64}}", .{try jsonStringAlloc(arena, out)});
-        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
         if (isToolError(result)) std.debug.print("ok.mp4: {s}\n", .{toolResultText(result)});
         try std.testing.expect(!isToolError(result));
         try std.testing.expect(testPathExists(io, out));
@@ -4749,7 +4758,7 @@ test "012 FR-028 (MCP, T049): a video into a folder without write permission is 
     }
 }
 
-test "SC-010-6 (MCP, T023): p3_export_media names the APNG and Animated SVG write that failed" {
+test "SC-010-6 (MCP, T023): zvr_export_media names the APNG and Animated SVG write that failed" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -4771,7 +4780,7 @@ test "SC-010-6 (MCP, T023): p3_export_media names the APNG and Animated SVG writ
     defer server.deinit();
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/a.vtk", .{d}))});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
     }
 
     const extra = "\"mode\":\"turntable\",\"frames\":2,\"width\":64,\"height\":64";
@@ -4782,10 +4791,10 @@ test "SC-010-6 (MCP, T023): p3_export_media names the APNG and Animated SVG writ
         // No space left: `/dev/full` opens and fails every write.
         if (testPathExists(io, "/dev/full")) {
             const args = try std.fmt.allocPrint(arena, "{{\"output_path\":\"/dev/full\",\"format\":\"{s}\",{s}}}", .{ format, extra });
-            const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+            const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
             id += 1;
             try std.testing.expect(isToolError(result));
-            try std.testing.expectEqualStrings("p3_export_media failed: ディスクの空きが足りません: /dev/full（NoSpaceLeft）", toolResultText(result));
+            try std.testing.expectEqualStrings("zvr_export_media failed: ディスクの空きが足りません: /dev/full（NoSpaceLeft）", toolResultText(result));
         } else {
             std.debug.print("SC-010-6 MCP {s} no space: 未確認（/dev/full が無い）\n", .{format});
         }
@@ -4794,10 +4803,10 @@ test "SC-010-6 (MCP, T023): p3_export_media names the APNG and Animated SVG writ
         if (can_chmod) {
             const out = try std.fmt.allocPrint(arena, "{s}/ro/{s}", .{ d, name });
             const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"format\":\"{s}\",{s}}}", .{ try jsonStringAlloc(arena, out), format, extra });
-            const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+            const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
             id += 1;
             try std.testing.expect(isToolError(result));
-            try expectSentenceWithName(toolResultText(result), "p3_export_media failed: 保存先に書き込む権限がありません: ", out, &permission_error_names);
+            try expectSentenceWithName(toolResultText(result), "zvr_export_media failed: 保存先に書き込む権限がありません: ", out, &permission_error_names);
             try std.testing.expect(!testPathExists(io, out));
         } else {
             std.debug.print("SC-010-6 MCP {s} permission: 未確認（root では chmod が効かない）\n", .{format});
@@ -4809,15 +4818,15 @@ test "SC-010-6 (MCP, T023): p3_export_media names the APNG and Animated SVG writ
     {
         const out = try std.fmt.allocPrint(arena, "{s}/big.apng", .{d});
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"mode\":\"turntable\",\"frames\":1073741825,\"width\":64,\"height\":64}}", .{try jsonStringAlloc(arena, out)});
-        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
         try std.testing.expect(isToolError(result));
-        try std.testing.expectEqualStrings("p3_export_media failed: InvalidFrameCount", toolResultText(result));
+        try std.testing.expectEqualStrings("zvr_export_media failed: InvalidFrameCount", toolResultText(result));
         try std.testing.expect(!testPathExists(io, out));
     }
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 }
 
-test "SC-009-8 (MCP): p3_export_media puts the vector over-limit warning in warnings once" {
+test "SC-009-8 (MCP): zvr_export_media puts the vector over-limit warning in warnings once" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -4851,12 +4860,12 @@ test "SC-009-8 (MCP): p3_export_media puts the vector over-limit warning in warn
     for (cases) |case| {
         {
             const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ d, case.data }))});
-            try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "p3_load_dataset", args)));
+            try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "zvr_load_dataset", args)));
             id += 1;
         }
         const out = try std.fmt.allocPrint(arena, "{s}/{s}", .{ d, case.name });
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":64,\"height\":64,{s}}}", .{ try jsonStringAlloc(arena, out), case.extra });
-        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        const result = try callToolResult(&server, arena, id, "zvr_export_media", args);
         id += 1;
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
@@ -4913,7 +4922,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
 
     var server = McpServer.init(io, gpa, font_mf.data, true);
     defer server.deinit();
-    const missing_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "p3-no-such-ffmpeg-binary-for-test", .source = .option }};
+    const missing_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "zvr-no-such-ffmpeg-binary-for-test", .source = .option }};
     const default_ffmpeg = server.ffmpeg_candidates;
 
     var id: u32 = 1;
@@ -4921,7 +4930,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         fn call(s: *McpServer, a: std.mem.Allocator, next_id: *u32, dir: []const u8, out: []const u8, extra: []const u8) !std.json.ObjectMap {
             const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, out });
             const args = try std.fmt.allocPrint(a, "{{\"output_path\":{s},\"width\":64,\"height\":64{s}}}", .{ try jsonStringAlloc(a, path), extra });
-            const result = try callToolResult(s, a, next_id.*, "p3_export_media", args);
+            const result = try callToolResult(s, a, next_id.*, "zvr_export_media", args);
             next_id.* += 1;
             if (isToolError(result)) std.debug.print("{s}: {s}\n", .{ out, toolResultText(result) });
             return result;
@@ -4931,7 +4940,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
     // 10 steps.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/series10", .{d}))});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "zvr_load_dataset", args)));
         id += 1;
     }
     server.ffmpeg_candidates = &missing_ffmpeg;
@@ -4964,7 +4973,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
     {
         const result = try Export.call(&server, arena, &id, d, "x.mp4", ",\"frames\":2");
         try std.testing.expect(isToolError(result));
-        const want = try std.fmt.allocPrint(arena, "p3_export_media failed: ffmpeg not found. tried ffmpeg: option p3-no-such-ffmpeg-binary-for-test. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}/x_frames) instead.", .{d});
+        const want = try std.fmt.allocPrint(arena, "zvr_export_media failed: ffmpeg not found. tried ffmpeg: option zvr-no-such-ffmpeg-binary-for-test. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}/x_frames) instead.", .{d});
         try std.testing.expectEqualStrings(want, toolResultText(result));
         try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x.mp4", .{d})));
         try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x_frames", .{d})));
@@ -4980,7 +4989,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
     for ([_][]const u8{ "png_seq", "FALLBACK", "" }) |value| {
         const result = try Export.call(&server, arena, &id, d, "x.mp4", try std.fmt.allocPrint(arena, ",\"frames\":2,\"ffmpeg_fallback\":\"{s}\"", .{value}));
         try std.testing.expect(isToolError(result));
-        const want = try std.fmt.allocPrint(arena, "p3_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{value});
+        const want = try std.fmt.allocPrint(arena, "zvr_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{value});
         try std.testing.expectEqualStrings(want, toolResultText(result));
         try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x_frames", .{d})));
     }
@@ -5012,7 +5021,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
             server.ffmpeg_candidates = cands;
             const result = try Export.call(&server, arena, &id, d, "y.mp4", try std.fmt.allocPrint(arena, ",\"frames\":2{s}", .{extra}));
             try std.testing.expect(isToolError(result));
-            const want = try std.fmt.allocPrint(arena, "p3_export_media failed: {s}. tried ffmpeg: option {s}. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}/y_frames) instead.", .{ reason, cands[0].path, d });
+            const want = try std.fmt.allocPrint(arena, "zvr_export_media failed: {s}. tried ffmpeg: option {s}. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}/y_frames) instead.", .{ reason, cands[0].path, d });
             try std.testing.expectEqualStrings(want, toolResultText(result));
             try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/y.mp4", .{d})));
             try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/y_frames", .{d})));
@@ -5024,7 +5033,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         const long_value = try arena.alloc(u8, 600);
         @memset(long_value, 'x');
         const result = try Export.call(&server, arena, &id, d, "x.mp4", try std.fmt.allocPrint(arena, ",\"ffmpeg_fallback\":\"{s}\"", .{long_value}));
-        const want = try std.fmt.allocPrint(arena, "p3_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{long_value});
+        const want = try std.fmt.allocPrint(arena, "zvr_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{long_value});
         try std.testing.expectEqualStrings(want, toolResultText(result));
     }
 
@@ -5051,7 +5060,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
             const result = try Export.call(&server, arena, &id, d, out, extra);
             try std.testing.expect(isToolError(result));
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ d, out });
-            const want = try std.fmt.allocPrint(arena, "p3_export_media failed: 出力の拡張子から形式を決められません: {s}（UnknownOutputExtension）。format で形式を指定してください。{s}", .{
+            const want = try std.fmt.allocPrint(arena, "zvr_export_media failed: 出力の拡張子から形式を決められません: {s}（UnknownOutputExtension）。format で形式を指定してください。{s}", .{
                 path,
                 if (hint) "フォルダに書くときは、末尾に / を付けてください。" else "",
             });
@@ -5108,7 +5117,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
     // 1 step: `x.mp4` without `mode` is `turntable`.
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/one.vtk", .{d}))});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "zvr_load_dataset", args)));
         id += 1;
         try std.testing.expect(!isToolError(try Export.call(&server, arena, &id, d, "tt1/", ",\"frames\":2,\"mode\":\"turntable\"")));
         // `png-seq` is read as `png_sequence` (as `format: "png-seq"`).
@@ -5126,7 +5135,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, resp, .{});
         const tool_list = root.object.get("result").?.object.get("tools").?.array.items;
         const export_tool = for (tool_list) |t| {
-            if (std.mem.eql(u8, t.object.get("name").?.string, "p3_export_media")) break t.object;
+            if (std.mem.eql(u8, t.object.get("name").?.string, "zvr_export_media")) break t.object;
         } else return error.TestUnexpectedResult;
         const props = export_tool.get("inputSchema").?.object.get("properties").?.object;
         const Enum = struct {
@@ -5165,7 +5174,7 @@ test "SC-010-1 (MCP, T016): frames has no upper bound; frames 0 and the tools/li
     defer server.deinit();
     {
         const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/series10", .{d}))});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", args)));
     }
 
     // Without drawing: `"codec":"h264"` with a GIF fails right after
@@ -5185,7 +5194,7 @@ test "SC-010-1 (MCP, T016): frames has no upper bound; frames 0 and the tools/li
     };
     for (cases, 2..) |case, id| {
         const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":64,\"height\":64,\"codec\":\"h264\",\"frames\":{s}}}", .{ try jsonStringAlloc(arena, gif), case.frames });
-        const result = try callToolResult(&server, arena, @intCast(id), "p3_export_media", args);
+        const result = try callToolResult(&server, arena, @intCast(id), "zvr_export_media", args);
         try std.testing.expect(isToolError(result));
         if (!std.mem.eql(u8, case.want, toolResultText(result))) std.debug.print("frames {s}: {s}\n", .{ case.frames, toolResultText(result) });
         try std.testing.expectEqualStrings(case.want, toolResultText(result));
@@ -5198,7 +5207,7 @@ test "SC-010-1 (MCP, T016): frames has no upper bound; frames 0 and the tools/li
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, resp, .{});
         const tool_list = root.object.get("result").?.object.get("tools").?.array.items;
         const export_tool = for (tool_list) |t| {
-            if (std.mem.eql(u8, t.object.get("name").?.string, "p3_export_media")) break t.object;
+            if (std.mem.eql(u8, t.object.get("name").?.string, "zvr_export_media")) break t.object;
         } else return error.TestUnexpectedResult;
         const props = export_tool.get("inputSchema").?.object.get("properties").?.object;
         const frames = props.get("frames").?.object;
@@ -5234,7 +5243,7 @@ fn testCountFramesIn(io: std.Io, dir: []const u8, total_frames: u32) !u32 {
 
 // SC-011-3 (T009): the MCP answers and PNGs before 011, taken from the 010 tree.
 // 011 adds `"grid_floor":false,"bounding_box":false` at the end of `display`
-// and two properties to the `p3_set_display` schema (`contracts/cli-and-mcp.md`
+// and two properties to the `zvr_set_display` schema (`contracts/cli-and-mcp.md`
 // 2 節); `sc011_3StripDisplay` and `sc011_3ToolsListHash` drop exactly those,
 // so the constants hold before and after the change.
 const sc011_3_set_display_default =
@@ -5243,7 +5252,7 @@ const sc011_3_set_display_default =
 const sc011_3_set_display_point_size =
     \\{"representation":"auto","theme":"dark","background":"theme","background_preset":"theme_linked","bg_color_rgb":[0.08627451211214066,0.09019608050584793,0.10196078568696976],"point_size":4,"line_width":1.5,"active_scalar":null,"active_scalar_range":null}
 ;
-const sc011_3_tools_list: u64 = 0x382328b89f1e5aac;
+const sc011_3_tools_list: u64 = 0x151d7c85a24006b0;
 const sc011_3_snapshot_json: u64 = 0x2a937beedda4efb7;
 const sc011_3_snapshot_png: u64 = 0x57264a0af25ab712;
 const sc011_3_export_png: u64 = 0x57264a0af25ab712;
@@ -5257,16 +5266,16 @@ fn sc011_3StripDisplay(arena: std.mem.Allocator, text: []const u8) ![]u8 {
 }
 
 /// Hashes a `tools/list` response after dropping `grid_floor` and
-/// `bounding_box` from the `p3_set_display` schema (`contracts/cli-and-mcp.md` 2.3)
-/// and the `ffmpeg_fallback` that 012 adds to `p3_export_media` (012
+/// `bounding_box` from the `zvr_set_display` schema (`contracts/cli-and-mcp.md` 2.3)
+/// and the `ffmpeg_fallback` that 012 adds to `zvr_export_media` (012
 /// `contracts/cli-and-mcp.md` 3).
 fn sc011_3ToolsListHash(arena: std.mem.Allocator, resp: []const u8) !u64 {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, resp, .{});
     for (root.object.get("result").?.object.get("tools").?.array.items) |tool| {
         const name = tool.object.get("name").?.string;
         var props = &tool.object.getPtr("inputSchema").?.object.getPtr("properties").?.object;
-        if (std.mem.eql(u8, name, "p3_export_media")) _ = props.orderedRemove("ffmpeg_fallback");
-        if (!std.mem.eql(u8, name, "p3_set_display")) continue;
+        if (std.mem.eql(u8, name, "zvr_export_media")) _ = props.orderedRemove("ffmpeg_fallback");
+        if (!std.mem.eql(u8, name, "zvr_set_display")) continue;
         _ = props.orderedRemove("grid_floor");
         _ = props.orderedRemove("bounding_box");
     }
@@ -5294,7 +5303,7 @@ fn sc011_3Text(result: std.json.ObjectMap) ![]const u8 {
     return error.TestUnexpectedResult;
 }
 
-test "SC-011-3 (MCP, T009): tools/list, p3_set_display, p3_render_snapshot, and p3_export_media match the 010 baseline" {
+test "SC-011-3 (MCP, T009): tools/list, zvr_set_display, zvr_render_snapshot, and zvr_export_media match the 010 baseline" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5316,14 +5325,14 @@ test "SC-011-3 (MCP, T009): tools/list, p3_set_display, p3_render_snapshot, and 
     defer server.deinit();
 
     const load_args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, vtk_path)});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load_args)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", load_args)));
 
     const tools_resp = try runLineAlloc(&server, arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
-    const set_default = try sc011_3Text(try callToolResult(&server, arena, 3, "p3_set_display", "{}"));
-    const set_point = try sc011_3Text(try callToolResult(&server, arena, 4, "p3_set_display", "{\"point_size\":4}"));
-    const snap = try callToolResult(&server, arena, 5, "p3_render_snapshot", "{\"width\":640,\"height\":360}");
+    const set_default = try sc011_3Text(try callToolResult(&server, arena, 3, "zvr_set_display", "{}"));
+    const set_point = try sc011_3Text(try callToolResult(&server, arena, 4, "zvr_set_display", "{\"point_size\":4}"));
+    const snap = try callToolResult(&server, arena, 5, "zvr_render_snapshot", "{\"width\":640,\"height\":360}");
     const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":640,\"height\":360}}", .{try jsonStringAlloc(arena, png_path)});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 6, "p3_export_media", export_args)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 6, "zvr_export_media", export_args)));
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 
     const snap_json = try sc011_3StripDisplay(arena, try sc011_3Text(snap));
@@ -5380,7 +5389,7 @@ fn t046ErrorText(result: std.json.ObjectMap) ![]const u8 {
     return sc011_3Text(result);
 }
 
-test "T046 (green in T049): p3_set_display grid_floor and bounding_box set, keep, and reject; display ends with both (FR-014, contracts/cli-and-mcp.md 2.1-2.2)" {
+test "T046 (green in T049): zvr_set_display grid_floor and bounding_box set, keep, and reject; display ends with both (FR-014, contracts/cli-and-mcp.md 2.1-2.2)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5406,11 +5415,11 @@ test "T046 (green in T049): p3_set_display grid_floor and bounding_box set, keep
         .{ .args = "{\"bounding_box\":true,\"theme\":\"light\"}", .tail = "\"active_scalar_range\":null,\"grid_floor\":false,\"bounding_box\":true}", .grid = false, .box = true },
     };
     for (steps, 0..) |s, n| {
-        const result = try callToolResult(&server, arena, @intCast(10 + n), "p3_set_display", s.args);
+        const result = try callToolResult(&server, arena, @intCast(10 + n), "zvr_set_display", s.args);
         try std.testing.expect(!isToolError(result));
         const text = try sc011_3Text(result);
         if (!std.mem.endsWith(u8, text, s.tail)) {
-            std.debug.print("T046 p3_set_display {s}: {s}\n", .{ s.args, text });
+            std.debug.print("T046 zvr_set_display {s}: {s}\n", .{ s.args, text });
             return error.TestUnexpectedResult;
         }
         // Exactly one of each field, so they are not also written elsewhere.
@@ -5432,16 +5441,16 @@ test "T046 (green in T049): p3_set_display grid_floor and bounding_box set, keep
         .{ .args = "{\"point_size\":7,\"grid_floor\":true,\"bounding_box\":[]}", .message = "Invalid 'bounding_box' boolean" },
     };
     for (bads, 0..) |b, n| {
-        const msg = try t046ErrorText(try callToolResult(&server, arena, @intCast(30 + n), "p3_set_display", b.args));
+        const msg = try t046ErrorText(try callToolResult(&server, arena, @intCast(30 + n), "zvr_set_display", b.args));
         if (!std.mem.eql(u8, msg, b.message)) {
-            std.debug.print("T046 p3_set_display {s}: {s}\n", .{ b.args, msg });
+            std.debug.print("T046 zvr_set_display {s}: {s}\n", .{ b.args, msg });
             return error.TestUnexpectedResult;
         }
         try std.testing.expectEqual(before, server.display);
     }
 }
 
-test "T046 (green in T049): tools/list adds only grid_floor and bounding_box to the p3_set_display schema (contracts/cli-and-mcp.md 2.1, 2.3)" {
+test "T046 (green in T049): tools/list adds only grid_floor and bounding_box to the zvr_set_display schema (contracts/cli-and-mcp.md 2.1, 2.3)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5456,7 +5465,7 @@ test "T046 (green in T049): tools/list adds only grid_floor and bounding_box to 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, resp, .{});
     var props: ?std.json.ObjectMap = null;
     for (root.object.get("result").?.object.get("tools").?.array.items) |tool| {
-        if (std.mem.eql(u8, tool.object.get("name").?.string, "p3_set_display")) {
+        if (std.mem.eql(u8, tool.object.get("name").?.string, "zvr_set_display")) {
             props = tool.object.get("inputSchema").?.object.get("properties").?.object;
         }
     }
@@ -5468,7 +5477,7 @@ test "T046 (green in T049): tools/list adds only grid_floor and bounding_box to 
     };
     for (wants) |w| {
         const prop = (p.get(w.key) orelse {
-            std.debug.print("T046 tools/list: p3_set_display has no '{s}'\n", .{w.key});
+            std.debug.print("T046 tools/list: zvr_set_display has no '{s}'\n", .{w.key});
             return error.TestUnexpectedResult;
         }).object;
         try std.testing.expectEqual(@as(usize, 2), prop.count());
@@ -5521,7 +5530,7 @@ const t046_cube_vtk =
     \\
 ;
 
-test "T046 (green in T047, T049): p3_export_media after p3_set_display turns the guides on writes the PNG of the GUI export (SC-011-10)" {
+test "T046 (green in T047, T049): zvr_export_media after zvr_set_display turns the guides on writes the PNG of the GUI export (SC-011-10)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5544,12 +5553,12 @@ test "T046 (green in T047, T049): p3_export_media after p3_set_display turns the
 
     // The view of the load (`contracts/cli-and-mcp.md` 3, T044).
     const load_args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, vtk_path)});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load_args)));
-    const set = try sc011_3Text(try callToolResult(&server, arena, 2, "p3_set_display", "{\"grid_floor\":true,\"bounding_box\":true}"));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", load_args)));
+    const set = try sc011_3Text(try callToolResult(&server, arena, 2, "zvr_set_display", "{\"grid_floor\":true,\"bounding_box\":true}"));
     try std.testing.expect(std.mem.endsWith(u8, set, ",\"grid_floor\":true,\"bounding_box\":true}"));
 
-    // `p3_render_snapshot` writes the same tail in its `display`.
-    const snap = try toolTextJson(arena, try callToolResult(&server, arena, 3, "p3_render_snapshot", "{\"width\":64,\"height\":64,\"show_hud\":false}"));
+    // `zvr_render_snapshot` writes the same tail in its `display`.
+    const snap = try toolTextJson(arena, try callToolResult(&server, arena, 3, "zvr_render_snapshot", "{\"width\":64,\"height\":64,\"show_hud\":false}"));
     const display = snap.get("display").?.object;
     try std.testing.expect(display.get("grid_floor").?.bool);
     try std.testing.expect(display.get("bounding_box").?.bool);
@@ -5557,11 +5566,11 @@ test "T046 (green in T047, T049): p3_export_media after p3_set_display turns the
     try std.testing.expectEqualStrings("grid_floor", display.keys()[display.count() - 2]);
 
     const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":64,\"height\":64,\"show_hud\":false}}", .{try jsonStringAlloc(arena, png_path)});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "p3_export_media", export_args)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "zvr_export_media", export_args)));
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
     const got = std.hash.Wyhash.hash(0, try tmp.dir.readFileAlloc(io, "guides.png", arena, .limited(16 * 1024 * 1024)));
     if (got != sc011_10_png_guides_on) {
-        std.debug.print("sc011_10 p3_export_media: got 0x{x:0>16}, want 0x{x:0>16}\n", .{ got, sc011_10_png_guides_on });
+        std.debug.print("sc011_10 zvr_export_media: got 0x{x:0>16}, want 0x{x:0>16}\n", .{ got, sc011_10_png_guides_on });
         return error.TestUnexpectedResult;
     }
 }
@@ -5601,7 +5610,7 @@ fn t049FixDrawnRows(ppm: []const u8) !?[2]usize {
     return if (top) |t| .{ t, bottom } else null;
 }
 
-test "T049 fix: p3_render_snapshot and p3_export_media with a slice keep the guide range before the cut (FR-014, spec Edge Cases)" {
+test "T049 fix: zvr_render_snapshot and zvr_export_media with a slice keep the guide range before the cut (FR-014, spec Edge Cases)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5620,8 +5629,8 @@ test "T049 fix: p3_render_snapshot and p3_export_media with a slice keep the gui
     var server = McpServer.init(io, gpa, font_mf.data, true);
     defer server.deinit();
     const load_args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, vtk_path)});
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load_args)));
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_set_display", "{\"bounding_box\":true}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", load_args)));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_set_display", "{\"bounding_box\":true}")));
 
     const cube: soa.BoundingBox = .{ .min = .{ -1, -1, -1 }, .max = .{ 1, 1, 1 } };
     const Shot = struct { name: []const u8, slice: []const u8 };
@@ -5633,8 +5642,8 @@ test "T049 fix: p3_render_snapshot and p3_export_media with a slice keep the gui
     var rows: [shots.len]?[2]usize = undefined;
     for (shots, 0..) |s, n| {
         const id: u32 = @intCast(10 + 10 * n);
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "p3_set_slice", s.slice)));
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id + 1, "p3_render_snapshot", "{\"width\":64,\"height\":64,\"show_hud\":false}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "zvr_set_slice", s.slice)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id + 1, "zvr_render_snapshot", "{\"width\":64,\"height\":64,\"show_hud\":false}")));
         const after_snapshot = server.vk.?.unionVisibleGuideBBox().?;
         try std.testing.expectEqual(cube, after_snapshot);
 
@@ -5642,7 +5651,7 @@ test "T049 fix: p3_render_snapshot and p3_export_media with a slice keep the gui
         var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const out = try tmpSubPath(io, tmp, sub, &out_buf);
         const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":64,\"height\":64,\"show_hud\":false}}", .{try jsonStringAlloc(arena, out)});
-        const res = try callToolResult(&server, arena, id + 2, "p3_export_media", export_args);
+        const res = try callToolResult(&server, arena, id + 2, "zvr_export_media", export_args);
         if (isToolError(res)) std.debug.print("T049 fix {s}: {s}\n", .{ s.name, try sc011_3Text(res) });
         try std.testing.expect(!isToolError(res));
         const after_export = server.vk.?.unionVisibleGuideBBox().?;
@@ -5655,11 +5664,11 @@ test "T049 fix: p3_render_snapshot and p3_export_media with a slice keep the gui
     // ...and the flat cross-section alone does not, so the slice is in the
     // export and the rows come from the box.
     {
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 40, "p3_set_display", "{\"bounding_box\":false}")));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 40, "zvr_set_display", "{\"bounding_box\":false}")));
         var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const out = try tmpSubPath(io, tmp, "sliced_no_box.ppm", &out_buf);
         const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":64,\"height\":64,\"show_hud\":false}}", .{try jsonStringAlloc(arena, out)});
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 41, "p3_export_media", export_args)));
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 41, "zvr_export_media", export_args)));
         const no_box = (try t049FixDrawnRows(try tmp.dir.readFileAlloc(io, "sliced_no_box.ppm", arena, .limited(1024 * 1024)))).?;
         std.debug.print("T049 fix sliced_no_box: rows {any}\n", .{no_box});
         try std.testing.expect(no_box[0] > rows[0].?[0] or no_box[1] < rows[0].?[1]);
@@ -5769,8 +5778,8 @@ test "T052 (green in T054): drawCamera multiplies the fitted distance once by fi
 
     var server = McpServer.init(io, gpa, &.{}, true);
     defer server.deinit();
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_set_camera", "{\"preset\":\"front\",\"zoom\":2}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_set_camera", "{\"preset\":\"front\",\"zoom\":2}")));
     const cam = server.cam;
 
     // 0.9626 and wider: the camera as is, to the bit.
@@ -5790,18 +5799,18 @@ test "T052 (green in T054): drawCamera multiplies the fitted distance once by fi
     }
 
     // Side-by-side with two visible layers: 1280x720 has panes 640x720 (0.89).
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "p3_add_layer", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "p3_configure_comparison", "{\"layout\":\"side-by-side\"}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "zvr_add_layer", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "zvr_configure_comparison", "{\"layout\":\"side-by-side\"}")));
     try std.testing.expectApproxEqRel(@as(f32, 640.0 / 720.0), server.drawAspect(1280, 720), 1e-6);
     const pane_k = camera.fitScale(640.0 / 720.0, cam.fov_y_rad);
     try std.testing.expect(pane_k > 1.0);
     try std.testing.expectApproxEqRel(cam.distance * pane_k, server.drawCamera(1280, 720).distance, 1e-6);
     // Back to overlay: the whole image again.
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 5, "p3_configure_comparison", "{\"layout\":\"overlay\"}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 5, "zvr_configure_comparison", "{\"layout\":\"overlay\"}")));
     try std.testing.expectEqual(cam, server.drawCamera(1280, 720));
 }
 
-test "T052 (green in T054): p3_render_snapshot at 720x1280 after preset front keeps both ends of the wide plate inside (FR-032, SC-011-12)" {
+test "T052 (green in T054): zvr_render_snapshot at 720x1280 after preset front keeps both ends of the wide plate inside (FR-032, SC-011-12)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5818,9 +5827,9 @@ test "T052 (green in T054): p3_render_snapshot at 720x1280 after preset front ke
 
     var server = McpServer.init(io, gpa, font_mf.data, true);
     defer server.deinit();
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_set_camera", "{\"preset\":\"front\"}")));
-    const snap = try callToolResult(&server, arena, 3, "p3_render_snapshot", "{\"width\":720,\"height\":1280,\"show_hud\":false}");
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_set_camera", "{\"preset\":\"front\"}")));
+    const snap = try callToolResult(&server, arena, 3, "zvr_render_snapshot", "{\"width\":720,\"height\":1280,\"show_hud\":false}");
     try std.testing.expect(!isToolError(snap));
     const img = try t052DecodePng(arena, try sc011_3ImageAlloc(arena, snap));
     try std.testing.expectEqual(@as(usize, 720), img.width);
@@ -5834,7 +5843,7 @@ test "T052 (green in T054): p3_render_snapshot at 720x1280 after preset front ke
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 }
 
-test "T052 (green in T054): with preset front and zoom 2 or 1, p3_render_snapshot and p3_export_media draw the same pixels at 1280x800 (FR-033, SC-011-13)" {
+test "T052 (green in T054): with preset front and zoom 2 or 1, zvr_render_snapshot and zvr_export_media draw the same pixels at 1280x800 (FR-033, SC-011-13)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -5851,7 +5860,7 @@ test "T052 (green in T054): with preset front and zoom 2 or 1, p3_render_snapsho
 
     var server = McpServer.init(io, gpa, font_mf.data, true);
     defer server.deinit();
-    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_path}))));
 
     const Zoom = struct { args: []const u8, name: []const u8 };
     const zooms = [_]Zoom{
@@ -5861,15 +5870,15 @@ test "T052 (green in T054): with preset front and zoom 2 or 1, p3_render_snapsho
     var heights: [zooms.len]usize = undefined;
     for (zooms, 0..) |z, n| {
         const id: u32 = @intCast(10 + 10 * n);
-        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "p3_set_camera", z.args)));
-        const snap = try callToolResult(&server, arena, id + 1, "p3_render_snapshot", "{\"width\":1280,\"height\":800,\"show_hud\":false}");
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "zvr_set_camera", z.args)));
+        const snap = try callToolResult(&server, arena, id + 1, "zvr_render_snapshot", "{\"width\":1280,\"height\":800,\"show_hud\":false}");
         try std.testing.expect(!isToolError(snap));
         const snap_img = try t052DecodePng(arena, try sc011_3ImageAlloc(arena, snap));
 
         const sub = try std.fmt.allocPrint(arena, "{s}.png", .{z.name});
         var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const out = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, sub, &out_buf));
-        const res = try callToolResult(&server, arena, id + 2, "p3_export_media", try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":1280,\"height\":800,\"mode\":\"snapshot\",\"show_hud\":false}}", .{out}));
+        const res = try callToolResult(&server, arena, id + 2, "zvr_export_media", try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":1280,\"height\":800,\"mode\":\"snapshot\",\"show_hud\":false}}", .{out}));
         try std.testing.expect(!isToolError(res));
         const export_img = try t052DecodePng(arena, try tmp.dir.readFileAlloc(io, sub, arena, .limited(64 * 1024 * 1024)));
 
@@ -5877,7 +5886,7 @@ test "T052 (green in T054): with preset front and zoom 2 or 1, p3_render_snapsho
         const export_rows = t052InkRows(export_img).?;
         heights[n] = snap_rows[1] - snap_rows[0] + 1;
         if (!std.mem.eql(u8, snap_img.rgba, export_img.rgba)) {
-            std.debug.print("T052 {s}: p3_render_snapshot rows {any}, p3_export_media rows {any}\n", .{ z.name, snap_rows, export_rows });
+            std.debug.print("T052 {s}: zvr_render_snapshot rows {any}, zvr_export_media rows {any}\n", .{ z.name, snap_rows, export_rows });
             return error.TestUnexpectedResult;
         }
     }

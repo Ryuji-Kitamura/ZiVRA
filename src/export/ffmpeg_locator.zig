@@ -2,8 +2,8 @@
 //!
 //! Order:
 //!   1. `--ffmpeg <path>` (CLI option)
-//!   2. the `P3_FFMPEG` environment variable
-//!   3. `ffmpeg` (`ffmpeg.exe` on Windows) next to the running p3 executable
+//!   2. the `ZVR_FFMPEG` environment variable
+//!   3. `ffmpeg` (`ffmpeg.exe` on Windows) next to the running zvr executable
 //!   4. `ffmpeg` on `PATH`
 //!
 //! An explicit choice (1 or 2) yields that one candidate only. Otherwise the
@@ -15,14 +15,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Environment variable naming an ffmpeg executable (`EXP-014`).
-pub const env_var_name = "P3_FFMPEG";
+pub const env_var_name = "ZVR_FFMPEG";
 
 pub const FfmpegSource = enum {
     /// `--ffmpeg <path>`.
     option,
-    /// `P3_FFMPEG`.
+    /// `ZVR_FFMPEG`.
     env,
-    /// Next to the p3 executable (the bundled build).
+    /// Next to the zvr executable (the bundled build).
     bundled,
     /// Found on `PATH` (or the bare name `ffmpeg` when no `PATH` entry has it).
     path,
@@ -36,7 +36,7 @@ pub const FfmpegSource = enum {
     pub fn label(self: FfmpegSource) []const u8 {
         return switch (self) {
             .option => "指定（--ffmpeg）",
-            .env => "指定（P3_FFMPEG）",
+            .env => "指定（ZVR_FFMPEG）",
             .bundled => "同梱",
             .path => "PATH",
         };
@@ -59,9 +59,9 @@ pub const default_candidates = [_]Candidate{.{ .path = "ffmpeg", .source = .path
 pub const Inputs = struct {
     /// `--ffmpeg` value, if given.
     option: ?[]const u8 = null,
-    /// `P3_FFMPEG` value, if set.
+    /// `ZVR_FFMPEG` value, if set.
     env_value: ?[]const u8 = null,
-    /// Folder of the running p3 executable, if known.
+    /// Folder of the running zvr executable, if known.
     exe_dir: ?[]const u8 = null,
     /// `PATH` value, if set.
     path_var: ?[]const u8 = null,
@@ -113,7 +113,7 @@ fn fileExists(io: std.Io, abs_path: []const u8) bool {
     return st.kind == .file or st.kind == .sym_link;
 }
 
-/// Inputs from the process: `option` as given, `P3_FFMPEG` and `PATH` from
+/// Inputs from the process: `option` as given, `ZVR_FFMPEG` and `PATH` from
 /// `env` (when the host has the environ map), the executable's folder from
 /// `std.process.executableDirPathAlloc`.
 pub fn inputsFromProcess(
@@ -145,7 +145,7 @@ test "h26x_warning is exactly the one-sentence text of EXP-016" {
     );
 }
 
-test "resolve: --ffmpeg wins over P3_FFMPEG and is the only candidate" {
+test "resolve: --ffmpeg wins over ZVR_FFMPEG and is the only candidate" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const c = try resolve(arena_state.allocator(), std.testing.io, .{
@@ -161,7 +161,7 @@ test "resolve: --ffmpeg wins over P3_FFMPEG and is the only candidate" {
     try std.testing.expect(c[0].source.isExplicit());
 }
 
-test "resolve: P3_FFMPEG alone is the only candidate" {
+test "resolve: ZVR_FFMPEG alone is the only candidate" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const c = try resolve(arena_state.allocator(), std.testing.io, .{ .env_value = "/usr/local/bin/ffmpeg", .exe_dir = "/app", .windows = false });
@@ -182,7 +182,7 @@ test "resolve: empty option and env fall through to bundled then PATH" {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(io, &buf)];
     const bin = try std.fs.path.join(arena, &.{ root, "bin" });
-    const path_var = try std.fmt.allocPrint(arena, "/p3-no-such-dir:relative/dir:{s}", .{bin});
+    const path_var = try std.fmt.allocPrint(arena, "/zvr-no-such-dir:relative/dir:{s}", .{bin});
 
     const c = try resolve(arena, io, .{ .option = "", .env_value = "", .exe_dir = "/app", .path_var = path_var, .windows = false });
     try std.testing.expectEqual(@as(usize, 2), c.len);
@@ -196,10 +196,28 @@ test "resolve: no PATH hit keeps the bare name; Windows uses ffmpeg.exe" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const c = try resolve(arena, std.testing.io, .{ .exe_dir = null, .path_var = "/p3-no-such-dir", .windows = false });
+    const c = try resolve(arena, std.testing.io, .{ .exe_dir = null, .path_var = "/zvr-no-such-dir", .windows = false });
     try std.testing.expectEqual(@as(usize, 1), c.len);
     try std.testing.expectEqualStrings("ffmpeg", c[0].path);
     const w = try resolve(arena, std.testing.io, .{ .exe_dir = "/app", .windows = true });
     try std.testing.expect(std.mem.endsWith(u8, w[0].path, "ffmpeg.exe"));
     try std.testing.expectEqual(FfmpegSource.bundled, w[0].source);
+}
+
+test "014 FR-004: ffmpeg is taken from ZVR_FFMPEG; the old P3_FFMPEG is not read" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("ZVR_FFMPEG", "/opt/zvr/ffmpeg");
+    try std.testing.expectEqualStrings("/opt/zvr/ffmpeg", inputsFromProcess(arena, std.testing.io, null, &env).env_value.?);
+
+    var old = std.process.Environ.Map.init(std.testing.allocator);
+    defer old.deinit();
+    try old.put("P3_FFMPEG", "/opt/p3/ffmpeg");
+    try std.testing.expectEqual(@as(?[]const u8, null), inputsFromProcess(arena, std.testing.io, null, &old).env_value);
+
+    try std.testing.expectEqualStrings("指定（ZVR_FFMPEG）", FfmpegSource.env.label());
 }

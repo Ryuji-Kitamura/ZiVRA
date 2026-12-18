@@ -312,7 +312,7 @@ pub const ExportConfig = struct {
     loop_count: u16 = 0,
     ffmpeg_fallback: FfmpegFallback = .png_sequence,
     /// Where to look for `ffmpeg`, in order (`ffmpeg_locator.resolve`, `EXP-014`).
-    /// A single explicit candidate (`--ffmpeg` / `P3_FFMPEG`) is used alone;
+    /// A single explicit candidate (`--ffmpeg` / `ZVR_FFMPEG`) is used alone;
     /// otherwise the first candidate with the needed encoder is used.
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
     /// Scalar field to color by, as a `name` / `point:name` / `cell:name` spec
@@ -536,7 +536,7 @@ pub fn isExistingDir(io: std.Io, path: []const u8) bool {
 }
 
 /// Whether `c` separates path components under `path_type`. `.uefi` is not a
-/// p3 target and uses the POSIX rule (`data-model.md` 4.1).
+/// zvr target and uses the POSIX rule (`data-model.md` 4.1).
 fn isPathSep(path_type: std.fs.path.PathType, c: u8) bool {
     return switch (path_type) {
         .windows => std.fs.path.PathType.isSep(.windows, u8, c),
@@ -881,8 +881,8 @@ pub const max_non_clobber_suffix: u32 = 999;
 
 /// Output path for a GUI export that never overwrites silently (FR-009):
 /// `desired_path` itself when it is free, otherwise the first free
-/// `<stem>_001<ext>` .. `<stem>_999<ext>` (e.g. `p3_export.png` ->
-/// `p3_export_001.png`). A name is taken when the path or its PNG-sequence
+/// `<stem>_001<ext>` .. `<stem>_999<ext>` (e.g. `zvr_export.png` ->
+/// `zvr_export_001.png`). A name is taken when the path or its PNG-sequence
 /// folder (`resolveSequenceDirAlloc`, also the video fallback) exists.
 /// `error.PathAlreadyExists` when all 999 are taken. The CLI and MCP do not
 /// call this: an explicit `-o` keeps overwriting.
@@ -980,9 +980,9 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 
 /// Path of the last-export-folder file for `os`, or `null` when no base
 /// folder is known:
-/// - Linux / BSD: `$XDG_CONFIG_HOME/p3/last_export_dir`, else `~/.config/p3/last_export_dir`
-/// - Windows: `%APPDATA%\p3\last_export_dir`, else `%USERPROFILE%\AppData\Roaming\p3\last_export_dir`
-/// - macOS: `~/Library/Application Support/p3/last_export_dir`
+/// - Linux / BSD: `$XDG_CONFIG_HOME/ZiVRA/last_export_dir`, else `~/.config/ZiVRA/last_export_dir`
+/// - Windows: `%APPDATA%\ZiVRA\last_export_dir`, else `%USERPROFILE%\AppData\Roaming\ZiVRA\last_export_dir`
+/// - macOS: `~/Library/Application Support/ZiVRA/last_export_dir`
 pub fn lastExportDirStatePathAlloc(
     gpa: std.mem.Allocator,
     os: @TypeOf(builtin.os.tag),
@@ -991,19 +991,19 @@ pub fn lastExportDirStatePathAlloc(
     const file = last_export_dir_file_name;
     switch (os) {
         .windows => {
-            if (inputs.appdata) |base| return try std.fs.path.join(gpa, &.{ base, "p3", file });
-            if (inputs.home) |home| return try std.fs.path.join(gpa, &.{ home, "AppData", "Roaming", "p3", file });
+            if (inputs.appdata) |base| return try std.fs.path.join(gpa, &.{ base, "ZiVRA", file });
+            if (inputs.home) |home| return try std.fs.path.join(gpa, &.{ home, "AppData", "Roaming", "ZiVRA", file });
             return null;
         },
         .macos => {
-            if (inputs.home) |home| return try std.fs.path.join(gpa, &.{ home, "Library", "Application Support", "p3", file });
+            if (inputs.home) |home| return try std.fs.path.join(gpa, &.{ home, "Library", "Application Support", "ZiVRA", file });
             return null;
         },
         else => {
             if (inputs.xdg_config_home) |base| {
-                if (std.fs.path.isAbsolute(base)) return try std.fs.path.join(gpa, &.{ base, "p3", file });
+                if (std.fs.path.isAbsolute(base)) return try std.fs.path.join(gpa, &.{ base, "ZiVRA", file });
             }
-            if (inputs.home) |home| return try std.fs.path.join(gpa, &.{ home, ".config", "p3", file });
+            if (inputs.home) |home| return try std.fs.path.join(gpa, &.{ home, ".config", "ZiVRA", file });
             return null;
         },
     }
