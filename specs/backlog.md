@@ -68,3 +68,15 @@ feature に入れずに残したものを置く。feature に入れたら、そ�
 7. 再生のたびのメッシュの写し（`cloneSoaMesh`、1 ステップに約 0.28 秒）をやめ、読み込んだメッシュをそのまま渡す。
 
 1 ステップの内訳は、013 の `tasks.md` の「再生 1 ステップの時間の内訳」に記録した（2026-12-18、500MB・1,600 万点・llvmpipe で約 3.0 秒。うち解析 1.02 秒、写し 0.28 秒、描画 1.59 秒、mutex の待ち 0.71 秒）。案 1〜5 が効くのは主に解析の 1.02 秒で、描画の 1.59 秒は GPU では変わる（GPU では測っていない）。
+
+## Windows で、作業フォルダに置かれた ffmpeg が動くことがある（2026-12-19）
+
+リポジトリ全体のセキュリティレビュー（2026-12-19）で見つかった。信頼度は 7/10（報告の基準は 8 以上）で、レビューの報告からは除いたが、直す候補として残す。Windows の実機では確かめていない。
+
+- 場所: `src/export/ffmpeg_locator.zig:95`。PATH のどのフォルダにも `ffmpeg.exe` が無いと、最後の候補が区切りの無い名前 `"ffmpeg"` になる。
+- Zig 0.17.1 の Windows のプロセス起動は、区切りの無い名前を、作業フォルダ → PATH の順に探す（`std/Io/Threaded.zig` の 16300〜16333 行。`NoDefaultCurrentDirectoryInExePath` は見ていない）。
+- 同梱の LGPL 版の ffmpeg は `libx264`・`libx265` を持たないので、H.264・H.265 では同梱版が飛ばされ、この候補が試される（`src/export_config/export_config.zig:200-206`、`src/media/ffmpeg_job.zig:178-199`）。ffmpeg のダウンロードに失敗して同梱されなかったインストーラーでは、どのコーデックでも試される。
+- 試されるのは、GUI の書き出しの前の確かめ（`src/studio/studio_host.zig:2779`）、CLI の書き出し（`src/media/frame_sink.zig:246`）、MCP の書き出し。
+- 起き得ること: 他人から受け取った zip に `ffmpeg.exe` が混ざっていて、そのフォルダを作業フォルダにして H.264 の動画を書き出すと、混ざっていた `ffmpeg.exe` が利用者の権限で動く。関連付けから開いたときに作業フォルダがどこになるかは未確認（Windows の実機が要るため）。
+- 直し方の案: Windows では区切りの無い名前に退避せず、PATH で見つかった絶対パスだけを候補にする。`ffmpeg_locator.zig` の冒頭のコメント（作業フォルダからは取らない）の意図とも合う。見つからないときは、今と同じ「ffmpeg が見つからない」の案内になる。
+- 同じ原因の軽いもの: `src/platform/dialog.zig:154` の `powershell.exe`（Win32 のダイアログが使えないときだけの予備の経路）、`src/platform/window.zig:186`・`:623` の `vulkan-1.dll`（システムに Vulkan が無いときだけ作業フォルダの DLL が読まれ得る）。
