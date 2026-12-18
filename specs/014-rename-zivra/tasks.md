@@ -36,7 +36,7 @@
 
 ## Phase 3: US2 — CLI と MCP を zvr の名前で使える（P1、担当 code）
 
-- [ ] T005 [US2] 試験を先に直す: `--version` が「zvr 0.1.0」（`src/main.zig`・`src/cli/commands.zig`）、MCP の `tools/list` の 13 個が `zvr_` で始まりサーバー名が `zvr-mcp`、`p3_inspect_dataset` が「Unknown tool」（`src/mcp/server.zig`）、`ZVR_FFMPEG` で ffmpeg を見つけ `P3_FFMPEG` では見つけない（`src/export/ffmpeg_locator.zig`）。赤を確かめる。根拠: FR-002〜FR-004・FR-007、`contracts/names.md`
+- [ ] T005 [US2] 試験を先に直す: `--version` が「zvr 0.1.0」（`src/main.zig`・`src/cli/commands.zig`）、MCP の `tools/list` の 12 個が `zvr_` で始まりサーバー名が `zvr-mcp`、`p3_inspect_dataset` が「Unknown tool」（`src/mcp/server.zig`）、`ZVR_FFMPEG` で ffmpeg を見つけ `P3_FFMPEG` では見つけない（`src/export/ffmpeg_locator.zig`）。赤を確かめる。根拠: FR-002〜FR-004・FR-007、`contracts/names.md`
 - [ ] T006 [US2] 実装: `src/cli/`（`commands.zig`・`flags.zig`・`mesh_io.zig`）、`src/mcp/`（`server.zig`・`tool_options.zig`）、`src/base/version.zig`、`src/root.zig` の名前と、ヘルプ・警告・エラーの文のコマンド名。T005 が緑。根拠: FR-002・FR-003
 - [ ] T007 [US2] 環境変数を `ZVR_*` にする（`src/export/ffmpeg_locator.zig` ほか、`src/ui/` と `src/platform/window.zig` を除く所。`P3_UI_SCREENSHOT_DIR` は `src/render/vk_context.zig`）。`src/ui/` の中の `P3_FFMPEG` の表示は担当 ui が直す。根拠: FR-004
 - [ ] T008 [US2] 残りの `src/`（`src/render/`（Vulkan の `pApplicationName`・`pEngineName`）、`src/media/`、`src/export/svg_writer.zig`、`src/mesh/`、`src/studio/`）の名前と、試験の中のデータとしての `p3`（`research.md` 1 節）。担当 code のファイルで `git grep -n -I -E '\bp3\b|P3|p3_|p3-'` が 0 件。根拠: FR-008、SC-001

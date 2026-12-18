@@ -6,7 +6,7 @@
 
 - 見せる名前: `P3`・`P3 Viewer`・`P3 3D Studio`・`p3 について` → `ZiVRA`・`ZiVRA`・`ZiVRA`・`ZiVRA について`
 - 実行ファイル: `p3`・`p3.exe` → `zvr`・`zvr.exe`
-- MCP: サーバー `p3-mcp` → `zvr-mcp`、ツール `p3_<名前>` → `zvr_<名前>`（13 個。`<名前>` は変えない）
+- MCP: サーバー `p3-mcp` → `zvr-mcp`、ツール `p3_<名前>` → `zvr_<名前>`（12 個。`<名前>` は変えない）
 - 環境変数: `P3_FFMPEG`・`P3_UI_SCREENSHOT_DIR`・`P3_XDND_DATA`・`P3_BIN` → `ZVR_` を頭にしたもの
 - 設定のフォルダ: `p3` → `ZiVRA`（中のファイル名は変えない）
 - 既定の出力: GUI の書き出しの既定の名前 `p3_export`（`p3_export.png`・連番PNG の `p3_export_frames/` など）→ `zvr_export`。`.gitignore` の `p3_snapshot*.png` → `zvr_snapshot*.png`

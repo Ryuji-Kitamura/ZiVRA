@@ -1542,9 +1542,10 @@ feature の文書で直したもの:
 古い名前は受け付けない（別名・読み替えは無い。2026-12-18、利用者の判断）。main から変わるものは次のとおり。
 
 - 実行ファイル（CLI-001）: `p3`・`p3.exe` → `zvr`・`zvr.exe`。`--version` の出力が「p3 0.1.0」→「zvr 0.1.0」。
-- MCP（MCP-001）: サーバーの名前が `p3-mcp` → `zvr-mcp`、13 個のツールが `p3_*` → `zvr_*`（引数と返り値は同じ）。`p3_*` を呼ぶと「Unknown tool」のエラー。
+- MCP（MCP-001）: サーバーの名前が `p3-mcp` → `zvr-mcp`、12 個のツールが `p3_*` → `zvr_*`（引数と返り値は同じ）。`p3_*` を呼ぶと「Unknown tool」のエラー。
 - 環境変数（EXP-014 ほか）: `P3_FFMPEG`・`P3_UI_SCREENSHOT_DIR`・`P3_XDND_DATA`・`P3_BIN` → `ZVR_*`。`P3_FFMPEG` だけを入れても使わない。ffmpeg の場所の表示（「指定（P3_FFMPEG）」）も変わる。
 - 設定のフォルダ: `p3` → `ZiVRA`（`~/.config/ZiVRA` など）。今の設定（最後に書き出したフォルダ）は引き継がない。
 - GUI の書き出しの既定の名前（EXP-008）: `p3_export` → `zvr_export`。
 - 画面の名前（UI-029 の窓の題名とヘルプ、UI-027 ほか）: 窓の題名「P3 3D Studio」→「ZiVRA」、データを開く前の見出し「P3 Viewer」→「ZiVRA」、ヘルプの「p3 について」→「ZiVRA について」、その 1 行目「P3 3D Studio」→「ZiVRA」。名前が写る画面のハッシュの試験の値が変わる。
 - アイコン: 3 つの OS で、アプリにアイコンが付く（main は無し）。Windows は exe と窓、Linux（X11）は窓、macOS は Dock。
+- SVG の書き出し（EXP-001）: カラーバーの `class`・`id` が `p3-colorbar` → `zvr-colorbar`。SVG・Animated SVG のバイト列が変わる（画素のハッシュは変わらない）。
