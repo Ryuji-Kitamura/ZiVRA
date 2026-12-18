@@ -138,7 +138,7 @@ const view_items = [_]MenuItem{
 
 const help_items = [_]MenuItem{
     .{ .label = "キーボードショートカット", .command = .show_shortcuts, .kind = .action },
-    .{ .label = "p3 について", .command = .show_about, .kind = .action },
+    .{ .label = "ZiVRA について", .command = .show_about, .kind = .action },
 };
 
 /// Items of `menu`, top to bottom (spec 表 2).
@@ -398,7 +398,7 @@ test "T024 (green in T030) menu items follow 表 2" {
         .{ .menu = .view, .label = "全画面表示", .command = .toggle_fullscreen, .kind = .toggle },
         .{ .menu = .view, .label = "背景色…", .command = .open_background, .kind = .action },
         .{ .menu = .help, .label = "キーボードショートカット", .command = .show_shortcuts, .kind = .action },
-        .{ .menu = .help, .label = "p3 について", .command = .show_about, .kind = .action },
+        .{ .menu = .help, .label = "ZiVRA について", .command = .show_about, .kind = .action },
     };
     var total: usize = 0;
     for (all_menus) |menu| {
