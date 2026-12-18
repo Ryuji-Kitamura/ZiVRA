@@ -1,0 +1,4 @@
+// Windows resources of the executable (014 FR-015): the application icon,
+// built by tools/icon/build.sh. Icon 1 is what Explorer, the taskbar, the
+// installer shortcuts and LoadIconW(hinst, 1) use.
+1 ICON "zvr.ico"
