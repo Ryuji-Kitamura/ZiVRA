@@ -217,6 +217,16 @@ pub const FfmpegFallback = enum {
     png_sequence,
     /// Return `error.FfmpegNotFound` / `FfmpegEncoderUnavailable` / `FfmpegFailed`.
     fail,
+
+    /// Parses the CLI `--ffmpeg-fallback` (`fail`, `png-seq`) or the MCP
+    /// `ffmpeg_fallback` (`fail`, `png_sequence`, `png-seq`) spelling,
+    /// case-insensitively. Anything else is `null`.
+    pub fn parse(text: []const u8, entry: MessageEntry) ?FfmpegFallback {
+        if (std.ascii.eqlIgnoreCase(text, "fail")) return .fail;
+        if (std.ascii.eqlIgnoreCase(text, "png-seq")) return .png_sequence;
+        if (entry == .mcp and std.ascii.eqlIgnoreCase(text, "png_sequence")) return .png_sequence;
+        return null;
+    }
 };
 
 /// Why a video export was written as a PNG sequence.
@@ -787,6 +797,9 @@ pub fn validateCrf(codec: VideoCodec, crf: u8) ExportError!void {
 
 /// Codec used when none is requested: VP9 for WebM, AV1 for MP4 / MKV
 /// (`EXP-002`, 007: the bundled ffmpeg has no H.264 / H.265).
+/// Meant for video containers only: other formats also get AV1, and the
+/// callers (`resolveVideoCodec`, `ExportSettings.setFormat`) check for a video
+/// first.
 pub fn defaultCodecFor(container: ExportFormat) VideoCodec {
     return if (container == .webm) .vp9 else .av1;
 }
@@ -1036,3 +1049,24 @@ pub fn resolveSequenceDirAlloc(gpa: std.mem.Allocator, output_path: []const u8) 
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
+
+test "FfmpegFallback.parse reads the CLI and MCP spellings" {
+    const Case = struct { text: []const u8, cli: ?FfmpegFallback, mcp: ?FfmpegFallback };
+    const cases = [_]Case{
+        .{ .text = "fail", .cli = .fail, .mcp = .fail },
+        .{ .text = "png-seq", .cli = .png_sequence, .mcp = .png_sequence },
+        .{ .text = "png_sequence", .cli = null, .mcp = .png_sequence },
+        .{ .text = "FAIL", .cli = .fail, .mcp = .fail },
+        .{ .text = "Png-Seq", .cli = .png_sequence, .mcp = .png_sequence },
+        .{ .text = "PNG_SEQUENCE", .cli = null, .mcp = .png_sequence },
+        .{ .text = "", .cli = null, .mcp = null },
+        .{ .text = "png", .cli = null, .mcp = null },
+        .{ .text = "png_seq", .cli = null, .mcp = null },
+        .{ .text = "fallback", .cli = null, .mcp = null },
+        .{ .text = " fail", .cli = null, .mcp = null },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.cli, FfmpegFallback.parse(c.text, .cli));
+        try std.testing.expectEqual(c.mcp, FfmpegFallback.parse(c.text, .mcp));
+    }
+}

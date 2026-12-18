@@ -57,11 +57,11 @@ pub fn printUsage(w: *std.Io.Writer) !void {
         \\  p3 export <path-or-zip> [--layer <overlay-path>...] -o <output-file-or-dir> [--format <png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv>]
         \\           [--mode <snapshot|timeseries|turntable|slice-sweep>] [--width <W>] [--height <H>] [--fps <F>] [--frames <N>]
         \\           [--png-level <store|fast|default|best>] [--jpg-quality <1..100>] [--svg-mode <auto|vector|hybrid>] [--svg-max-primitives <N>]
-        \\           [--codec <h264|h265|vp9|av1>] [--crf <0..63>] [--encoder-preset <fast|medium|slow>] [--loop <0|N>] [--ffmpeg <path>]
+        \\           [--codec <h264|h265|vp9|av1>] [--crf <0..63>] [--encoder-preset <fast|medium|slow>] [--loop <0|N>] [--ffmpeg <path>] [--ffmpeg-fallback <fail|png-seq>]
         \\           [--repr <auto|surface|wireframe|points>] [--scalar <name|point:name|cell:name>] [--time-var <TimeValue|timestep|col_name|index>]
         \\           [--theme <dark|light>] [--bg <theme|dark|light|black|white|#RRGGBB>] [--point-size <1..32>] [--line-width <1..8>]
         \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
-        \\           [--preset <isometric|front|top|side>] [--yaw <deg>] [--pitch <deg>] [--zoom <factor>] [--slice-axis <x|y|z>] [--slice-pos <0..1>] [--step <N>]
+        \\           [--preset <isometric|front|top|side|fit>] [--yaw <deg>] [--pitch <deg>] [--zoom <factor>] [--slice-axis <x|y|z>] [--slice-pos <0..1>] [--step <N>]
         \\           [--no-hud] [--no-colorbar] [--no-gizmo] [--no-info] [--software]
         \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--compare-hud | --no-compare-hud] [--auto-space-x]
         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
@@ -76,10 +76,11 @@ pub fn printUsage(w: *std.Io.Writer) !void {
 }
 
 pub fn parsePreset(s: []const u8) !camera.CameraPreset {
-    if (std.ascii.eqlIgnoreCase(s, "isometric") or std.ascii.eqlIgnoreCase(s, "fit")) return .isometric;
+    if (std.ascii.eqlIgnoreCase(s, "isometric")) return .isometric;
     if (std.ascii.eqlIgnoreCase(s, "front")) return .front;
     if (std.ascii.eqlIgnoreCase(s, "top")) return .top;
     if (std.ascii.eqlIgnoreCase(s, "side")) return .side;
+    if (std.ascii.eqlIgnoreCase(s, "fit")) return .fit;
     return error.InvalidArguments;
 }
 

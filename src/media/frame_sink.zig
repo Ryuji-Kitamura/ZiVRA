@@ -248,6 +248,10 @@ pub const FrameSink = struct {
             .stdin = .pipe,
             .stdout = .ignore,
             .stderr = .ignore,
+            // p3.exe is a GUI-subsystem program on Windows; without this flag
+            // the console-subsystem ffmpeg gets a new console window for the
+            // length of the encode (012 FR-027). Ignored on other OSes.
+            .create_no_window = true,
         }) catch {
             v.early = .{ .fallback = .{ .reason = .ffmpeg_not_found, .ffmpeg = v.ffmpeg } };
             return;

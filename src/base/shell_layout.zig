@@ -42,8 +42,11 @@ pub const ShellInput = struct {
     ui_scale: f32,
     left_open: bool = true,
     right_open: bool = true,
-    /// Data is loaded and the common timeline has 2 or more steps.
+    /// Data is loaded (`013`: also with one step, then `timeline_thin`).
     timeline_shown: bool = false,
+    /// With `timeline_shown`: the data has one step, and the bar is one thin
+    /// row with the time variable dropdown only (`013` FR-016).
+    timeline_thin: bool = false,
 };
 
 /// Regions in logical pixels (`data-model.md` 1.2).
@@ -56,11 +59,15 @@ pub const ShellLayout = struct {
     toolbar: Rect,
     /// `null` when the left panel is closed.
     left_panel: ?Rect,
-    /// `null` when the right panel is closed. Overlaps the right edge of `scene`.
+    /// `null` when the right panel is closed. Right of `scene`, not over it (`013` FR-024).
     right_panel: ?Rect,
-    /// 3D scene area. Changes only with the left panel.
+    /// The thin band a closed panel leaves, with its open button (`013`
+    /// FR-029); `null` while the panel is open.
+    left_band: ?Rect,
+    right_band: ?Rect,
+    /// 3D scene area, between the open panels (`013` FR-024).
     scene: Rect,
-    /// `scene` minus the right panel.
+    /// Where the parts over the 3D view go: the same rect as `scene` since `013`.
     scene_visible: Rect,
     /// `null` when the playback bar is hidden.
     timeline: ?Rect,
@@ -75,14 +82,43 @@ pub const status_bar_h: f32 = 24.0;
 /// Panel width `clamp((logical width - 320) / 2, panel_min_w, panel_max_w)`.
 pub const panel_min_w: f32 = 200.0;
 pub const panel_max_w: f32 = 260.0;
+/// Width of the band of a closed panel (`013` FR-029).
+pub const panel_band_w: f32 = 28.0;
 /// Minimum visible scene width kept by the panel width formula (FR-025).
 pub const scene_min_visible_w: f32 = 320.0;
 /// Toolbar shows icons only below this logical width (FR-025).
 pub const toolbar_compact_below_w: f32 = 800.0;
-/// Playback bar: compact form below this visible width (`research.md` 10).
-pub const timeline_compact_below_w: f32 = 470.0;
+/// Playback bar: compact form below this visible width (`research.md` 10):
+/// the bar is visible width - `timeline_side_margin`, and the compact form
+/// starts where its one row does not fit (`013` contracts 4).
+pub const timeline_compact_below_w: f32 = timeline_row_w + timeline_side_margin;
+/// Parts of the one row of the playback bar, left to right (`013` contracts 4):
+/// ◀・［再生］・▶・［ループ］・［N fps］, the 「?」 of fps, the counter, the time
+/// variable dropdown and its value 「=t」.
+pub const timeline_pad_left: f32 = 14.0;
+pub const timeline_pad_right: f32 = 16.0;
+pub const timeline_btn_w = [_]f32{ 34.0, 78.0, 34.0, 58.0, 68.0 };
+pub const timeline_btn_gap: f32 = 6.0;
+/// The 「?」 of fps (`overlay_layout.help_mark_size` 16) with 4 before it and 12 after it.
+pub const timeline_help_w: f32 = 4.0 + 16.0 + 12.0;
+/// The counter up to 4 digits 「999 / 1000」 (13 px, tabular: 81.6) and 8 after it.
+pub const timeline_counter_w: f32 = 84.0 + 8.0;
+pub const timeline_drop_w: f32 = 120.0;
+/// 「=t」 right of the dropdown, 4 after it: 11 characters whole (「=-1234.5678」
+/// 13 px, tabular: about 94; `013` FR-025, the data's time not rounded).
+/// Longer values are cut at the right.
+pub const timeline_value_w: f32 = 96.0;
+pub const timeline_row_w: f32 = blk: {
+    var w: f32 = timeline_pad_left + timeline_help_w + timeline_counter_w + timeline_drop_w + 4.0 + timeline_value_w + timeline_pad_right;
+    for (timeline_btn_w) |bw| w += bw;
+    break :blk w + timeline_btn_gap * @as(f32, @floatFromInt(timeline_btn_w.len - 1));
+};
 pub const timeline_h: f32 = 68.0;
 pub const timeline_compact_h: f32 = 88.0;
+/// The thin playback bar of one-step data (`013` FR-016): one row, and as
+/// wide as the time variable dropdown needs.
+pub const timeline_thin_h: f32 = 42.0;
+pub const timeline_thin_w: f32 = 280.0;
 pub const timeline_max_w: f32 = 720.0;
 pub const timeline_min_w: f32 = 288.0;
 /// Gap between the playback bar and the bottom of `scene_visible`.
@@ -102,15 +138,18 @@ pub fn computeShell(input: ShellInput) ShellLayout {
     const status_y = sh - status_bar_h;
     const middle_h = @max(0.0, status_y - top);
 
-    const scene_x: f32 = if (input.left_open) pw else 0.0;
-    const scene = Rect{ .x = scene_x, .y = top, .w = @max(0.0, sw - scene_x), .h = middle_h };
-    const right_w: f32 = if (input.right_open) pw else 0.0;
-    const scene_visible = Rect{ .x = scene.x, .y = scene.y, .w = @max(0.0, scene.w - right_w), .h = scene.h };
+    // A closed panel leaves its band (`013` FR-029).
+    const scene_x: f32 = if (input.left_open) pw else panel_band_w;
+    const right_w: f32 = if (input.right_open) pw else panel_band_w;
+    // The right panel is not drawn over the 3D view (`013` FR-024).
+    const scene = Rect{ .x = scene_x, .y = top, .w = @max(0.0, sw - scene_x - right_w), .h = middle_h };
+    const scene_visible = scene;
 
     const timeline_compact = scene_visible.w < timeline_compact_below_w;
     const timeline: ?Rect = if (input.timeline_shown) blk: {
-        const tl_w = @max(timeline_min_w, @min(timeline_max_w, scene_visible.w - timeline_side_margin));
-        const tl_h = if (timeline_compact) timeline_compact_h else timeline_h;
+        const full_w = @max(timeline_min_w, @min(timeline_max_w, scene_visible.w - timeline_side_margin));
+        const tl_w = if (input.timeline_thin) @min(full_w, timeline_thin_w) else full_w;
+        const tl_h = if (input.timeline_thin) timeline_thin_h else if (timeline_compact) timeline_compact_h else timeline_h;
         break :blk .{
             .x = scene_visible.x + (scene_visible.w - tl_w) * 0.5,
             .y = scene_visible.y + scene_visible.h - timeline_bottom_gap - tl_h,
@@ -126,6 +165,8 @@ pub fn computeShell(input: ShellInput) ShellLayout {
         .toolbar = .{ .x = 0.0, .y = menu_bar_h, .w = sw, .h = toolbar_h },
         .left_panel = if (input.left_open) Rect{ .x = 0.0, .y = top, .w = pw, .h = middle_h } else null,
         .right_panel = if (input.right_open) Rect{ .x = sw - pw, .y = top, .w = pw, .h = middle_h } else null,
+        .left_band = if (input.left_open) null else Rect{ .x = 0.0, .y = top, .w = panel_band_w, .h = middle_h },
+        .right_band = if (input.right_open) null else Rect{ .x = sw - panel_band_w, .y = top, .w = panel_band_w, .h = middle_h },
         .scene = scene,
         .scene_visible = scene_visible,
         .timeline = timeline,
@@ -237,11 +278,13 @@ fn insideWindow(r: Rect, sw: f32, sh: f32) bool {
 }
 
 test "shell_layout (T023, green in T029, SC-011-11): sizes of contracts/screen-layout.md 2.2 with both panels open" {
+    // `013` FR-024: the scene ends at the right panel's left edge, so `scene`
+    // is `scene_visible`.
     const Case = struct { w: u32, h: u32, panel_w: f32, scene: [2]f32, visible: [2]f32 };
     const cases = [_]Case{
-        .{ .w = 800, .h = 600, .panel_w = 240, .scene = .{ 560, 504 }, .visible = .{ 320, 504 } },
-        .{ .w = 960, .h = 540, .panel_w = 260, .scene = .{ 700, 444 }, .visible = .{ 440, 444 } },
-        .{ .w = 1280, .h = 720, .panel_w = 260, .scene = .{ 1020, 624 }, .visible = .{ 760, 624 } },
+        .{ .w = 800, .h = 600, .panel_w = 240, .scene = .{ 320, 504 }, .visible = .{ 320, 504 } },
+        .{ .w = 960, .h = 540, .panel_w = 260, .scene = .{ 440, 444 }, .visible = .{ 440, 444 } },
+        .{ .w = 1280, .h = 720, .panel_w = 260, .scene = .{ 760, 624 }, .visible = .{ 760, 624 } },
     };
     for (cases) |c| {
         const lay = computeShell(testInput(c.w, c.h, 1.0, true, true));
@@ -257,40 +300,40 @@ test "shell_layout (T023, green in T029, SC-011-11): sizes of contracts/screen-l
     }
 }
 
-test "shell_layout (T023, green in T029, SC-011-11): the left panel changes scene, the right panel only scene_visible" {
+test "shell_layout (T023, green in T029, SC-011-11; 013 FR-024): each open panel narrows scene, and scene_visible is scene" {
     const both = computeShell(testInput(1280, 720, 1.0, true, true));
     const no_left = computeShell(testInput(1280, 720, 1.0, false, true));
     const no_right = computeShell(testInput(1280, 720, 1.0, true, false));
     const none = computeShell(testInput(1280, 720, 1.0, false, false));
     const panel_w: f32 = 260;
 
-    // Left panel: scene grows by the panel width; right panel: scene is unchanged.
+    // Each open panel narrows scene by its width (`013` FR-024).
     try std.testing.expect(no_left.left_panel == null);
     try std.testing.expect(none.left_panel == null);
-    try expectRectApprox(0, 72, 1280, 624, no_left.scene);
-    try expectRectApprox(0, 72, 1280, 624, none.scene);
-    try std.testing.expectEqual(both.scene, no_right.scene);
-    try std.testing.expectEqual(no_left.scene, none.scene);
-
-    // Right panel: only scene_visible grows by the panel width.
     try std.testing.expect(no_right.right_panel == null);
     try std.testing.expect(none.right_panel == null);
-    try std.testing.expectApproxEqAbs(both.scene_visible.w + panel_w, no_right.scene_visible.w, 0.001);
-    try std.testing.expectEqual(no_right.scene, no_right.scene_visible);
-    try std.testing.expectEqual(none.scene, none.scene_visible);
-    try expectRectApprox(260, 72, 760, 624, both.scene_visible);
-    try expectRectApprox(0, 72, 1020, 624, no_left.scene_visible);
+    // A closed panel leaves its band of 28 (`013` FR-029).
+    try expectRectApprox(260, 72, 760, 624, both.scene);
+    try expectRectApprox(28, 72, 992, 624, no_left.scene);
+    try expectRectApprox(260, 72, 992, 624, no_right.scene);
+    try expectRectApprox(28, 72, 1224, 624, none.scene);
+    try std.testing.expectApproxEqAbs(both.scene.w + panel_w - panel_band_w, no_right.scene.w, 0.001);
+    for ([_]ShellLayout{ both, no_left, no_right, none }) |lay| try std.testing.expectEqual(lay.scene, lay.scene_visible);
 
     // The open panel keeps its width when the other one closes.
     try expectRectApprox(1280 - panel_w, 72, panel_w, 624, (no_left.right_panel orelse return error.TestUnexpectedNull));
     try expectRectApprox(0, 72, panel_w, 624, (no_right.left_panel orelse return error.TestUnexpectedNull));
 
-    // Physical scene rect does not change with the right panel (SC-011-11).
+    // Physical: the scene rect ends at the right panel's left edge and grows
+    // when the panel closes (`013` FR-024).
     for (test_scales) |s| {
         const a = computeShell(testInput(1280, 720, s, true, true));
         const b = computeShell(testInput(1280, 720, s, true, false));
-        try std.testing.expectEqual(sceneRectPx(a, s), sceneRectPx(b, s));
-        try std.testing.expect(sceneVisibleRectPx(b, s).w > sceneVisibleRectPx(a, s).w);
+        const scene_a = sceneRectPx(a, s);
+        const panel_a = rectPx(a, a.right_panel.?, s);
+        try std.testing.expectEqual(panel_a.x, scene_a.x + scene_a.w);
+        try std.testing.expectEqual(sceneVisibleRectPx(a, s), scene_a);
+        try std.testing.expect(sceneRectPx(b, s).w > scene_a.w);
     }
 }
 
@@ -319,7 +362,9 @@ test "shell_layout (T023, green in T029, FR-026): physical rects round per contr
                     try std.testing.expectEqual(tool.y + tool.h, scene.y);
                     try std.testing.expectEqual(scene.y + scene.h, status.y);
                     try std.testing.expectEqual(input.height_px, status.y + status.h);
-                    try std.testing.expectEqual(input.width_px, scene.x + scene.w);
+                    // The scene ends at the right band's left edge, or at the right
+                    // panel's left edge when it is open (`013` FR-024, FR-029).
+                    if (!right) try std.testing.expectEqual(rectPx(lay, lay.right_band.?, s).x, scene.x + scene.w);
                     try std.testing.expectEqual(scene.x, visible.x);
                     try std.testing.expectEqual(scene.h, visible.h);
                     if (lay.left_panel) |lp| {
@@ -329,7 +374,9 @@ test "shell_layout (T023, green in T029, FR-026): physical rects round per contr
                         try std.testing.expectEqual(scene.y, lpx.y);
                         try std.testing.expectEqual(scene.h, lpx.h);
                     } else {
-                        try std.testing.expectEqual(@as(u32, 0), scene.x);
+                        const band = rectPx(lay, lay.left_band.?, s);
+                        try std.testing.expectEqual(@as(u32, 0), band.x);
+                        try std.testing.expectEqual(band.x + band.w, scene.x);
                     }
                     if (lay.right_panel) |rp| {
                         const rpx = rectPx(lay, rp, s);
@@ -356,8 +403,10 @@ test "shell_layout (T023, green in T029, FR-026): rounding of contracts 4 on fra
             const x0: u32 = @intFromFloat(@round(lay.scene.x * s));
             const y0: u32 = @intFromFloat(@round(72.0 * s));
             const y1: u32 = @intFromFloat(@round((sh - 24.0) * s));
+            // The right panel is open: the scene ends at its left edge (`013` FR-024).
+            const x1 = rectPx(lay, (lay.right_panel orelse return error.TestUnexpectedNull), s).x;
             try std.testing.expectEqual(x0, scene.x);
-            try std.testing.expectEqual(w - x0, scene.w);
+            try std.testing.expectEqual(x1 - x0, scene.w);
             try std.testing.expectEqual(y0, scene.y);
             try std.testing.expectEqual(y1 - y0, scene.h);
             const lp = rectPx(lay, (lay.left_panel orelse return error.TestUnexpectedNull), s);
@@ -381,7 +430,9 @@ test "shell_layout (T023, green in T029, SC-011-2, FR-025): 12 cases at logical 
             }
             const rp = (lay.right_panel orelse return error.TestUnexpectedNull);
             try std.testing.expect(insideWindow(rp, sw, sh));
-            try std.testing.expectApproxEqAbs(lay.scene.x + lay.scene.w, rp.x + rp.w, 0.001);
+            // The scene ends at the right panel's left edge (`013` FR-024).
+            try std.testing.expectApproxEqAbs(lay.scene.x + lay.scene.w, rp.x, 0.001);
+            try std.testing.expect(!rectsOverlap(lay.scene, rp));
             try std.testing.expectApproxEqAbs(lay.scene.y, rp.y, 0.001);
             try std.testing.expectApproxEqAbs(lay.scene.h, rp.h, 0.001);
             try std.testing.expect(!rectsOverlap(lay.scene_visible, rp));
@@ -389,20 +440,25 @@ test "shell_layout (T023, green in T029, SC-011-2, FR-025): 12 cases at logical 
     }
 }
 
-test "shell_layout (T023, green in T029): timeline_compact switches at a visible width of 470" {
+test "shell_layout (T023, green in T029; 013 T028): timeline_compact switches at the visible width of one row (702)" {
+    // 013 T028: one row is the parts of contracts 4 (670; 634 before the
+    // 「=値」 of 11 characters, 013 FR-025) and the bar is the visible width
+    // - 32; 470 before 013, 666 before the 11 characters.
+    try std.testing.expectApproxEqAbs(@as(f32, 670), timeline_row_w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 702), timeline_compact_below_w, 0.001);
     // Both panels open, logical width >= 840: panel_w = 260, visible = width - 520.
-    const wide = computeShell(.{ .width_px = 990, .height_px = 600, .ui_scale = 1.0, .timeline_shown = true });
-    const narrow = computeShell(.{ .width_px = 989, .height_px = 600, .ui_scale = 1.0, .timeline_shown = true });
-    try std.testing.expectApproxEqAbs(@as(f32, 470), wide.scene_visible.w, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 469), narrow.scene_visible.w, 0.001);
+    const wide = computeShell(.{ .width_px = 1222, .height_px = 600, .ui_scale = 1.0, .timeline_shown = true });
+    const narrow = computeShell(.{ .width_px = 1221, .height_px = 600, .ui_scale = 1.0, .timeline_shown = true });
+    try std.testing.expectApproxEqAbs(@as(f32, 702), wide.scene_visible.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 701), narrow.scene_visible.w, 0.001);
     try std.testing.expect(!wide.timeline_compact);
     try std.testing.expect(narrow.timeline_compact);
 
     // Playback bar: 14 above the bottom of scene_visible, centered, width min(720, visible - 32) (>= 288).
     const tw = (wide.timeline orelse return error.TestUnexpectedNull);
-    try expectRectApprox(260 + (470 - 438) / 2.0, 72 + 504 - 14 - 68, 438, 68, tw);
+    try expectRectApprox(260 + (702 - 670) / 2.0, 72 + 504 - 14 - 68, 670, 68, tw);
     const tn = (narrow.timeline orelse return error.TestUnexpectedNull);
-    try expectRectApprox(260 + (469 - 437) / 2.0, 72 + 504 - 14 - 88, 437, 88, tn);
+    try expectRectApprox(260 + (701 - 669) / 2.0, 72 + 504 - 14 - 88, 669, 88, tn);
     const small = computeShell(.{ .width_px = 800, .height_px = 600, .ui_scale = 1.0, .timeline_shown = true });
     try expectRectApprox(240 + 16, 72 + 504 - 14 - 88, 288, 88, (small.timeline orelse return error.TestUnexpectedNull));
     const big = computeShell(.{ .width_px = 1920, .height_px = 1080, .ui_scale = 1.0, .timeline_shown = true });
@@ -410,7 +466,7 @@ test "shell_layout (T023, green in T029): timeline_compact switches at a visible
     try std.testing.expect(!big.timeline_compact);
 
     // Closing the right panel widens scene_visible past the boundary.
-    const reopened = computeShell(.{ .width_px = 989, .height_px = 600, .ui_scale = 1.0, .right_open = false, .timeline_shown = true });
+    const reopened = computeShell(.{ .width_px = 1221, .height_px = 600, .ui_scale = 1.0, .right_open = false, .timeline_shown = true });
     try std.testing.expect(!reopened.timeline_compact);
 
     // No playback bar unless it is shown.
@@ -441,7 +497,8 @@ test "shell_layout (T023, green in T029, FR-026): scales 3.0 and 4.0 decide by t
         try std.testing.expectEqual(base.toolbar_compact, lay.toolbar_compact);
         const scene = sceneRectPx(lay, s);
         try std.testing.expectEqual(@as(u32, @intFromFloat(240.0 * s)), scene.x);
-        try std.testing.expectEqual(@as(u32, @intFromFloat(560.0 * s)), scene.w);
+        // 800 - 240 - 240 (both panels open, `013` FR-024).
+        try std.testing.expectEqual(@as(u32, @intFromFloat(320.0 * s)), scene.w);
         try std.testing.expectEqual(@as(u32, @intFromFloat(504.0 * s)), scene.h);
     }
 }
@@ -481,7 +538,8 @@ test "shell_layout (T023, green in T029, FR-027): windows below logical 800x600 
     }
     // 640x480: panels shrink to 200 and scene_visible may fall below 320 (FR-027).
     const lay = computeShell(.{ .width_px = 640, .height_px = 480, .ui_scale = 1.0 });
-    try expectRectApprox(200, 72, 440, 384, lay.scene);
+    // The right panel is open: the scene ends at its left edge (`013` FR-024).
+    try expectRectApprox(200, 72, 240, 384, lay.scene);
     try expectRectApprox(200, 72, 240, 384, lay.scene_visible);
     try expectRectApprox(0, 0, 640, 28, lay.menu_bar);
 }
@@ -494,4 +552,40 @@ test "pin (refactor step 6): toolbar and timeline layout constants" {
     try std.testing.expectEqual(@as(f32, 720.0), timeline_max_w);
     try std.testing.expectEqual(@as(f32, 288.0), timeline_min_w);
     try std.testing.expectEqual(@as(f32, 14.0), timeline_bottom_gap);
+}
+
+// ---------------------------------------------------------------------------
+// 013 T045: a closed panel leaves a thin band with its open button (FR-029).
+// ---------------------------------------------------------------------------
+
+test "013 T045 a closed panel is a band of panel_band_w at its edge; the 3D view widens to it, not over it" {
+    for (test_logical_sizes) |size| {
+        for (test_scales) |scale| {
+            errdefer std.debug.print("T045: {d}x{d} @ {d}\n", .{ size[0], size[1], scale });
+            const sw: f32 = @floatFromInt(size[0]);
+            const open = computeShell(testInput(size[0], size[1], scale, true, true));
+            const pw = open.left_panel.?.w;
+            try std.testing.expect(open.left_band == null and open.right_band == null);
+            const cases = [_][2]bool{ .{ false, true }, .{ true, false }, .{ false, false } };
+            for (cases) |c| {
+                const l = computeShell(testInput(size[0], size[1], scale, c[0], c[1]));
+                const top = menu_bar_h + toolbar_h;
+                const left_w: f32 = if (c[0]) pw else panel_band_w;
+                const right_w: f32 = if (c[1]) pw else panel_band_w;
+                try expectRectApprox(left_w, top, sw - left_w - right_w, l.scene.h, l.scene);
+                if (!c[0]) {
+                    try std.testing.expect(l.left_panel == null);
+                    try expectRectApprox(0.0, top, panel_band_w, l.scene.h, l.left_band.?);
+                    try std.testing.expect(!rectsOverlap(l.left_band.?, l.scene));
+                } else try std.testing.expect(l.left_band == null);
+                if (!c[1]) {
+                    try std.testing.expect(l.right_panel == null);
+                    try expectRectApprox(sw - panel_band_w, top, panel_band_w, l.scene.h, l.right_band.?);
+                    try std.testing.expect(!rectsOverlap(l.right_band.?, l.scene));
+                } else try std.testing.expect(l.right_band == null);
+                // Wider than with both panels open.
+                try std.testing.expect(l.scene.w > open.scene.w);
+            }
+        }
+    }
 }

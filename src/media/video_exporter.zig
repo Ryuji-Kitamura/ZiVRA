@@ -120,6 +120,61 @@ const shadeFaceColor = svg_frames.shadeFaceColor;
 pub const buildSvgPrimitivesAlloc = svg_frames.buildSvgPrimitivesAlloc;
 const exportFitAspect = svg_frames.exportFitAspect;
 
+/// The camera `exportMedia` starts from. `initial_cam` (MCP, GUI) is used as
+/// given; without it the camera frames `fit_bbox` at `cfg.preset` with the
+/// distance fitted to `aspect` (width / height), so a portrait view keeps the
+/// bbox inside (FR-032). `.fit` does not rotate: it takes `cfg.yaw_deg` /
+/// `cfg.pitch_deg` (else the default orientation) first and then frames, like
+/// MCP `preset: "fit"` (FR-016). `--zoom` and the angles of `cfg` follow.
+pub fn exportBaseCamera(
+    cfg: ExportConfig,
+    fit_bbox: soa.BoundingBox,
+    aspect: f32,
+    initial_cam: ?camera.OrbitCamera,
+) camera.OrbitCamera {
+    var base_cam = initial_cam orelse switch (cfg.preset) {
+        .fit => blk: {
+            var cam: camera.OrbitCamera = .{};
+            if (cfg.yaw_deg) |y_deg| cam.yaw_rad = std.math.degreesToRadians(y_deg);
+            if (cfg.pitch_deg) |p_deg| cam.pitch_rad = std.math.degreesToRadians(p_deg);
+            cam.fitBoundsKeepOrientationAspect(fit_bbox, aspect);
+            break :blk cam;
+        },
+        else => camera.OrbitCamera.fitToBoundsAspect(fit_bbox, cfg.preset, aspect),
+    };
+    if (cfg.yaw_deg) |y_deg| {
+        base_cam.yaw_rad = std.math.degreesToRadians(y_deg);
+    }
+    if (cfg.pitch_deg) |p_deg| {
+        base_cam.pitch_rad = std.math.degreesToRadians(p_deg);
+    }
+    if (cfg.zoom != 1.0) {
+        base_cam.distance /= cfg.zoom;
+    }
+    base_cam.clampState();
+    return base_cam;
+}
+
+/// 012 FR-028: fails unless the video file `path` can be made, so that ffmpeg
+/// is never started for an output it cannot write. An existing file is opened
+/// for writing and kept as it is; otherwise the file is made and removed
+/// again. The failed open or create is recorded in `failure` for the EXP-020
+/// sentence (`formatWriteFailure`). A disk that fills up later still ends as
+/// `ffmpeg_failed`.
+pub fn checkVideoOutputWritable(io: std.Io, path: []const u8, failure: ?*WriteFailure) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openFile(io, path, .{ .mode = .write_only, .allow_directory = false })) |file| {
+        file.close(io);
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return recordedWriteError(failure, path, err),
+    }
+    const file = cwd.createFile(io, path, .{ .exclusive = true }) catch |err| return recordedWriteError(failure, path, err);
+    file.close(io);
+    cwd.deleteFile(io, path) catch {};
+}
+
 /// Renders a snapshot or animation from `seq` using `vk` and `overlay` and
 /// writes it in the format chosen by `resolveFormat` (see `ExportFormat`).
 /// Video formats are piped into `ffmpeg`; when that is not possible the
@@ -158,6 +213,10 @@ pub fn exportMedia(
             std.Io.Dir.cwd().createDirPath(io, parent) catch |err| return recordedWriteError(cfg.failure, parent, err);
         }
     }
+    // 012 FR-028: a video file that cannot be made fails here with its EXP-020
+    // sentence, before ffmpeg starts and before any frame is drawn; it is not
+    // a reason to write a PNG sequence instead.
+    if (requested.kind() == .video) try checkVideoOutputWritable(io, output_path, cfg.failure);
 
     try vk.ensureOffscreenExtent(cfg.width, cfg.height);
 
@@ -229,20 +288,7 @@ pub fn exportMedia(
         fit_bbox = cache.bbox;
     }
 
-    // Without a given camera, fit the distance to the output's aspect so a
-    // portrait view keeps the bbox inside (FR-032). `--zoom` and the rest follow.
-    var base_cam = initial_cam orelse
-        camera.OrbitCamera.fitToBoundsAspect(fit_bbox, cfg.preset, exportFitAspect(cfg, lm_opt));
-    if (cfg.yaw_deg) |y_deg| {
-        base_cam.yaw_rad = std.math.degreesToRadians(y_deg);
-    }
-    if (cfg.pitch_deg) |p_deg| {
-        base_cam.pitch_rad = std.math.degreesToRadians(p_deg);
-    }
-    if (cfg.zoom != 1.0) {
-        base_cam.distance /= cfg.zoom;
-    }
-    base_cam.clampState();
+    const base_cam = exportBaseCamera(cfg, fit_bbox, exportFitAspect(cfg, lm_opt), initial_cam);
 
     const total_frames: u32 = if (cfg.mode == .snapshot) 1 else cfg.frame_count;
     var reporter = ProgressReporter.init(cfg.progress, total_frames);
@@ -972,7 +1018,7 @@ test "all 8 ExportHudOptions combinations control the SVG colorbar and info text
                         .show_hud = show_hud,
                         .hud = .{ .colorbar = colorbar, .gizmo = gizmo, .info = info },
                     };
-                    const hud = try svgInfoHudAlloc(arena, cfg, bg, "dataset-label", 2, 5, 0.25);
+                    const hud = try svgInfoHudAlloc(arena, cfg, bg, "dataset-label", 2, 5, 0.25, false, false);
                     const opts = svgOptionsFor(cfg, bg, &stops, range);
 
                     var still = try svg_writer.encodeSvgAlloc(gpa, .{ .primitives = &prims, .hud = hud }, opts);
@@ -1155,6 +1201,167 @@ test "MeshCache projects the requested scalar per step and keeps the default for
         try std.testing.expect(cache.active_field == null);
         try std.testing.expectApproxEqAbs(@as(f32, 4.0), cache.scalar_range.max, 1e-6);
     }
+}
+
+test "013 FR-025: the SVG HUD shows a Float32 VTU time as written (t = 0.1) on llvmpipe" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = "/tmp/p3-video-exporter-013-fr025-svg-test";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir ++ "/seq");
+    for ([_]f64{ 0.1, 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", t);
+        defer gpa.free(xml);
+        var name_buf: [96]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, dir ++ "/seq/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, dir ++ "/seq");
+    defer seq.deinit();
+    try seq.scanTimeSources(io);
+    const tv = seq.findTimeAxis("TimeValue") orelse return error.TestUnexpectedResult;
+
+    var vk = try vk_context.VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer vk.deinit();
+    const font_bytes: []const u8 = @embedFile("gen_interface_jp_ttf");
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, font_bytes, 512);
+    defer overlay.deinit();
+
+    const path = dir ++ "/t.svg";
+    var res = try exportMedia(io, gpa, &seq, &vk, &overlay, path, .{ .width = 64, .height = 64, .fps = 10, .format = .svg, .time_axis_id = tv }, null);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
+    const bytes = try cwd.readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "step 1/2  t = 0.1<") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "0.10000000149011612") == null);
+}
+
+test "013 FR-025: the SVG HUD shows a NaN VTU time as written (t = nan, not t = 0) on llvmpipe" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = "/tmp/p3-video-exporter-013-fr025-nan-svg-test";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir ++ "/seq");
+    for ([_]f64{ std.math.nan(f64), 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float64", t);
+        defer gpa.free(xml);
+        var name_buf: [96]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, dir ++ "/seq/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, dir ++ "/seq");
+    defer seq.deinit();
+    try seq.scanTimeSources(io);
+    const tv = seq.findTimeAxis("TimeValue") orelse return error.TestUnexpectedResult;
+
+    var vk = try vk_context.VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer vk.deinit();
+    const font_bytes: []const u8 = @embedFile("gen_interface_jp_ttf");
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, font_bytes, 512);
+    defer overlay.deinit();
+
+    const path = dir ++ "/t.svg";
+    var res = try exportMedia(io, gpa, &seq, &vk, &overlay, path, .{ .width = 64, .height = 64, .fps = 10, .format = .svg, .time_axis_id = tv }, null);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
+    const bytes = try cwd.readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "step 1/2  t = nan<") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "step 1/2  t = 0<") == null);
+}
+
+test "013 FR-025: a PNG export of two layers with NaN VTU times hands nan, not 0, to the rows of the comparison summary on llvmpipe" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const ui_state = @import("ui").ui_state;
+    const dir = "/tmp/p3-video-exporter-013-fr025-nan-layers-test";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir ++ "/seq");
+    for ([_]f64{ std.math.nan(f64), 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float64", t);
+        defer gpa.free(xml);
+        var name_buf: [96]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, dir ++ "/seq/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var lm: layer_manager.LayerManager = .{};
+    defer lm.deinit(gpa);
+    for (0..2) |_| _ = try lm.addFromPaths(io, gpa, &.{dir ++ "/seq"}, null);
+    for (lm.layers.items) |*layer| {
+        try layer.seq.scanTimeSources(io);
+        try layer.seq.selectTimeAxis(layer.seq.findTimeAxis("TimeValue") orelse return error.TestUnexpectedResult);
+    }
+    lm.comparison.show_compare_hud = true;
+
+    var vk = try vk_context.VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer vk.deinit();
+    const font_bytes: []const u8 = @embedFile("gen_interface_jp_ttf");
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, font_bytes, 512);
+    defer overlay.deinit();
+
+    var res = try exportMedia(io, gpa, &lm.layers.items[0].seq, &vk, &overlay, dir ++ "/t.png", .{ .width = 96, .height = 64, .fps = 10, .format = .png, .layers = &lm }, null);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
+    // `renderLayeredFrame` builds the summary rows from these stats; with no
+    // scalar a row reads 「頂点 1  t=nan」 (`emitExportCompareSummaryCard`).
+    for (lm.layers.items) |*layer| {
+        try std.testing.expect(!layer.stats.has_scalar);
+        var buf: [40]u8 = undefined;
+        try std.testing.expectEqualStrings("nan", ui_state.stepTimeText(&buf, layer.stats.step_time, layer.stats.step_time_float32));
+    }
+}
+
+test "013 FR-025: MeshCache keeps step_time_float32 of a Float32 VTU step on the TimeValue axis, for the export HUD" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = "/tmp/p3-video-exporter-013-fr025-test";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir);
+    for ([_]f64{ 0.1, 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", t);
+        defer gpa.free(xml);
+        var name_buf: [96]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, dir ++ "/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, dir);
+    defer seq.deinit();
+    try seq.scanTimeSources(io);
+    {
+        var cache = MeshCache{ .gpa = gpa };
+        defer cache.deinit();
+        try cache.ensureStepLoaded(io, &seq, 0);
+        try std.testing.expect(!cache.step_time_float32);
+    }
+    try seq.selectTimeAxis(seq.findTimeAxis("TimeValue") orelse return error.TestUnexpectedResult);
+    var cache = MeshCache{ .gpa = gpa };
+    defer cache.deinit();
+    try cache.ensureStepLoaded(io, &seq, 0);
+    try std.testing.expect(cache.step_time_float32);
+    try std.testing.expectEqual(@as(f64, @as(f32, 0.1)), cache.step_time);
 }
 
 test "T107 MeshCache.bbox is the bounds of the loaded mesh after the scalar is applied" {
@@ -1718,6 +1925,23 @@ pub fn writeFakeFfmpeg(io: std.Io, path: []const u8, comptime encode_body: []con
         \\for a in "$@"; do out="$a"; done
         \\
     ++ encode_body ++ "\n";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+}
+
+/// Writes a fake ffmpeg at `path` that appends its arguments to `mark_path`
+/// each time it starts (`-encoders` included) and then runs a
+/// `writeFakeFfmpeg` passthrough written to `<path>.real` (012 FR-028: a
+/// video whose output cannot be made starts no ffmpeg).
+pub fn writeMarkingFakeFfmpeg(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mark_path: []const u8) !void {
+    const real = try std.fmt.allocPrint(gpa, "{s}.real", .{path});
+    defer gpa.free(real);
+    try writeFakeFfmpeg(io, real, fake_ffmpeg_passthrough);
+    const script = try std.fmt.allocPrint(gpa, "#!/bin/sh\necho \"$*\" >> '{s}'\nexec '{s}' \"$@\"\n", .{ mark_path, real });
+    defer gpa.free(script);
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = path,
         .data = script,
@@ -2643,15 +2867,18 @@ fn testWriteTriangleGrid(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !
 }
 
 /// Pre-009 values of the SC-009-13 exports (taken before any 009 change, T002).
-/// Do not change them during 009.
+/// Do not change them during 009. 013 (FR-025) writes the HUD time of the SVG
+/// as the data's own (`t = 0`, was `t = 0.0000`), so the four SVG values were
+/// taken again; only that text differs (the 009 values were 0x674acc7efeb86593,
+/// 0xc6b775768f51ad2d, 0xfb763dd2f118ac34, and 0x558cb53d3fb2ca0a).
 const sc009_13_snapshot_png: u64 = 0xb1e3d6026dedd40f;
 const sc009_13_turntable_png_seq: u64 = 0xec21921001c6c00e;
 const sc009_13_timeseries_png_seq: u64 = 0x3402b26dc470968a;
 const sc009_13_slice_sweep_gif: u64 = 0xfd6737a263622596;
-const sc009_13_svg_vector: u64 = 0x674acc7efeb86593;
-const sc009_13_svg_auto_over_limit: u64 = 0xc6b775768f51ad2d;
-const sc009_13_svg_hybrid: u64 = 0xfb763dd2f118ac34;
-const sc009_13_animated_svg: u64 = 0x558cb53d3fb2ca0a;
+const sc009_13_svg_vector: u64 = 0x0d5dab3cca2aee8c;
+const sc009_13_svg_auto_over_limit: u64 = 0x101750c8c7d373d2;
+const sc009_13_svg_hybrid: u64 = 0x206cdbba5593f48f;
+const sc009_13_animated_svg: u64 = 0xb25345e0a49cc8b4;
 
 test "SC-009-13: exports with an explicit mode keep their pre-009 pixels and SVG bytes on llvmpipe" {
     const gpa = std.testing.allocator;
@@ -2765,15 +2992,18 @@ test "SC-009-13: exports with an explicit mode keep their pre-009 pixels and SVG
 }
 
 /// Pre-010 file bytes of the SC-010-5 exports, as `std.hash.Wyhash.hash(0, bytes)`
-/// (taken before any 010 change, T001). Do not change them during 010.
+/// (taken before any 010 change, T001). Do not change them during 010. 013
+/// (FR-025) took the three Animated SVG values again for the HUD time `t = 0`
+/// (was `t = 0.0000`; the 010 values were 0x36fbbe0f9abe9436,
+/// 0x79a2c956d15b3d24, and 0x230ec4a5978100eb).
 const sc010_5_apng_default_loop0: u64 = 0x8689f849beb146ec;
 const sc010_5_apng_default_loop2: u64 = 0x4991ca5c696862f1;
 const sc010_5_apng_store_loop0: u64 = 0xf17c6166fbdffbb4;
 const sc010_5_apng_store_loop2: u64 = 0x445212b46bf45d40;
 const sc010_5_apng_one_frame: u64 = 0x8ade2ac0d2c2b6b1;
-const sc010_5_animated_svg_hybrid: u64 = 0x36fbbe0f9abe9436;
-const sc010_5_animated_svg_auto_switch: u64 = 0x79a2c956d15b3d24;
-const sc010_5_animated_svg_vector_loop2: u64 = 0x230ec4a5978100eb;
+const sc010_5_animated_svg_hybrid: u64 = 0x7d36d90e1f899713;
+const sc010_5_animated_svg_auto_switch: u64 = 0xcee7654c7383a380;
+const sc010_5_animated_svg_vector_loop2: u64 = 0x19cea970f1e550aa;
 
 test "SC-010-5: APNG and Animated SVG exports keep their pre-010 bytes on llvmpipe" {
     const gpa = std.testing.allocator;
@@ -2901,24 +3131,35 @@ test "SC-010-5: APNG and Animated SVG exports keep their pre-010 bytes on llvmpi
 /// Pre-011 values of the SC-011-3 exports at 640x360 on llvmpipe, as
 /// `testHashExportResult` (taken before any 011 change, T008). Every pane is
 /// 1.78 wide (1 pane 640x360, 3 layers side by side in 2x2 panes of 320x180),
-/// so FR-032 keeps these pixels. Do not change them during 011.
-const sc011_3_one_png: u64 = 0x404c1d6600b1982e;
-const sc011_3_one_svg: u64 = 0xcc6dcff2b75b5c1d;
-const sc011_3_one_gif: u64 = 0x1ede26a3bbc3379b;
-const sc011_3_overlay3_png: u64 = 0x3d2de7319183d7af;
-const sc011_3_overlay3_svg: u64 = 0xdc5e64c9f70b045a;
-const sc011_3_overlay3_gif: u64 = 0xfce757e9d64aa408;
-const sc011_3_side3_png: u64 = 0x6c4ee16481badb0f;
-const sc011_3_side3_svg: u64 = 0x81810a497a5fe381;
-const sc011_3_side3_gif: u64 = 0x8bce9e7c13d7f7d1;
+/// so FR-032 keeps these pixels. Do not change them during 011. 013 (FR-025)
+/// took the three SVG values again for the HUD time `t = 0` (was `t = 0.0000`;
+/// the 011 values were 0xcc6dcff2b75b5c1d, 0xdc5e64c9f70b045a, and
+/// 0x81810a497a5fe381). It took the PNG and GIF values again for the caption
+/// `t=0]` (was `t=0.00]`, its box ends further left) and the comparison
+/// summary `t=0` (was `t=0.00`); the 011 values were 0x404c1d6600b1982e,
+/// 0x1ede26a3bbc3379b, 0x3d2de7319183d7af, 0xfce757e9d64aa408,
+/// 0x6c4ee16481badb0f, and 0x8bce9e7c13d7f7d1.
+const sc011_3_one_png: u64 = 0x94df29f7f03096eb;
+const sc011_3_one_svg: u64 = 0x72db3b7d35da06cc;
+const sc011_3_one_gif: u64 = 0x1fcef833331268cd;
+const sc011_3_overlay3_png: u64 = 0xd79ba590192f708a;
+const sc011_3_overlay3_svg: u64 = 0xcefb0304d196f6b5;
+const sc011_3_overlay3_gif: u64 = 0xffd3477e9a5e04f8;
+const sc011_3_side3_png: u64 = 0x94ad626f400090c0;
+const sc011_3_side3_svg: u64 = 0xd45f30dc07e485ac;
+const sc011_3_side3_gif: u64 = 0x35f35b738798da3f;
 
 /// Values of the 2-layer side-by-side exports at 640x360 (panes 320x360, 0.89
 /// wide). FR-032 moves the fitted camera back by k(0.89) for these panes, so
 /// T055 took them again after T053 (the T008 values were 0x6f8d872a27db1e50,
-/// 0x1763156ad0e0264e, and 0x21d9c82e44fc398b).
-const sc011_3_sbs_png: u64 = 0xb8b70e0c287fd040;
-const sc011_3_sbs_svg: u64 = 0x882f199fc22b9337;
-const sc011_3_sbs_gif: u64 = 0xae18e2b0e542ead1;
+/// 0x1763156ad0e0264e, and 0x21d9c82e44fc398b). 013 (FR-025) took the SVG
+/// value again for the HUD time `t = 0` (was `t = 0.0000`; T055's value was
+/// 0x882f199fc22b9337), and the PNG and GIF values for the caption `t=0]` and
+/// the comparison summary `t=0` (T055's values were 0xb8b70e0c287fd040 and
+/// 0xae18e2b0e542ead1).
+const sc011_3_sbs_png: u64 = 0xe07f6a84be6526c3;
+const sc011_3_sbs_svg: u64 = 0x5ae7b3055f306dfb;
+const sc011_3_sbs_gif: u64 = 0xdc21f3d192b229cb;
 
 /// One SC-011-3 export: `layers == 0` exports the cube series alone, otherwise
 /// the first `layers` layers of `testWriteSc011Layers` with `layout`.
@@ -3031,6 +3272,155 @@ test "SC-011-3: 2-layer side-by-side PNG, SVG, and GIF exports match the T008 va
         .{ .name = "sbs_svg", .layers = 2, .layout = .side_by_side, .format = .svg, .want = sc011_3_sbs_svg },
         .{ .name = "sbs_gif", .layers = 2, .layout = .side_by_side, .format = .gif, .want = sc011_3_sbs_gif },
     });
+}
+
+// ---------------------------------------------------------------------------
+// 013: the representation of a single layer in PNG and SVG (research.md 1.2, T012)
+// ---------------------------------------------------------------------------
+
+/// SVG bytes of the cube drawn with `display.representation = .wireframe` (the
+/// `p3 export --repr wireframe` path), as `std.hash.Wyhash.hash(0, bytes)`, taken
+/// before the 013 change (T012), and taken again for the HUD time `t = 0` of
+/// FR-025 (was `t = 0.0000` and 0x087e9533ead63319); only that text differs.
+const fr020_repr_wireframe_svg: u64 = 0x957338b2a87a7658;
+
+/// Exports the cube of `cube_path` to `path` the way the GUI does with one layer
+/// (`cfg.layers = null`): `display_repr` is the global default and `slot_repr`
+/// the representation of slot 0. Each call has its own `VkContext`.
+fn testExportCubeRepr(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    cube_path: []const u8,
+    path: []const u8,
+    display_repr: vk_context.RepresentationMode,
+    slot_repr: vk_context.RepresentationMode,
+) !u64 {
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, cube_path);
+    defer seq.deinit();
+    var vk = try vk_context.VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer vk.deinit();
+    const font_bytes: []const u8 = @embedFile("gen_interface_jp_ttf");
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, font_bytes, 512);
+    defer overlay.deinit();
+
+    vk.display.representation = display_repr;
+    try vk.ensureSlotCount(1);
+    _ = try vk.setSlotRepresentation(0, slot_repr);
+
+    var res = try exportMedia(io, gpa, &seq, &vk, &overlay, path, .{ .width = 64, .height = 64, .fps = 10 }, null);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 1), res.frames_written);
+    try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
+    return testHashExportResult(io, gpa, res);
+}
+
+/// Exports two cube layers side by side (layer 0 red, layer 1 blue) to a
+/// 640 x 360 PNG with `split`, and returns the largest x of a red pixel.
+fn testExportSplitRedMaxX(io: std.Io, gpa: std.mem.Allocator, comptime tmp_dir: []const u8, name: []const u8, split: layer_manager.PaneSplit) !u32 {
+    var vk = try vk_context.VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 128,
+        .height = 96,
+    });
+    defer vk.deinit();
+    const font_bytes: []const u8 = @embedFile("gen_interface_jp_ttf");
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, font_bytes, 512);
+    defer overlay.deinit();
+    var lm: layer_manager.LayerManager = .{};
+    defer lm.deinit(gpa);
+    _ = try lm.addFromPaths(io, gpa, &.{tmp_dir ++ "/cube_0.vtk"}, null);
+    _ = try lm.addFromPaths(io, gpa, &.{tmp_dir ++ "/cube_1.vtk"}, null);
+    for (lm.layers.items, [_][3]f32{ .{ 1.0, 0.0, 0.0 }, .{ 0.0, 0.0, 1.0 } }) |*layer, rgb| {
+        layer.appearance.color_mode = .solid_tint;
+        layer.appearance.tint_rgb = rgb;
+    }
+    lm.comparison.layout = .side_by_side;
+    lm.comparison.pane_split = split;
+
+    var cfg: ExportConfig = .{ .width = 640, .height = 360, .fps = 10, .show_hud = false };
+    cfg.layers = &lm;
+    const path = try std.fmt.allocPrint(gpa, "{s}/{s}.png", .{ tmp_dir, name });
+    defer gpa.free(path);
+    var res = try exportMedia(io, gpa, &lm.layers.items[0].seq, &vk, &overlay, path, cfg, null);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 * 1024 * 1024));
+    defer gpa.free(bytes);
+    const img = try testDecodePngAlloc(gpa, bytes);
+    defer gpa.free(img.rgba);
+    var max_x: u32 = 0;
+    var reds: usize = 0;
+    for (0..img.height) |y| for (0..img.width) |x| {
+        const p = img.rgba[(y * img.width + x) * 4 ..][0..4];
+        if (@as(i32, p[0]) > @as(i32, p[1]) + 40 and @as(i32, p[0]) > @as(i32, p[2]) + 40) {
+            max_x = @max(max_x, @as(u32, @intCast(x)));
+            reds += 1;
+        }
+    };
+    try std.testing.expect(reds > 100);
+    return max_x;
+}
+
+test "013 T047: the export draws the side-by-side panes at the column widths of lm.comparison (the GUI's), the equal split by default (FR-031)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const tmp_dir = "/tmp/p3-video-exporter-013-split-test";
+    cwd.deleteTree(io, tmp_dir) catch {};
+    defer cwd.deleteTree(io, tmp_dir) catch {};
+    try cwd.createDirPath(io, tmp_dir);
+    try testWriteCubeStep(io, gpa, tmp_dir ++ "/cube_0.vtk", 0);
+    try testWriteCubeStep(io, gpa, tmp_dir ++ "/cube_1.vtk", 0);
+
+    // Equal: layer 0 (red) fills its half, past a quarter of the width.
+    const equal = try testExportSplitRedMaxX(io, gpa, tmp_dir, "equal", .{});
+    try std.testing.expect(equal > 160 and equal < 320);
+    // 1 : 3: layer 0 stays in the left quarter.
+    const narrow = try testExportSplitRedMaxX(io, gpa, tmp_dir, "narrow", .{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } });
+    try std.testing.expect(narrow < 160);
+}
+
+test "013 T012: one layer set to wireframe is drawn as lines in both PNG and SVG, like --repr wireframe, on llvmpipe (research.md 1.2, FR-020)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    const tmp_dir = "/tmp/p3-video-exporter-013-repr-test";
+    cwd.deleteTree(io, tmp_dir) catch {};
+    defer cwd.deleteTree(io, tmp_dir) catch {};
+    try cwd.createDirPath(io, tmp_dir);
+    const cube_path = tmp_dir ++ "/cube_0.vtk";
+    try testWriteCubeStep(io, gpa, cube_path, 0);
+
+    for ([_][]const u8{ "png", "svg" }) |ext| {
+        errdefer std.debug.print("  ^ 013 T012 {s}\n", .{ext});
+        var buf: [3][64]u8 = undefined;
+        const p_cli = try std.fmt.bufPrint(&buf[0], tmp_dir ++ "/cli.{s}", .{ext});
+        const p_layer = try std.fmt.bufPrint(&buf[1], tmp_dir ++ "/layer.{s}", .{ext});
+        const p_auto = try std.fmt.bufPrint(&buf[2], tmp_dir ++ "/auto.{s}", .{ext});
+        // `--repr wireframe`: the global default.
+        const cli = try testExportCubeRepr(io, gpa, cube_path, p_cli, .wireframe, .auto);
+        // The GUI after 013: only the layer is wireframe.
+        const layer = try testExportCubeRepr(io, gpa, cube_path, p_layer, .auto, .wireframe);
+        const auto = try testExportCubeRepr(io, gpa, cube_path, p_auto, .auto, .auto);
+        // The SVG drawn by the global default (the `p3 export --repr` path) keeps its bytes.
+        if (std.mem.eql(u8, ext, "svg") and cli != fr020_repr_wireframe_svg) {
+            std.debug.print("013 T012 cli svg: got 0x{x:0>16}, want 0x{x:0>16}\n", .{ cli, fr020_repr_wireframe_svg });
+            return error.TestUnexpectedResult;
+        }
+        // Wireframe differs from auto (the cube is drawn as faces), so the check below means lines.
+        try std.testing.expect(cli != auto);
+        try std.testing.expectEqual(cli, layer);
+    }
 }
 
 // ---------------------------------------------------------------------------

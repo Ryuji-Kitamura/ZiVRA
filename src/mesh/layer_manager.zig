@@ -46,7 +46,57 @@ pub const ComparisonConfig = struct {
     layout: ComparisonLayoutMode = .overlay,
     color_scale: ColorScaleMode = .global_unified,
     show_compare_hud: bool = true,
+    /// Column widths of the side-by-side panes (`013` FR-030). Only the GUI
+    /// changes it; CLI and MCP keep the equal split (FR-031).
+    pane_split: PaneSplit = .{},
 };
+
+/// Column widths of the side-by-side panes as fractions of the area
+/// (`013` FR-030). Equal unless it was set for the visible layer count of now,
+/// so a change of that count goes back to the equal split.
+pub const PaneSplit = struct {
+    /// Visible layer count the widths were set for; 0 is the equal split.
+    visible_count: usize = 0,
+    /// Fractions of the first `cols` columns, summing to 1.
+    col_fracs: [3]f32 = .{ 0.0, 0.0, 0.0 },
+
+    /// The widths apply to `visible_count` visible layers.
+    pub fn activeFor(self: PaneSplit, visible_count: usize) bool {
+        const capped = std.math.clamp(visible_count, 1, ComparisonPaneGrid.max_panes);
+        return self.visible_count != 0 and self.visible_count == capped and comparisonGridCols(capped) >= 2;
+    }
+};
+
+/// Column count of the side-by-side grid for `visible_count` visible layers
+/// (`computeComparisonPanes`).
+fn comparisonGridCols(visible_count: usize) u32 {
+    return computeComparisonPanes(1.0, 1.0, visible_count).cols;
+}
+
+/// `split` after its divider `divider` (between columns `divider` and
+/// `divider + 1`) is dragged to `x_frac` of the area width, for `visible_count`
+/// visible layers. Each of the two columns keeps at least `min_frac`.
+pub fn paneSplitDragged(split: PaneSplit, visible_count: usize, divider: usize, x_frac: f32, min_frac: f32) PaneSplit {
+    const capped = std.math.clamp(visible_count, 1, ComparisonPaneGrid.max_panes);
+    const cols: usize = comparisonGridCols(capped);
+    if (cols < 2 or divider + 1 >= cols) return split;
+
+    var out: PaneSplit = .{ .visible_count = capped };
+    if (split.activeFor(capped)) {
+        out.col_fracs = split.col_fracs;
+    } else {
+        for (0..cols) |c| out.col_fracs[c] = 1.0 / @as(f32, @floatFromInt(cols));
+    }
+    var left: f32 = 0.0;
+    for (0..divider) |c| left += out.col_fracs[c];
+    const right = left + out.col_fracs[divider] + out.col_fracs[divider + 1];
+    const lo = left + min_frac;
+    const hi = right - min_frac;
+    const x = if (lo <= hi) std.math.clamp(x_frac, lo, hi) else (left + right) * 0.5;
+    out.col_fracs[divider] = x - left;
+    out.col_fracs[divider + 1] = right - x;
+    return out;
+}
 
 /// High-contrast Pro Studio distinguishing tint palette (`data-model.md` §1).
 pub const studio_tint_palette = [_][3]f32{
@@ -56,6 +106,23 @@ pub const studio_tint_palette = [_][3]f32{
     .{ 0.957, 0.247, 0.369 }, // 3: Coral Rose  (#F43F5E)
     .{ 0.545, 0.361, 0.965 }, // 4: Violet      (#8B5CF6)
     .{ 0.024, 0.714, 0.831 }, // 5: Cyan        (#06B6D4)
+};
+
+/// Swatches of 「カラー」 in the right panel (`013` FR-026, contracts 9): the
+/// colors of the reference image and the 6 auto-assigned tints, so a layer's
+/// auto tint can always be chosen again. The auto tints and their order stay
+/// `studio_tint_palette`.
+pub const studio_swatch_palette = [_][3]f32{
+    studio_tint_palette[0], // Studio Blue
+    .{ 0.067, 0.067, 0.078 }, // Black       (#111114)
+    studio_tint_palette[1], // Warm Amber
+    studio_tint_palette[3], // Coral Rose
+    studio_tint_palette[4], // Violet
+    studio_tint_palette[5], // Cyan
+    .{ 0.420, 0.447, 0.502 }, // Gray        (#6B7280)
+    .{ 0.659, 0.533, 0.408 }, // Brown       (#A88868)
+    .{ 0.976, 0.980, 0.984 }, // White       (#F9FAFB)
+    studio_tint_palette[2], // Emerald
 };
 
 pub fn paletteTint(index: usize) [3]f32 {
@@ -102,7 +169,15 @@ pub const LayerStats = struct {
     cell_count: usize = 0,
     local_step: u32 = 0,
     step_count: u32 = 1,
+    /// As the data has it, also when not finite (shown 「nan」, `013` FR-025);
+    /// JSON writers map it to 0 (`finiteF64`).
     step_time: f64 = 0.0,
+    /// `step_time` was read as Float32 (`TimestepEntry.time_float32`): shown
+    /// through f32 so that 0.1 reads 「0.1」 (`013` FR-025).
+    step_time_float32: bool = false,
+    /// The layer has no time axis of the chosen name and keeps the step order;
+    /// its time shows as 「t=—」 (`013` FR-032).
+    step_time_missing: bool = false,
 };
 
 /// Computes `LayerStats` (`min`, `max`, `mean`, counts) over `mesh`.
@@ -140,7 +215,7 @@ pub fn computeMeshStats(
             .cell_count = c_count,
             .local_step = local_step,
             .step_count = @max(step_count, 1),
-            .step_time = if (std.math.isFinite(step_time)) step_time else 0.0,
+            .step_time = step_time,
         };
     }
 
@@ -153,7 +228,7 @@ pub fn computeMeshStats(
         .cell_count = c_count,
         .local_step = local_step,
         .step_count = @max(step_count, 1),
-        .step_time = if (std.math.isFinite(step_time)) step_time else 0.0,
+        .step_time = step_time,
     };
 }
 
@@ -205,6 +280,10 @@ pub const LayerStepCache = struct {
     /// Number of full `DatasetSequence.loadStepMesh` parses executed (observable in tests).
     parse_count: u64 = 0,
 
+    /// Drops the parsed mesh, its step / scalar keys, and its bounding box.
+    /// `stats` and `parse_count` are kept: `stats` is read only after an
+    /// `ensureStepLoaded` that succeeded, which writes it again, so the old value
+    /// never reaches the screen (`012` F-003, FR-018). `parse_count` is a test counter.
     pub fn clear(self: *LayerStepCache, gpa: std.mem.Allocator) void {
         if (self.mesh) |*m| {
             m.deinit(gpa);
@@ -256,8 +335,10 @@ pub const LayerStepCache = struct {
             }
         }
 
-        const step_time: f64 = if (seq.stepMeta(local_step)) |meta| meta.time_value else |_| 0.0;
+        const meta: ?dataset_sequence.TimestepEntry = seq.stepMeta(local_step) catch null;
+        const step_time: f64 = if (meta) |m| m.time_value else 0.0;
         self.stats = computeMeshStats(&self.mesh.?, local_step, seq.stepCount(), step_time);
+        self.stats.step_time_float32 = if (meta) |m| m.time_float32 else false;
         return freshly_parsed;
     }
 };
@@ -288,6 +369,29 @@ pub const ComparisonPaneGrid = struct {
         return self.panes[0..self.count];
     }
 };
+
+/// `computeComparisonPanes` with the column widths of `split` when it applies
+/// to `visible_count` (`013` FR-030); the equal split otherwise.
+pub fn computeComparisonPanesSplit(width: f32, height: f32, visible_count: usize, split: PaneSplit) ComparisonPaneGrid {
+    var out = computeComparisonPanes(width, height, visible_count);
+    if (!split.activeFor(visible_count)) return out;
+
+    const safe_w = @max(width, 1.0);
+    // Left edge of each column and the right edge of the last, in whole pixels.
+    var edges: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 };
+    var acc: f32 = 0.0;
+    for (0..out.cols) |c| {
+        edges[c] = @floor(acc * safe_w);
+        acc += split.col_fracs[c];
+    }
+    edges[out.cols] = safe_w;
+    for (out.panes[0..out.count]) |*pane| {
+        const col = pane.visible_ordinal % out.cols;
+        pane.rect.x = edges[col];
+        pane.rect.w = @max(edges[col + 1] - edges[col], 1.0);
+    }
+    return out;
+}
 
 /// Computes the synchronized split-viewport grid (`1×1`, `2×1`, `2×2`, `3×2`, `3×3`)
 /// for `visible_count` visible layers (`data-model.md` §4, `FR-011`).
@@ -422,6 +526,12 @@ pub fn clampLocalStep(global_step: u32, step_count: u32) u32 {
     return @min(global_step, step_count - 1);
 }
 
+/// One time axis candidate of `LayerManager.timeAxisCandidates` (`013` FR-032).
+pub const TimeAxisCandidate = struct {
+    kind: dataset_sequence.TimeVariableKind,
+    name: []const u8,
+};
+
 /// One overlaid dataset (data-model.md `Layer`).
 pub const Layer = struct {
     /// Monotonically increasing unique identifier.
@@ -446,6 +556,9 @@ pub const Layer = struct {
     raw_bbox: soa.BoundingBox = .empty,
     /// Single-step parsed `SoaMesh` cache (`FR-004`).
     step_cache: LayerStepCache = .{},
+    /// The layer has no time axis of the name given last to
+    /// `LayerManager.applyTimeAxisByName` and keeps the step order (`013` FR-032).
+    time_axis_missing: bool = false,
 
     fn deinit(self: *Layer, gpa: std.mem.Allocator) void {
         self.step_cache.clear(gpa);
@@ -482,6 +595,47 @@ pub const LayerManager = struct {
         return self.layers.items.len;
     }
 
+    /// Goes back to the equal split when the visible layer count is no longer
+    /// `before` (`013` FR-030), so that hiding a layer and showing it again does
+    /// not bring the old widths back. Every change of the layer list or of a
+    /// layer's visibility calls it with the count from before the change.
+    pub fn resetPaneSplitIfCountChanged(self: *LayerManager, before: usize) void {
+        if (self.visibleLayerCount() != before) self.comparison.pane_split = .{};
+    }
+
+    /// Gives every layer its time axis named `name` (`findTimeAxis`, `013`
+    /// FR-032). A layer without one keeps the step order and is marked
+    /// `time_axis_missing`.
+    pub fn applyTimeAxisByName(self: *LayerManager, name: []const u8) void {
+        for (self.layers.items) |*layer| {
+            const found = layer.seq.findTimeAxis(name);
+            const id = found orelse layer.seq.findTimeAxis(dataset_sequence.sequence_index_name) orelse 0;
+            if (id != layer.seq.activeTimeAxis()) layer.seq.selectTimeAxis(id) catch {};
+            layer.time_axis_missing = found == null;
+        }
+    }
+
+    /// The time axis candidates (`013` FR-032): those of the visible layers in
+    /// layer order, each name once (case-insensitive, as `findTimeAxis`); those
+    /// of every layer when none is visible. Fills `out` and returns the count.
+    /// The names stay valid until the next `scanTimeSources`.
+    pub fn timeAxisCandidates(self: *const LayerManager, out: []TimeAxisCandidate) usize {
+        const any_visible = self.visibleLayerCount() > 0;
+        var n: usize = 0;
+        for (self.layers.items) |*layer| {
+            if (any_visible and !layer.visible) continue;
+            next: for (layer.seq.timeAxis().available_sources) |src| {
+                for (out[0..n]) |c| {
+                    if (std.ascii.eqlIgnoreCase(c.name, src.name)) continue :next;
+                }
+                if (n >= out.len) return n;
+                out[n] = .{ .kind = src.kind, .name = src.name };
+                n += 1;
+            }
+        }
+        return n;
+    }
+
     /// Returns the number of currently visible layers.
     pub fn visibleLayerCount(self: *const LayerManager) usize {
         var n: usize = 0;
@@ -509,6 +663,7 @@ pub const LayerManager = struct {
         const id = self.next_id;
         const pal_idx: u8 = @intCast(id % studio_tint_palette.len);
         const step_count = seq.stepCount();
+        const visible_before = self.visibleLayerCount();
         try self.layers.append(gpa, .{
             .id = id,
             .name = name_copy,
@@ -522,6 +677,7 @@ pub const LayerManager = struct {
         });
         self.next_id += 1;
         self.clampGlobalStep();
+        self.resetPaneSplitIfCountChanged(visible_before);
         return id;
     }
 
@@ -544,10 +700,42 @@ pub const LayerManager = struct {
         return self.addLayer(gpa, seq, layer_name, source_path);
     }
 
+    /// Replaces the dataset of the layer at `index` with `new_seq` (owned from
+    /// now on) and releases the old one (`012` FR-020, `data-model.md` 4.2). The
+    /// id, name, source path, appearance, representation, and visibility are
+    /// kept. Every record keyed by a step index is dropped (`step_cache`,
+    /// `uploaded_step`), since the same index may name another file now
+    /// (`reload.qnt` `cacheGenInv`). With a known `scalar_field_count`, a scalar
+    /// index outside it becomes 0 (`null` when there is no field); `null` keeps
+    /// the index (the count is known only after a step is parsed). The caller
+    /// drops its own per-layer GPU key and resets the timeline shape.
+    pub fn replaceSeq(
+        self: *LayerManager,
+        gpa: std.mem.Allocator,
+        index: usize,
+        new_seq: DatasetSequence,
+        scalar_field_count: ?usize,
+    ) IndexError!void {
+        if (index >= self.layers.items.len) return error.IndexOutOfBounds;
+        const layer = &self.layers.items[index];
+        layer.step_cache.clear(gpa);
+        layer.seq.deinit();
+        layer.seq = new_seq;
+        layer.uploaded_step = null;
+        layer.stats.step_count = @max(new_seq.stepCount(), 1);
+        if (scalar_field_count) |count| {
+            if (layer.active_scalar_idx) |idx| {
+                if (idx >= count) layer.active_scalar_idx = if (count > 0) 0 else null;
+            }
+        }
+        self.clampGlobalStep();
+    }
+
     /// Removes the layer at `index`, releasing its cache, sequence, and strings.
     /// Fixes up `active_layer_index` and clamps `global_step` to the new total.
     pub fn removeAt(self: *LayerManager, gpa: std.mem.Allocator, index: usize) IndexError!void {
         if (index >= self.layers.items.len) return error.IndexOutOfBounds;
+        const visible_before = self.visibleLayerCount();
         var removed = self.layers.orderedRemove(index);
         removed.deinit(gpa);
 
@@ -560,6 +748,7 @@ pub const LayerManager = struct {
             self.active_layer_index = len - 1;
         }
         self.clampGlobalStep();
+        self.resetPaneSplitIfCountChanged(visible_before);
     }
 
     /// Removes the layer with `id`. Returns `false` when no layer has that id.
@@ -598,8 +787,10 @@ pub const LayerManager = struct {
     pub fn setVisible(self: *LayerManager, index: usize, visible: bool) IndexError!void {
         if (index >= self.layers.items.len) return error.IndexOutOfBounds;
         const layer = &self.layers.items[index];
+        const visible_before = self.visibleLayerCount();
         layer.visible = visible;
         if (!visible) layer.uploaded_step = null;
+        self.resetPaneSplitIfCountChanged(visible_before);
     }
 
     /// Sets the representation mode of the layer at `index`.
@@ -636,6 +827,14 @@ pub const LayerManager = struct {
         const idx: u8 = @intCast(palette_index % studio_tint_palette.len);
         app.tint_palette_idx = idx;
         app.tint_rgb = studio_tint_palette[idx];
+    }
+
+    /// Sets the solid distinguishing tint of layer `index` to swatch
+    /// `swatch_index` of `studio_swatch_palette` (wrapped into range);
+    /// `tint_palette_idx` stays as it is (`013` FR-026).
+    pub fn setTintSwatchIndex(self: *LayerManager, index: usize, swatch_index: usize) IndexError!void {
+        if (index >= self.layers.items.len) return error.IndexOutOfBounds;
+        self.layers.items[index].appearance.tint_rgb = studio_swatch_palette[swatch_index % studio_swatch_palette.len];
     }
 
     /// Explicitly sets `tint_rgb` on layer `index`.
@@ -736,6 +935,10 @@ pub const LayerManager = struct {
     }
 
     /// Returns the effective color-mapping range for layer `index` under `comparison.color_scale`.
+    /// Assumes `index < layerCount()`: callers pass a list position or
+    /// `active_layer_index`. Under `global_unified` the shared range is returned
+    /// without checking `index`; the only out-of-range call (`active_layer_index`
+    /// 0 with no layers) has no shared range and gets `{ 0, 1 }` (`012` F-003, FR-018).
     pub fn effectiveLayerScalarRange(self: *const LayerManager, index: usize) soa.ScalarRange {
         if (self.comparison.color_scale == .global_unified) {
             if (self.unifiedVisibleScalarRange()) |u| return safeScalarRange(u);
@@ -989,6 +1192,75 @@ test "LayerManager.addFromPaths rejects an empty path list and copies names" {
     try std.testing.expectEqualStrings("wall", mgr.layers.items[0].name);
 }
 
+test "012 T029 LayerManager.replaceSeq keeps the layer settings and drops every step-keyed record (data-model.md 4.2)" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    _ = try testAddLayer(&mgr, gpa, 3, "run_a");
+    _ = try testAddLayer(&mgr, gpa, 5, "run_b");
+    try mgr.setActive(1);
+    mgr.setGlobalStep(4);
+
+    const before = mgr.layers.items[1];
+    try mgr.setOpacity(1, 0.4);
+    try mgr.setColorMode(1, .solid_tint);
+    try mgr.setTintPaletteIndex(1, 3);
+    try mgr.setOffset(1, .{ 1.5, 0.0, -2.0 });
+    try mgr.setRepresentation(1, .wireframe);
+    try mgr.setVisible(1, false);
+    try mgr.setVisible(1, true);
+    try mgr.setActiveScalar(1, 4);
+    try mgr.markUploaded(1, 4);
+    const layer = &mgr.layers.items[1];
+    layer.step_cache.cached_step = 4;
+    layer.step_cache.cached_scalar_idx = 4;
+    layer.step_cache.raw_bbox = .{ .min = .{ 0, 0, 0 }, .max = .{ 1, 1, 1 } };
+    const appearance = layer.appearance;
+
+    // A shorter list: the global step is clamped into it, and a known field
+    // count puts an out-of-range scalar back to 0.
+    try mgr.replaceSeq(gpa, 1, try testSequence(gpa, 2), 2);
+    const got = &mgr.layers.items[1];
+    try std.testing.expectEqual(before.id, got.id);
+    try std.testing.expectEqualStrings("run_b", got.name);
+    try std.testing.expectEqualStrings("run_b", got.source_path);
+    try std.testing.expectEqual(appearance, got.appearance);
+    try std.testing.expectEqual(RepresentationMode.wireframe, got.representation);
+    try std.testing.expect(got.visible);
+    try std.testing.expectEqual(@as(u32, 2), got.seq.stepCount());
+    try std.testing.expectEqual(@as(?u32, null), got.step_cache.cached_step);
+    try std.testing.expectEqual(@as(?usize, null), got.step_cache.cached_scalar_idx);
+    try std.testing.expect(got.step_cache.mesh == null);
+    try std.testing.expect(!got.step_cache.raw_bbox.isValid());
+    try std.testing.expectEqual(@as(?u32, null), got.uploaded_step);
+    try std.testing.expectEqual(@as(u32, 2), got.stats.step_count);
+    try std.testing.expectEqual(@as(?usize, 0), got.active_scalar_idx);
+    try std.testing.expectEqual(@as(usize, 1), mgr.active_layer_index);
+    try std.testing.expectEqual(@as(u32, 3), mgr.globalTotalSteps());
+    try std.testing.expectEqual(@as(u32, 2), mgr.global_step);
+    try std.testing.expect(mgr.needsUpload(1));
+
+    // The other layer is untouched.
+    try std.testing.expectEqualStrings("run_a", mgr.layers.items[0].name);
+    try std.testing.expectEqual(@as(u32, 3), mgr.layers.items[0].seq.stepCount());
+
+    // An unknown count keeps the scalar; a count of 0 drops it.
+    try mgr.setActiveScalar(1, 7);
+    try mgr.replaceSeq(gpa, 1, try testSequence(gpa, 6), null);
+    try std.testing.expectEqual(@as(?usize, 7), mgr.layers.items[1].active_scalar_idx);
+    try std.testing.expectEqual(@as(u32, 6), mgr.layers.items[1].stats.step_count);
+    try mgr.replaceSeq(gpa, 1, try testSequence(gpa, 6), 0);
+    try std.testing.expectEqual(@as(?usize, null), mgr.layers.items[1].active_scalar_idx);
+    // A scalar inside the count stays.
+    try mgr.setActiveScalar(1, 1);
+    try mgr.replaceSeq(gpa, 1, try testSequence(gpa, 6), 2);
+    try std.testing.expectEqual(@as(?usize, 1), mgr.layers.items[1].active_scalar_idx);
+
+    var spare = try testSequence(gpa, 1);
+    defer spare.deinit();
+    try std.testing.expectError(error.IndexOutOfBounds, mgr.replaceSeq(gpa, 2, spare, null));
+}
+
 test "005 planSlotSync unifies color scale, trims excess slots, and shifts slice bounds" {
     const gpa = std.testing.allocator;
     var mgr: LayerManager = .{};
@@ -1032,6 +1304,121 @@ test "005 planSlotSync unifies color scale, trims excess slots, and shifts slice
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), plan_local.actions[0].effective_scalar_range.max, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), plan_local.actions[1].effective_scalar_range.min, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 25.0), plan_local.actions[1].effective_scalar_range.max, 1e-5);
+}
+
+test "013 FR-025: LayerStepCache stats carry step_time_float32 of the step on a Float32 TimeValue axis; the step order axis does not" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "seq", .default_dir);
+    for ([_]f64{ 0.1, 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", t);
+        defer gpa.free(xml);
+        var name_buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "seq/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const rest = try std.fmt.bufPrint(dir_buf[dir_len..], "{s}seq", .{std.fs.path.sep_str});
+    var seq = try dataset_sequence.DatasetSequence.open(io, gpa, dir_buf[0 .. dir_len + rest.len]);
+    defer seq.deinit();
+    try seq.scanTimeSources(io);
+
+    var cache: LayerStepCache = .{};
+    defer cache.clear(gpa);
+    _ = try cache.ensureStepLoaded(io, gpa, &seq, 1, null);
+    try std.testing.expect(!cache.stats.step_time_float32);
+
+    try seq.selectTimeAxis(seq.findTimeAxis("TimeValue") orelse return error.TestUnexpectedResult);
+    _ = try cache.ensureStepLoaded(io, gpa, &seq, 1, null);
+    try std.testing.expect(cache.stats.step_time_float32);
+    try std.testing.expectEqual(@as(f64, @as(f32, 0.2)), cache.stats.step_time);
+}
+
+test "013 T047: computeComparisonPanesSplit follows the column widths set for the visible count, else it is computeComparisonPanes (FR-030, FR-031)" {
+    // The default split and a split set for another count are the equal split, bit for bit.
+    const two: PaneSplit = .{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } };
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 9 }) |n| {
+        const want = computeComparisonPanes(1013.0, 611.0, n);
+        const got = computeComparisonPanesSplit(1013.0, 611.0, n, .{});
+        try std.testing.expectEqualDeep(want.slice(), got.slice());
+        if (n != 2) try std.testing.expectEqualDeep(want.slice(), computeComparisonPanesSplit(1013.0, 611.0, n, two).slice());
+    }
+    // Two layers at 1 : 3.
+    const g2 = computeComparisonPanesSplit(1280.0, 720.0, 2, two);
+    try std.testing.expectEqual(@as(usize, 2), g2.count);
+    try std.testing.expectEqual(PaneRect{ .x = 0, .y = 0, .w = 320, .h = 720 }, g2.panes[0].rect);
+    try std.testing.expectEqual(PaneRect{ .x = 320, .y = 0, .w = 960, .h = 720 }, g2.panes[1].rect);
+    // Four layers (2 x 2): both rows share the column widths.
+    const four: PaneSplit = .{ .visible_count = 4, .col_fracs = .{ 0.6, 0.4, 0.0 } };
+    const g4 = computeComparisonPanesSplit(1000.0, 800.0, 4, four);
+    for ([_]usize{ 0, 2 }) |i| {
+        try std.testing.expectApproxEqAbs(@as(f32, 600.0), g4.panes[i].rect.w, 1e-3);
+        try std.testing.expectApproxEqAbs(@as(f32, 600.0), g4.panes[i + 1].rect.x, 1e-3);
+        try std.testing.expectApproxEqAbs(@as(f32, 400.0), g4.panes[i + 1].rect.w, 1e-3);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), g4.panes[2].rect.y, 1e-3);
+}
+
+test "013 FR-030: a change of the visible layer count (setVisible, addLayer, removeAt) goes back to the equal split at once; the same count keeps the widths" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    _ = try testAddLayer(&mgr, gpa, 3, "a");
+    _ = try testAddLayer(&mgr, gpa, 3, "b");
+    const split: PaneSplit = .{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } };
+
+    // Hidden and shown again with no frame in between: not the old 1 : 3.
+    mgr.comparison.pane_split = split;
+    try mgr.setVisible(1, false);
+    try mgr.setVisible(1, true);
+    try std.testing.expectEqual(PaneSplit{}, mgr.comparison.pane_split);
+    // The same count (hiding a hidden layer, showing a shown one) keeps it.
+    mgr.comparison.pane_split = split;
+    try mgr.setVisible(1, true);
+    try std.testing.expectEqual(split, mgr.comparison.pane_split);
+    // A third layer, then removed again: equal.
+    const c = try testAddLayer(&mgr, gpa, 3, "c");
+    try std.testing.expectEqual(PaneSplit{}, mgr.comparison.pane_split);
+    mgr.comparison.pane_split = .{ .visible_count = 3, .col_fracs = .{ 0.25, 0.75, 0.0 } };
+    try std.testing.expect(mgr.removeById(gpa, c));
+    try std.testing.expectEqual(PaneSplit{}, mgr.comparison.pane_split);
+    // Removing a hidden layer keeps the count and the widths.
+    _ = try testAddLayer(&mgr, gpa, 3, "d");
+    try mgr.setVisible(2, false);
+    mgr.comparison.pane_split = split;
+    try mgr.removeAt(gpa, 2);
+    try std.testing.expectEqual(split, mgr.comparison.pane_split);
+}
+
+test "013 T047: paneSplitDragged moves one divider, keeps both columns at least min_frac, and starts from equal for another count (FR-030)" {
+    const eq3: f32 = 1.0 / 3.0;
+    // Two layers: the divider follows the pointer.
+    const a = paneSplitDragged(.{}, 2, 0, 0.3, 0.1);
+    try std.testing.expect(a.activeFor(2));
+    try std.testing.expect(!a.activeFor(3));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), a.col_fracs[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), a.col_fracs[1], 1e-6);
+    // Not narrower than min_frac on either side.
+    const left = paneSplitDragged(a, 2, 0, 0.01, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), left.col_fracs[0], 1e-6);
+    const right = paneSplitDragged(a, 2, 0, 1.5, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), right.col_fracs[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), right.col_fracs[1], 1e-6);
+    // Three columns (5 layers): the second divider moves only the last two columns.
+    const b = paneSplitDragged(.{}, 5, 1, 0.9, 0.05);
+    try std.testing.expectApproxEqAbs(eq3, b.col_fracs[0], 1e-6);
+    try std.testing.expectApproxEqAbs(0.9 - eq3, b.col_fracs[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), b.col_fracs[2], 1e-6);
+    // A split set for 2 layers starts again from equal for 5.
+    const c = paneSplitDragged(a, 5, 0, 0.2, 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), c.col_fracs[0], 1e-6);
+    try std.testing.expectApproxEqAbs(2.0 * eq3 - 0.2, c.col_fracs[1], 1e-6);
+    try std.testing.expectApproxEqAbs(eq3, c.col_fracs[2], 1e-6);
+    // One column (1 layer) or a divider past the last column: nothing to drag.
+    try std.testing.expect(!paneSplitDragged(.{}, 1, 0, 0.3, 0.1).activeFor(1));
+    try std.testing.expect(!paneSplitDragged(.{}, 2, 1, 0.3, 0.1).activeFor(2));
 }
 
 test "005 computeComparisonPanes, autoSpaceLayersX, localSlicePlane, and computeMeshStats" {
@@ -1078,6 +1465,22 @@ test "005 computeComparisonPanes, autoSpaceLayersX, localSlicePlane, and compute
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), st.scalar_min, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 12.0), st.scalar_max, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f64, 6.0), st.scalar_mean, 1e-9);
+}
+
+test "013 FR-025: computeMeshStats keeps a time that is not finite as it is (nan, inf), with and without finite scalars" {
+    const gpa = std.testing.allocator;
+    var with_scalar = soa.SoaMesh{ .has_scalar = true };
+    defer with_scalar.deinit(gpa);
+    try with_scalar.appendVertex(gpa, .{ .x = 0, .y = 0, .z = 0, .scalar = 2.0 });
+    var no_scalar = soa.SoaMesh{ .has_scalar = true };
+    defer no_scalar.deinit(gpa);
+    try no_scalar.appendVertex(gpa, .{ .x = 0, .y = 0, .z = 0, .scalar = std.math.nan(f32) });
+    for ([_]*const soa.SoaMesh{ &with_scalar, &no_scalar }) |mesh| {
+        try std.testing.expect(std.math.isNan(computeMeshStats(mesh, 0, 2, std.math.nan(f64)).step_time));
+        try std.testing.expectEqual(std.math.inf(f64), computeMeshStats(mesh, 0, 2, std.math.inf(f64)).step_time);
+        try std.testing.expectEqual(-std.math.inf(f64), computeMeshStats(mesh, 0, 2, -std.math.inf(f64)).step_time);
+        try std.testing.expectEqual(@as(f64, 0.25), computeMeshStats(mesh, 0, 2, 0.25).step_time);
+    }
 }
 
 test "pin (refactor step 6): min_layer_opacity, max_layer_opacity, clampOpacity, LayerAppearance.sanitizedOffset, safeScalarRange" {
@@ -1469,4 +1872,33 @@ test "pin (refactor step 6): LayerManager.unifiedVisibleScalarRange, effectiveLa
     try std.testing.expectEqual(@as(f32, -5.0), fb.min);
     try std.testing.expectEqual(@as(f32, 3.0), fb.max);
     try std.testing.expect(!mgr.unionVisibleShiftedBBox().isValid());
+}
+
+test "013 T042 the swatches are the 10 colors of contracts 9 with every auto tint; the auto tints stay 6 in their order (FR-026)" {
+    try std.testing.expectEqual(@as(usize, 10), studio_swatch_palette.len);
+    try std.testing.expectEqual(@as(usize, 6), studio_tint_palette.len);
+    for (studio_tint_palette) |auto| {
+        var found = false;
+        for (studio_swatch_palette) |sw| {
+            if (std.meta.eql(sw, auto)) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    // Black, gray, brown and white are new.
+    try std.testing.expect(studio_swatch_palette[1][0] < 0.1);
+    try std.testing.expect(studio_swatch_palette[8][0] > 0.95);
+
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    for (0..7) |_| _ = try testAddLayer(&mgr, gpa, 1, "a.vtk");
+    for (mgr.layers.items, 0..) |l, i| {
+        try std.testing.expectEqual(studio_tint_palette[i % 6], l.appearance.tint_rgb);
+    }
+    try mgr.setTintSwatchIndex(0, 1);
+    try std.testing.expectEqual(studio_swatch_palette[1], mgr.layers.items[0].appearance.tint_rgb);
+    try std.testing.expectEqual(@as(u8, 0), mgr.layers.items[0].appearance.tint_palette_idx);
+    try mgr.setTintSwatchIndex(1, 12);
+    try std.testing.expectEqual(studio_swatch_palette[2], mgr.layers.items[1].appearance.tint_rgb);
+    try std.testing.expectError(error.IndexOutOfBounds, mgr.setTintSwatchIndex(7, 0));
 }

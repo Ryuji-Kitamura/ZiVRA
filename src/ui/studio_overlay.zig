@@ -69,6 +69,7 @@ const layer_color_mode_labels = ui_state.layer_color_mode_labels;
 const layerOpacityChoiceIndex = ui_state.layerOpacityChoiceIndex;
 const layerTintChoiceIndex = ui_state.layerTintChoiceIndex;
 pub const ExportModalPhase = ui_state.ExportModalPhase;
+pub const FallbackPrompt = ui_state.FallbackPrompt;
 const export_progress_bar_h = ui_state.export_progress_bar_h;
 const export_spinner_d = ui_state.export_spinner_d;
 const export_spinner_lines = ui_state.export_spinner_lines;
@@ -108,11 +109,15 @@ pub const TooltipState = ui_state.TooltipState;
 pub const HelpCard = ui_state.HelpCard;
 pub const Transient = ui_state.Transient;
 pub const PanelScroll = ui_state.PanelScroll;
+pub const DropdownKind = ui_state.DropdownKind;
+pub const PrefsCategory = ui_state.PrefsCategory;
 pub const ExportTab = ui_state.ExportTab;
 const stateScale = ui_state.stateScale;
 const pointerToLogical = ui_state.pointerToLogical;
 pub const activeLayerRow = ui_state.activeLayerRow;
 pub const activeLayerStepLine = ui_state.activeLayerStepLine;
+const stepTimeText = ui_state.stepTimeText;
+const stepTimeShown = ui_state.stepTimeShown;
 
 /// `exportSizeLabelFor` with the 3D view of `state` with both panels open
 /// (a new overlay); the modal itself uses `StudioOverlay.exportSizeChoiceText`.
@@ -148,10 +153,8 @@ pub const UiRegion = union(enum) {
     scene,
     scene_visible,
     status_bar,
-    /// Heading (triangle and title) of a left panel section: 0 「データ」, 1 「レイヤー (N)」, 2 「変数」.
-    left_section_header: u8,
-    /// Contents of a left panel section; `null` while it is closed.
-    left_section_body: u8,
+    /// The layer rows of the left panel (`013` contracts 1).
+    left_layer_list,
     /// Right panel section: 0 「表示モード」, 1 「点と線」, 2 「断面」, 3 「カラーマップ」.
     right_section: u8,
     /// The part of a panel that scrolls (below its heading), and the whole
@@ -182,21 +185,24 @@ pub const UiRegion = union(enum) {
     toolbar_separator: u8,
     /// The open menu (its items).
     menu_dropdown,
-    settings_card,
     help_card,
     /// The tip shown now (`child_tip`, else `pinned`, else `hover`; T076).
     tooltip,
-    /// The 「ステップ: i / n t=…」 line of the active layer (two or more layers).
+    /// The 「ステップ: i / n t=…」 line of the active layer below the layer
+    /// rows (two or more layers).
     data_step_line,
+    /// The preferences modal, and its items column (`013` FR-015).
+    preferences,
+    prefs_items,
 };
 
 /// `UiAction` of a menu command the host runs (quit, reset view, grid floor,
-/// bounding box, full screen), or `null` for the commands the overlay runs
+/// bounding box, full screen, reload), or `null` for the commands the overlay runs
 /// itself or maps to an action of its own (`StudioOverlay.runCommand`).
 fn hostCommandAction(cmd: menu_model.Command) ?UiAction {
     return switch (cmd) {
-        .quit, .reset_view, .toggle_grid_floor, .toggle_bounds_box, .toggle_fullscreen => .{ .command = cmd },
-        .open_file, .open_folder, .export_media, .open_settings, .undo_layer_removal, .toggle_left_panel, .toggle_right_panel, .toggle_side_panels, .toggle_gizmo, .toggle_colorbar, .open_background, .show_shortcuts, .show_about => null,
+        .quit, .reset_view, .toggle_grid_floor, .toggle_bounds_box, .toggle_fullscreen, .reload => .{ .command = cmd },
+        .open_file, .open_folder, .export_media, .open_settings, .undo_layer_removal, .toggle_left_panel, .toggle_right_panel, .toggle_side_panels, .toggle_gizmo, .toggle_colorbar, .toggle_compare_hud, .open_background, .show_shortcuts, .show_about => null,
     };
 }
 
@@ -225,26 +231,15 @@ const left_body_pad_bottom = overlay_layout.left_body_pad_bottom;
 const data_line_h = overlay_layout.data_line_h;
 const left_ctrl_h = overlay_layout.left_ctrl_h;
 const left_gap = overlay_layout.left_gap;
+const section_rule_pad = overlay_layout.section_rule_pad;
 const left_sub_h = overlay_layout.left_sub_h;
-const layer_details_h = overlay_layout.layer_details_h;
-const layer_compare_block_h = overlay_layout.layer_compare_block_h;
+const left_layer_row_h = overlay_layout.left_layer_row_h;
 const panel_scroll_step = overlay_layout.panel_scroll_step;
 const left_no_data_text = overlay_texts.left_no_data_text;
 const card_header_h = overlay_layout.card_header_h;
 const card_pad = overlay_layout.card_pad;
 const card_close_size = overlay_layout.card_close_size;
-const settings_card_w = overlay_layout.settings_card_w;
-const settings_bg_btn_h = overlay_layout.settings_bg_btn_h;
-const card_screen_margin = overlay_layout.card_screen_margin;
 const card_close_inset = overlay_layout.card_close_inset;
-const settings_screen_margins = overlay_layout.settings_screen_margins;
-const settings_card_drop = overlay_layout.settings_card_drop;
-const settings_label_h = overlay_layout.settings_label_h;
-const settings_label_gap = overlay_layout.settings_label_gap;
-const settings_choices_dy = overlay_layout.settings_choices_dy;
-const settings_theme_btn_h = overlay_layout.settings_theme_btn_h;
-const settings_btn_gap = overlay_layout.settings_btn_gap;
-const settings_section_gap = overlay_layout.settings_section_gap;
 const status_gap = overlay_layout.status_gap;
 const status_px = overlay_layout.status_px;
 const help_shortcuts = overlay_texts.help_shortcuts;
@@ -252,38 +247,18 @@ const help_shortcuts_common = overlay_texts.help_shortcuts_common;
 const helpShortcutsFor = overlay_texts.helpShortcutsFor;
 const helpShortcutKeys = overlay_texts.helpShortcutKeys;
 const help_about_lines = overlay_texts.help_about_lines;
-const SettingsGeo = overlay_layout.SettingsGeo;
-
-/// The settings card under ［設定］ of the toolbar, its right edge on the
-/// button's, kept in the window.
-fn settingsGeoFor(toolbar: Rect, screen_w: f32) SettingsGeo {
-    const btn = StudioOverlay.toolbarButtonRect(toolbar, toolbarIndexOf(.open_settings));
-    const w = @min(settings_card_w, @max(1.0, screen_w - settings_screen_margins));
-    const x = std.math.clamp(btn.x + btn.w - w, card_screen_margin, @max(card_screen_margin, screen_w - w - card_screen_margin));
-    const theme_y = card_header_h;
-    const bg_y = theme_y + settings_label_h + settings_label_gap + settings_theme_btn_h + settings_section_gap;
-    const h = bg_y + settings_label_h + settings_label_gap + settings_bg_btn_h + card_pad;
-    const card = Rect{ .x = x, .y = toolbar.y + toolbar.h + settings_card_drop, .w = w, .h = h };
-    const inner_x = card.x + card_pad;
-    const inner_w = card.w - card_pad * 2.0;
-    var g: SettingsGeo = .{
-        .card = card,
-        .close = .{ .x = card.x + card.w - card_close_inset - card_close_size, .y = card.y + card_close_inset, .w = card_close_size, .h = card_close_size },
-        .theme_label = .{ .x = inner_x, .y = card.y + theme_y, .w = inner_w, .h = settings_label_h },
-        .themes = undefined,
-        .bg_label = .{ .x = inner_x, .y = card.y + bg_y, .w = inner_w, .h = settings_label_h },
-        .backgrounds = undefined,
-    };
-    const theme_w = (inner_w - settings_btn_gap) / 2.0;
-    for (&g.themes, 0..) |*r, k| r.* = .{ .x = inner_x + @as(f32, @floatFromInt(k)) * (theme_w + settings_btn_gap), .y = card.y + theme_y + settings_choices_dy, .w = theme_w, .h = settings_theme_btn_h };
-    const n: f32 = @floatFromInt(background_presets.len);
-    // The 「?」 of 「テーマ」 after the choices (`contracts/help-texts.md` 3).
-    const bg_w = (inner_w - help_slot_w - settings_btn_gap * (n - 1.0)) / n;
-    for (&g.backgrounds, 0..) |*r, k| r.* = .{ .x = inner_x + @as(f32, @floatFromInt(k)) * (bg_w + settings_btn_gap), .y = card.y + bg_y + settings_choices_dy, .w = bg_w, .h = settings_bg_btn_h };
-    return g;
-}
-
 const helpGeoFor = overlay_layout.helpGeoFor;
+const PrefsSwitch = overlay_layout.PrefsSwitch;
+const PrefsGeo = overlay_layout.PrefsGeo;
+const prefsGeoFor = overlay_layout.prefsGeoFor;
+const prefsRows = overlay_layout.prefsRows;
+const prefsRowRect = overlay_layout.prefsRowRect;
+const prefsMaxScroll = overlay_layout.prefsMaxScroll;
+const prefsChoiceRect = overlay_layout.prefsChoiceRect;
+const prefsSwitchRect = overlay_layout.prefsSwitchRect;
+/// The theme choices of the preferences (ダーク, ライト).
+const theme_choice_labels = [_][]const u8{ "ダーク", "ライト" };
+const theme_choice_modes = [_]design_tokens.ThemeMode{ .dark, .light };
 const helpRowRect = overlay_layout.helpRowRect;
 const StatusTexts = overlay_texts.StatusTexts;
 const status_shortcuts_label = overlay_texts.status_shortcuts_label;
@@ -296,8 +271,6 @@ const tip_title_px = overlay_layout.tip_title_px;
 const tip_body_px = overlay_layout.tip_body_px;
 const tip_line_h = overlay_layout.tip_line_h;
 const tip_max_lines = overlay_layout.tip_max_lines;
-const help_right_topics = overlay_texts.help_right_topics;
-const help_left_topics = overlay_texts.help_left_topics;
 const export_help_topics = overlay_texts.export_help_topics;
 const export_help_mark_size = overlay_layout.export_help_mark_size;
 const export_help_gap = overlay_layout.export_help_gap;
@@ -319,9 +292,15 @@ const slot_no_cap = overlay_layout.slot_no_cap;
 const slotRect = overlay_layout.slotRect;
 const wrapLineCount = overlay_layout.wrapLineCount;
 const timelineShown = overlay_layout.timelineShown;
+const timelineThin = overlay_layout.timelineThin;
 const toolbarKindOf = overlay_layout.toolbarKindOf;
 const PartLayer = overlay_layout.PartLayer;
 const DrawnPart = overlay_layout.DrawnPart;
+const DrawnShape = overlay_layout.DrawnShape;
+const DrawnText = overlay_layout.DrawnText;
+const ShapeKind = overlay_layout.ShapeKind;
+const SideSection = overlay_layout.SideSection;
+const PanelSide = overlay_layout.PanelSide;
 const toolbarIndexOf = toolbar_model.toolbarIndexOf;
 const toolbar_min_label_pad = overlay_layout.toolbar_min_label_pad;
 const toolbar_gap = overlay_layout.toolbar_gap;
@@ -346,16 +325,15 @@ const fps_btn_index = overlay_layout.fps_btn_index;
 const fps_popup_w = overlay_layout.fps_popup_w;
 const fps_popup_pad = overlay_layout.fps_popup_pad;
 const fps_item_h = overlay_layout.fps_item_h;
-const section_inset = overlay_layout.section_inset;
-const panel_w = overlay_layout.panel_w;
-const panel_pad = overlay_layout.panel_pad;
+const dropdown_item_h = overlay_layout.dropdown_item_h;
+const dropdown_pad = overlay_layout.dropdown_pad;
+const dropdown_max_rows = overlay_layout.dropdown_max_rows;
+const dropdown_gap = overlay_layout.dropdown_gap;
+const dropdown_min_w = overlay_layout.dropdown_min_w;
 const panel_label_h = overlay_layout.panel_label_h;
-const panel_btn_h = overlay_layout.panel_btn_h;
 const panel_slider_h = overlay_layout.panel_slider_h;
-const panel_row_h = overlay_layout.panel_row_h;
 const representation_modes = overlay_layout.representation_modes;
 const representation_labels = overlay_texts.representation_labels;
-const representation_icons = overlay_layout.representation_icons;
 const background_presets = overlay_layout.background_presets;
 const background_labels = overlay_texts.background_labels;
 const export_formats = overlay_layout.export_formats;
@@ -384,10 +362,32 @@ const export_footer_btn_w = overlay_layout.export_footer_btn_w;
 const export_ext_w = overlay_layout.export_ext_w;
 const export_choice_max_w = overlay_layout.export_choice_max_w;
 const export_result_warning_card_h = overlay_layout.export_result_warning_card_h;
+const export_fallback_card_h = overlay_layout.export_fallback_card_h;
+const export_fallback_accept_w = overlay_layout.export_fallback_accept_w;
 const export_modal_margin = overlay_layout.export_modal_margin;
 const exportModalMetrics = overlay_layout.exportModalMetrics;
 const exportCardMetrics = overlay_layout.exportCardMetrics;
 const export_hud_labels = overlay_texts.export_hud_labels;
+const scan_time_label = overlay_texts.scan_time_label;
+const rescan_time_label = overlay_texts.rescan_time_label;
+const time_axis_fallback_label = overlay_texts.time_axis_fallback_label;
+const right_panel_title = overlay_texts.right_panel_title;
+const left_panel_title = overlay_texts.left_panel_title;
+const compare_layout_title = overlay_texts.compare_layout_title;
+const compare_layout_labels = overlay_texts.compare_layout_labels;
+const left_offset_title = overlay_texts.left_offset_title;
+const left_compare_title = overlay_texts.left_compare_title;
+const color_scale_title = overlay_texts.color_scale_title;
+const color_scale_labels = overlay_texts.color_scale_labels;
+const apply_common_scalar_label = overlay_texts.apply_common_scalar_label;
+const auto_space_label = overlay_texts.auto_space_label;
+const reset_offsets_label = overlay_texts.reset_offsets_label;
+const offset_nudge_labels = overlay_texts.offset_nudge_labels;
+const layer_stats_format = overlay_texts.layer_stats_format;
+const layer_stats_unread = overlay_texts.layer_stats_unread;
+const right_section_titles = overlay_texts.right_section_titles;
+const right_layer_labels = overlay_texts.right_layer_labels;
+const compare_hud_label = overlay_texts.compare_hud_label;
 pub const ExportModalDensity = overlay_layout.ExportModalDensity;
 pub const exportModalDensity = overlay_layout.exportModalDensity;
 pub const ExportCustomPart = overlay_layout.ExportCustomPart;
@@ -395,6 +395,9 @@ const compare_hud_w = overlay_layout.compare_hud_w;
 const compare_hud_row_h = overlay_layout.compare_hud_row_h;
 const export_compare_hud_row_h = overlay_layout.export_compare_hud_row_h;
 const max_compare_hud_rows = overlay_layout.max_compare_hud_rows;
+const compare_hud_header_h = overlay_layout.compare_hud_header_h;
+const compareHudHeaderRect = overlay_layout.compareHudHeaderRect;
+const compareHudRowRect = overlay_layout.compareHudRowRect;
 const export_pick_w = overlay_layout.export_pick_w;
 const banner_pad = overlay_layout.banner_pad;
 const banner_title_h = overlay_layout.banner_title_h;
@@ -458,6 +461,9 @@ pub const StudioOverlay = struct {
     /// Display Settings and variable cards).
     layer_panel_open: bool = false,
     layer_scroll: usize = 0,
+    /// The comparison summary card is folded to its heading (`012` FR-011).
+    /// Kept until the app closes; the export HUD card is never folded.
+    compare_hud_collapsed: bool = false,
 
     /// Export modal phase. `export_modal_open` is true exactly in `.configuring`.
     export_phase: ExportModalPhase = .closed,
@@ -472,6 +478,8 @@ pub const StudioOverlay = struct {
     /// Vector SVG over-limit warning of the completion modal (`data-model.md`
     /// 2.4); empty when none.
     export_result_warning: std.ArrayList(u8) = .empty,
+    /// What the `confirm_fallback` modal shows (`showExportFallbackPrompt`).
+    export_fallback: ?FallbackPrompt = null,
 
     hover_pos: ?[2]f32 = null,
     hover_id: WidgetId = .{},
@@ -480,13 +488,28 @@ pub const StudioOverlay = struct {
     dragging_timeline: bool = false,
     dragging_point_size: bool = false,
     dragging_line_width: bool = false,
+    /// The right panel's opacity slider is dragged, for the layer `drag_layer_id` (`013` FR-010).
+    dragging_opacity: bool = false,
+    drag_layer_id: u32 = 0,
     /// Box of the slider being dragged (logical, set at the press; T070).
     drag_box: ?Rect = null,
+    /// The divider of the side-by-side panes being dragged: the left column (`013` FR-030).
+    dragging_pane_divider: ?u8 = null,
+    /// The last press on a pane divider, for the double click that gives the
+    /// equal split back: the divider and `event_time_ns` then.
+    pane_divider_press: ?struct { divider: u8, time_ns: i96 } = null,
+    /// Time of the pointer event being handled (`setEventTime`); only the
+    /// double click on a pane divider reads it.
+    event_time_ns: i96 = 0,
 
-    display_panel_open: bool = false,
-    variables_panel_open: bool = false,
+    /// First row shown by the dropdown lists (`013` research 3): 「変数」 and the time variable.
     scalar_scroll: usize = 0,
     time_scroll: usize = 0,
+    /// Button of the open dropdown, logical (`openDropdownAt`); followed while
+    /// the button is drawn (`dropdownAnchor`).
+    dropdown_anchor: Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
+    /// `tooltip.hover` comes from the part under the pointer, not a 「?」 (`013` FR-017).
+    hover_tip_from_part: bool = false,
 
     /// Export Settings & Destination Folder modal (`FR-007`..`FR-009`).
     export_modal_open: bool = false,
@@ -519,6 +542,14 @@ pub const StudioOverlay = struct {
     /// GUI-only view switches (`ShellView`); read with `shellView()`.
     shell_view: ShellView = .{},
     panel_scroll: PanelScroll = .{},
+    /// Sections folded by their ∨ (`013` FR-028): kept until the app closes,
+    /// not written to the preferences.
+    section_folded: std.EnumArray(SideSection, bool) = .initFill(false),
+    /// The preferences modal (`013` FR-014・FR-015): its category and how
+    /// far its items are scrolled (logical px). Not saved.
+    preferences_open: bool = false,
+    prefs_category: PrefsCategory = .general,
+    prefs_scroll: f32 = 0.0,
     menu_state: MenuState = .{},
     transient: Transient = .none,
     tooltip: TooltipState = .{},
@@ -532,6 +563,11 @@ pub const StudioOverlay = struct {
     /// Tests only (T060): when set, each build lists its pressable parts in `drawn_parts`.
     record_parts: bool = false,
     drawn_parts: std.ArrayList(DrawnPart) = .empty,
+    /// Tests only (`013` T037): with `record_parts`, each build lists its button,
+    /// segment and section shapes.
+    drawn_shapes: std.ArrayList(DrawnShape) = .empty,
+    /// Tests only (`013` T032): with `record_parts`, each build lists its texts.
+    drawn_texts: std.ArrayList(DrawnText) = .empty,
     /// Layer of the parts being drawn (`DrawnPart.layer`).
     part_layer: PartLayer = .shell,
     /// Segments of the last vertex build; `drawSegments` returns them.
@@ -586,6 +622,8 @@ pub const StudioOverlay = struct {
         self.export_result_warning.deinit(self.gpa);
         self.draw_segments.deinit(self.gpa);
         self.drawn_parts.deinit(self.gpa);
+        self.drawn_shapes.deinit(self.gpa);
+        self.drawn_texts.deinit(self.gpa);
         if (self.export_state_path) |p| {
             self.gpa.free(p);
             self.export_state_path = null;
@@ -654,6 +692,7 @@ pub const StudioOverlay = struct {
         self.dragging_timeline = false;
         self.dragging_point_size = false;
         self.dragging_line_width = false;
+        self.dragging_opacity = false;
         self.dragging_export = .none;
         self.dragging_picker_scroll = false;
         self.pressed_id = .{};
@@ -721,17 +760,20 @@ pub const StudioOverlay = struct {
     }
 
     /// Closes the open `Transient` (`data-model.md` 6.2) and keeps the
-    /// legacy flags in step (`transientExclusiveInv`). Closing the settings
-    /// card takes its `child_tip` and the hover tip at once (`hoverOwnerInv`).
+    /// legacy flags in step (`transientExclusiveInv`).
     fn closeTransient(self: *StudioOverlay) void {
-        if (self.transient == .settings_card) {
-            self.tooltip.child_tip = null;
-            self.tooltip.hover = null;
-        }
         self.menu_state = .{};
         self.fps_popup_open = false;
         self.tooltip.pinned = null;
         self.transient = .none;
+    }
+
+    /// The panels or a section of them fold or open (`013` FR-029, T044
+    /// `CmdPanels`): every transient closes, the hover tip too, since the
+    /// parts they hang from move.
+    fn closeForPanels(self: *StudioOverlay) void {
+        self.closeTransient();
+        self.tooltip.hover = null;
     }
 
     /// Opens `t`, closing the one open before (FR-028).
@@ -746,11 +788,19 @@ pub const StudioOverlay = struct {
     }
 
     /// A modal opens or export starts: no `Transient`, no tip of the parent
-    /// it covers, no hover tip (`modalExclusivityInv`, `hoverOwnerInv`).
+    /// it covers, no hover tip (`modalExclusivityInv`, `hoverOwnerInv`), and no
+    /// drag under it (`013` T044: every modal, the preferences too).
     fn clearForModal(self: *StudioOverlay) void {
         self.closeTransient();
         self.tooltip.child_tip = null;
         self.tooltip.hover = null;
+        self.dragging_slice = false;
+        self.dragging_timeline = false;
+        self.dragging_point_size = false;
+        self.dragging_line_width = false;
+        self.dragging_opacity = false;
+        self.dragging_pane_divider = null;
+        self.pane_divider_press = null;
     }
 
     /// True while the layer panel is toggled on (［レイヤー (N)］).
@@ -836,6 +886,7 @@ pub const StudioOverlay = struct {
         self.dragging_timeline = false;
         self.dragging_point_size = false;
         self.dragging_line_width = false;
+        self.dragging_opacity = false;
         self.dragging_export = .none;
         self.pressed_id = .{};
         self.markExportChanged();
@@ -854,6 +905,186 @@ pub const StudioOverlay = struct {
         if (self.export_phase == .configuring) self.export_phase = .closed;
         self.dragging_export = .none;
         self.pressed_id = .{};
+    }
+
+    /// Tests only (`013` T032): what the fit tests open over a screen with data.
+    pub const FitScene = enum { panels, prefs_general, prefs_display, prefs_playback, prefs_shortcuts, dropdown_scalar, dropdown_time_axis };
+
+    /// Tests only (`013` T032): opens `scene` over the screen of `state` as a
+    /// user would (a list by a press at its button's center) and, with
+    /// `to_end`, scrolls the panels, the preferences items or the list to
+    /// the end. Returns false when `scene` does not open. `state` has data
+    /// (`has_dataset`, one layer or more) and its size is logical × scale;
+    /// the panels stay as they are (open by default). The time variable list
+    /// needs the playback bar (two steps or more, or its thin form), the
+    /// 「変数」 list the section 「選択中のレイヤー設定」 unfolded.
+    pub fn openFitScene(self: *StudioOverlay, scene: FitScene, state: UiSnapshotState, to_end: bool) !bool {
+        const scale = stateScale(state);
+        switch (scene) {
+            .panels => if (to_end) {
+                // Clamped to the end when drawn.
+                self.panel_scroll.left_offset = 1.0e6;
+                self.panel_scroll.right_offset = 1.0e6;
+            },
+            .prefs_general, .prefs_display, .prefs_playback, .prefs_shortcuts => {
+                const cat: PrefsCategory = switch (scene) {
+                    .prefs_general => .general,
+                    .prefs_display => .display,
+                    .prefs_playback => .playback,
+                    else => .shortcuts,
+                };
+                self.openPreferences(cat);
+                if (!self.preferences_open or self.prefs_category != cat) return false;
+                const layout = self.computeLayout(state);
+                if (to_end) self.prefs_scroll = prefsMaxScroll(prefsGeoFor(layout.screen_w, layout.screen_h), cat);
+            },
+            .dropdown_scalar, .dropdown_time_axis => {
+                const kind: DropdownKind = if (scene == .dropdown_scalar) .scalar else .time_axis;
+                _ = try self.buildVertices(state);
+                const r = self.uiControlRect(state, .{ .dropdown = kind }) orelse return false;
+                const cx = (r.x + r.w * 0.5) * scale;
+                const cy = (r.y + r.h * 0.5) * scale;
+                _ = self.handlePointerDown(cx, cy, state);
+                _ = self.handlePointerUp(cx, cy, state);
+                if (self.openDropdownKind() != kind) return false;
+                if (to_end) self.dropdownScrollPtr(kind).* = dropdownRowCount(state, kind) - dropdownShownRows(state, kind);
+            },
+        }
+        return true;
+    }
+
+    /// True while the preferences modal is shown (`013` FR-014): the host
+    /// takes no menu or shortcut key then, as under the other modals.
+    pub fn isPreferencesOpen(self: *const StudioOverlay) bool {
+        return self.preferences_open;
+    }
+
+    /// Opens the preferences modal at `cat` (`013` FR-014): like the other
+    /// modals, no `Transient`, no tip and no drag under it (`clearForModal`).
+    /// The category opened last is not kept (`research.md` 5).
+    fn openPreferences(self: *StudioOverlay, cat: PrefsCategory) void {
+        self.clearForModal();
+        self.preferences_open = true;
+        self.prefs_category = cat;
+        self.prefs_scroll = 0.0;
+        self.pressed_id = .{};
+    }
+
+    /// Closes the preferences modal with its tip; the values stay.
+    fn closePreferences(self: *StudioOverlay) void {
+        if (self.preferences_open) {
+            self.tooltip.child_tip = null;
+            self.tooltip.hover = null;
+        }
+        self.preferences_open = false;
+        self.pressed_id = .{};
+    }
+
+    /// The state a switch of the preferences shows: the menu item's mark, or
+    /// the loop of the playback bar (`013` FR-015).
+    fn prefsSwitchOn(self: *const StudioOverlay, sw: PrefsSwitch, state: UiSnapshotState) bool {
+        return switch (sw) {
+            .gizmo => self.menuItemOn(.toggle_gizmo, state),
+            .colorbar => self.menuItemOn(.toggle_colorbar, state),
+            .grid_floor => self.menuItemOn(.toggle_grid_floor, state),
+            .bounds_box => self.menuItemOn(.toggle_bounds_box, state),
+            .compare_hud => self.menuItemOn(.toggle_compare_hud, state),
+            .loop => state.loop_enabled,
+        };
+    }
+
+    fn prefsSwitchOff(sw: PrefsSwitch, state: UiSnapshotState) bool {
+        return sw == .compare_hud and !compareHudAvailable(state);
+    }
+
+    /// A switch of the preferences pressed: what its menu item or the
+    /// playback bar's loop button does.
+    fn prefsSwitchPressed(self: *StudioOverlay, sw: PrefsSwitch, state: UiSnapshotState) UiAction {
+        if (prefsSwitchOff(sw, state)) return .none;
+        return switch (sw) {
+            .gizmo => self.runCommand(.toggle_gizmo),
+            .colorbar => self.runCommand(.toggle_colorbar),
+            .grid_floor => self.runCommand(.toggle_grid_floor),
+            .bounds_box => self.runCommand(.toggle_bounds_box),
+            .compare_hud => self.runCommand(.toggle_compare_hud),
+            .loop => .toggle_loop,
+        };
+    }
+
+    /// How far the items are scrolled now: `prefs_scroll` kept inside what
+    /// the column of `g` scrolls (the window may have changed).
+    fn prefsScroll(self: *const StudioOverlay, g: PrefsGeo) f32 {
+        return std.math.clamp(self.prefs_scroll, 0.0, prefsMaxScroll(g, self.prefs_category));
+    }
+
+    /// A part of the items column of the preferences.
+    const PrefsHit = struct { id: WidgetId, rect: Rect, disabled: bool = false };
+    const prefs_max_parts = 16;
+
+    /// A row of the items column is drawn and hit while some of it is in the column.
+    fn prefsRowShown(r: Rect, items: Rect) bool {
+        return r.y < items.y + items.h and r.y + r.h > items.y;
+    }
+
+    /// The parts of the items column shown now, top to bottom.
+    fn prefsParts(self: *const StudioOverlay, g: PrefsGeo, state: UiSnapshotState, out: *[prefs_max_parts]PrefsHit) []const PrefsHit {
+        const cat = self.prefs_category;
+        const scroll = self.prefsScroll(g);
+        var n: usize = 0;
+        for (prefsRows(cat), 0..) |row, i| {
+            const r = prefsRowRect(g, cat, i, scroll);
+            if (!prefsRowShown(r, g.items)) continue;
+            switch (row) {
+                .theme => for (0..theme_choice_modes.len) |k| {
+                    out[n] = .{ .id = WidgetId.at(.theme_choice, k), .rect = prefsChoiceRect(r, k, theme_choice_modes.len, false) };
+                    n += 1;
+                },
+                .background => {
+                    for (0..background_presets.len) |k| {
+                        out[n] = .{ .id = WidgetId.at(.bg_preset, k), .rect = prefsChoiceRect(r, k, background_presets.len, true) };
+                        n += 1;
+                    }
+                    const last = prefsChoiceRect(r, background_presets.len - 1, background_presets.len, true);
+                    out[n] = .{ .id = WidgetId.at(.help, @intFromEnum(help_texts.HelpTopic.background_theme)), .rect = helpAfter(last) };
+                    n += 1;
+                },
+                .fps => for (0..fps_popup_presets.len) |k| {
+                    out[n] = .{ .id = WidgetId.at(.prefs_fps, k), .rect = prefsChoiceRect(r, k, fps_popup_presets.len, false) };
+                    n += 1;
+                },
+                .toggle => |sw| {
+                    out[n] = .{ .id = WidgetId.at(.prefs_switch, @intFromEnum(sw)), .rect = prefsSwitchRect(r), .disabled = prefsSwitchOff(sw, state) };
+                    n += 1;
+                },
+                .heading, .shortcut => {},
+            }
+        }
+        return out[0..n];
+    }
+
+    /// The part of the items column with `id`, when shown.
+    fn prefsPartRect(self: *const StudioOverlay, g: PrefsGeo, state: UiSnapshotState, id: WidgetId) ?Rect {
+        var buf: [prefs_max_parts]PrefsHit = undefined;
+        for (self.prefsParts(g, state, &buf)) |p| {
+            if (p.id.eql(id)) return p.rect;
+        }
+        return null;
+    }
+
+    fn hitTestPrefs(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, x: f32, y: f32) WidgetId {
+        const g = prefsGeoFor(layout.screen_w, layout.screen_h);
+        if (!g.card.contains(x, y)) return .{};
+        if (g.close.contains(x, y)) return .{ .kind = .modal_close_x };
+        for (g.categories, 0..) |r, k| {
+            if (r.contains(x, y)) return WidgetId.at(.prefs_category, k);
+        }
+        if (g.items.contains(x, y)) {
+            var buf: [prefs_max_parts]PrefsHit = undefined;
+            for (self.prefsParts(g, state, &buf)) |p| {
+                if (p.rect.contains(x, y)) return p.id;
+            }
+        }
+        return .{ .kind = .modal_body };
     }
 
     /// True while the Export Settings modal (`.configuring`) is shown.
@@ -879,6 +1110,7 @@ pub const StudioOverlay = struct {
         self.dragging_timeline = false;
         self.dragging_point_size = false;
         self.dragging_line_width = false;
+        self.dragging_opacity = false;
         self.dragging_export = .none;
         self.dragging_picker_scroll = false;
         self.pressed_id = .{};
@@ -971,10 +1203,13 @@ pub const StudioOverlay = struct {
     /// Card of the result modals: `layout.export_result_card`, or 248 high
     /// (centered the same way) while the completion modal shows the warning
     /// (`contracts/export-modal.md` 4.1). Hit tests and drawing both use this.
-    fn exportResultCard(self: *const StudioOverlay, layout: Layout) Rect {
+    pub fn exportResultCard(self: *const StudioOverlay, layout: Layout) Rect {
         const c = layout.export_result_card;
-        if (self.export_phase != .completed or self.export_result_warning.items.len == 0) return c;
-        const h = export_result_warning_card_h;
+        const h = switch (self.export_phase) {
+            .completed => if (self.export_result_warning.items.len == 0) return c else export_result_warning_card_h,
+            .confirm_fallback => export_fallback_card_h,
+            .closed, .configuring, .exporting_progress, .failed => return c,
+        };
         return .{ .x = c.x, .y = @max(export_modal_margin, (layout.screen_h - h) * 0.5), .w = c.w, .h = h };
     }
 
@@ -1020,16 +1255,27 @@ pub const StudioOverlay = struct {
         try self.export_result_text.appendSlice(self.gpa, reason);
     }
 
+    /// Asks whether to write a PNG sequence instead of the video (`012`
+    /// FR-002, FR-004): from the settings or the progress card to
+    /// `confirm_fallback`, closing menus, popups and tips like any modal.
+    pub fn showExportFallbackPrompt(self: *StudioOverlay, prompt: FallbackPrompt) void {
+        self.beginExportProgress();
+        self.export_phase = .confirm_fallback;
+        self.export_fallback = prompt;
+        self.markExportChanged();
+    }
+
     /// ［OK］ / ［閉じる］ / `×` / outside click / Escape on the result modals:
     /// `completed` -> `closed`, `failed` -> `configuring` (settings kept for a
-    /// retry). Does nothing in other phases (the progress card cannot be dismissed).
+    /// retry), `confirm_fallback` (［やめる］) -> `configuring` (settings kept).
+    /// Does nothing in other phases (the progress card cannot be dismissed).
     pub fn dismissExportResult(self: *StudioOverlay) void {
         switch (self.export_phase) {
             .completed => {
                 self.export_phase = .closed;
                 self.markExportChanged();
             },
-            .failed => {
+            .failed, .confirm_fallback => {
                 self.export_phase = .configuring;
                 self.export_modal_open = true;
                 self.export_text_focus = .none;
@@ -1043,7 +1289,7 @@ pub const StudioOverlay = struct {
     /// The progress card or a result modal is on screen (blocks all other UI).
     fn exportResultShown(self: *const StudioOverlay) bool {
         return switch (self.export_phase) {
-            .exporting_progress, .completed, .failed => true,
+            .exporting_progress, .completed, .failed, .confirm_fallback => true,
             .closed, .configuring => false,
         };
     }
@@ -1441,12 +1687,12 @@ pub const StudioOverlay = struct {
             return true;
         }
         switch (self.export_phase) {
-            .completed, .failed => {
+            .completed, .failed, .confirm_fallback => {
                 self.dismissExportResult();
                 return true;
             },
             .exporting_progress => return false,
-            else => {},
+            .closed, .configuring => {},
         }
         if (self.tooltip.child_tip != null) {
             self.tooltip.child_tip = null;
@@ -1462,6 +1708,10 @@ pub const StudioOverlay = struct {
         }
         if (self.export_modal_open) {
             self.closeExportModal();
+            return true;
+        }
+        if (self.preferences_open) {
+            self.closePreferences();
             return true;
         }
         return false;
@@ -1494,6 +1744,8 @@ pub const StudioOverlay = struct {
         self.segment_first = 0;
         self.segment_clip = null;
         self.drawn_parts.clearRetainingCapacity();
+        self.drawn_shapes.clearRetainingCapacity();
+        self.drawn_texts.clearRetainingCapacity();
         self.part_layer = .shell;
         self.tok = design_tokens.forTheme(state.display.theme);
         self.frame_scale = stateScale(state);
@@ -1501,9 +1753,9 @@ pub const StudioOverlay = struct {
 
     /// The guide without data is shown (not under a modal or an open card).
     fn welcomeShown(self: *const StudioOverlay, state: UiSnapshotState) bool {
-        const panel_open = self.display_panel_open or self.variables_panel_open or self.layer_panel_open;
+        const panel_open = self.layer_panel_open;
         return !state.has_dataset and !self.file_picker_open and !self.export_modal_open and
-            !self.exportResultShown() and !panel_open;
+            !self.preferences_open and !self.exportResultShown() and !panel_open;
     }
 
     fn buildVerticesOnce(self: *StudioOverlay, state: UiSnapshotState) ![]const UiVertex {
@@ -1517,6 +1769,7 @@ pub const StudioOverlay = struct {
         try self.emitMenuBar(layout);
         if (self.leftGeo(state)) |geo| try self.emitLeftPanel(layout, state, geo);
         if (self.rightGeo(state)) |geo| try self.emitRightPanel(layout, state, geo);
+        try self.emitPanelBands(layout);
         try self.emitToolbar(layout, state);
         try self.emitStatusBar(layout, state);
         // 「方位ギズモを表示」 (FR-015); the export HUD has its own toggle.
@@ -1531,14 +1784,11 @@ pub const StudioOverlay = struct {
                 try self.emitCompareSummaryCard(layout, state);
             }
             if (layout.legend) |lg| try self.emitLegend(lg, state);
-            if (state.total_steps > 1) {
+            if (timelineThin(state)) {
+                try self.emitTimelineThin(layout, state);
+            } else if (timelineShown(state)) {
                 try self.emitTimelineBar(layout, state);
             }
-        }
-
-        // Today's Display Settings card, over the top of the left panel.
-        if (layout.leftShown() and self.display_panel_open) {
-            try self.emitDisplayCard(layout, state);
         }
 
         if (state.toast_text) |toast| {
@@ -1556,10 +1806,11 @@ pub const StudioOverlay = struct {
             try self.emitFpsPopup(layout, state);
         }
 
-        // The settings card and the help card are above the panels and the
-        // parts over the 3D view; a menu opened later replaces them (FR-028).
+        if (self.dropdownShown()) |kind| try self.emitDropdownList(layout, state, kind);
+
+        // The help card is above the panels and the parts over the 3D view;
+        // a menu opened later replaces it (FR-028).
         switch (self.transient) {
-            .settings_card => try self.emitSettingsCard(layout, state),
             .help_card => |which| try self.emitHelpCard(layout, which),
             else => {},
         }
@@ -1573,6 +1824,10 @@ pub const StudioOverlay = struct {
             try self.emitExportModal(layout, state);
         }
 
+        if (self.preferences_open) {
+            try self.emitPreferences(layout, state);
+        }
+
         // The folder picker opened from the export modal is drawn on top of it.
         if (self.file_picker_open) {
             try self.emitFilePickerModal(layout);
@@ -1584,10 +1839,13 @@ pub const StudioOverlay = struct {
             if (self.export_phase == .exporting_progress) self.export_progress_painted = true;
         }
 
-        // The one tip shown, above what holds its 「?」 (FR-021).
+        // The one tip shown, above what holds its 「?」 (FR-021), or under the
+        // part under the pointer (`013` FR-017).
         self.tip_rect = null;
         if (self.shownTip()) |topic| {
-            if (self.helpRect(layout, state, topic)) |q| try self.emitTooltip(layout, q, topic);
+            if (self.hoverTipPart()) |part| {
+                if (self.partRect(layout, state, part)) |r| try self.emitTooltipAt(layout, partTipPlacement, r, topic);
+            } else if (self.helpRect(layout, state, topic)) |q| try self.emitTooltip(layout, q, topic);
         }
         // The label of an icon-only toolbar button, when no 「?」 tip is shown.
         if (self.tip_rect == null) {
@@ -1628,6 +1886,7 @@ pub const StudioOverlay = struct {
         try self.emitMenuBar(layout);
         if (self.leftGeo(state)) |geo| try self.emitLeftPanel(layout, state, geo);
         if (self.rightGeo(state)) |geo| try self.emitRightPanel(layout, state, geo);
+        try self.emitPanelBands(layout);
         try self.emitToolbar(layout, state);
         try self.emitStatusBar(layout, state);
 
@@ -1793,8 +2052,9 @@ pub const StudioOverlay = struct {
         const caption = if (state.has_dataset and state.total_steps > 1) blk: {
             const total = state.total_steps;
             const cur = @min(state.step_index, total - 1) + 1;
-            const t_val = if (std.math.isFinite(state.step_time)) state.step_time else 0.0;
-            break :blk std.fmt.bufPrint(&buf, "{s}  [{d:0>3}/{d:0>3} t={d:.2}]", .{ label, cur, total, t_val }) catch label;
+            var t_buf: [40]u8 = undefined;
+            const t_str = stepTimeShown(&t_buf, state.step_time, state.step_time_float32, state.step_time_missing);
+            break :blk std.fmt.bufPrint(&buf, "{s}  [{d:0>3}/{d:0>3} t={s}]", .{ label, cur, total, t_str }) catch label;
         } else label;
 
         var trunc_buf: [192]u8 = undefined;
@@ -1828,7 +2088,7 @@ pub const StudioOverlay = struct {
         if (vis_len < 2) return;
 
         const t = self.tok;
-        const grid = layer_manager.computeComparisonPanes(hud.screen_w, hud.screen_h, vis_len);
+        const grid = layer_manager.computeComparisonPanesSplit(hud.screen_w, hud.screen_h, vis_len, state.comparison.pane_split);
         // 1px vertical & horizontal pane dividers across the split viewport.
         if (self.frame_scale == 1.0) {
             for (1..grid.cols) |ci| {
@@ -1847,7 +2107,7 @@ pub const StudioOverlay = struct {
             // dividers on that split, `hairlinePx` physical px wide.
             const phys_w: f32 = @floatFromInt(@max(state.width, 1));
             const phys_h: f32 = @floatFromInt(@max(state.height, 1));
-            const phys = layer_manager.computeComparisonPanes(phys_w, phys_h, vis_len);
+            const phys = layer_manager.computeComparisonPanesSplit(phys_w, phys_h, vis_len, state.comparison.pane_split);
             const line = ui_scale.hairlinePx(self.frame_scale);
             for (1..phys.cols) |ci| {
                 const x = phys.panes[ci].rect.x;
@@ -1919,6 +2179,7 @@ pub const StudioOverlay = struct {
             try self.emitTextVCenteredLeft(.{ .x = dot.x + 12.0, .y = row_r.y + 1.0, .w = head_w, .h = 16.0 }, 0.0, head_shown, 11, t.text_primary, true);
 
             var stat_buf: [128]u8 = undefined;
+            var stat_t_buf: [40]u8 = undefined;
             const stat_str = if (lv.stats.has_scalar)
                 (std.fmt.bufPrint(
                     &stat_buf,
@@ -1926,7 +2187,7 @@ pub const StudioOverlay = struct {
                     .{ lv.stats.scalar_min, lv.stats.scalar_max, lv.stats.scalar_mean },
                 ) catch "-")
             else
-                (std.fmt.bufPrint(&stat_buf, "頂点 {d}  t={d:.2}", .{ lv.stats.vertex_count, lv.stats.step_time }) catch "-");
+                (std.fmt.bufPrint(&stat_buf, "頂点 {d}  t={s}", .{ lv.stats.vertex_count, stepTimeShown(&stat_t_buf, lv.stats.step_time, lv.stats.step_time_float32, lv.stats.step_time_missing) }) catch "-");
             try self.emitTextVCenteredLeft(.{ .x = dot.x + 12.0, .y = row_r.y + 17.0, .w = head_w, .h = 15.0 }, 0.0, stat_str, 11, t.text_secondary, true);
             row_idx += 1;
         }
@@ -1967,7 +2228,7 @@ pub const StudioOverlay = struct {
     }
 
     fn isPointerOverUiLogical(self: *const StudioOverlay, x: f32, y: f32, state: UiSnapshotState) bool {
-        if (self.file_picker_open or self.export_modal_open or self.exportResultShown() or self.isDragging()) return true;
+        if (self.file_picker_open or self.export_modal_open or self.preferences_open or self.exportResultShown() or self.isDragging()) return true;
         if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
         return self.hitTest(self.computeLayout(state), state, x, y).kind != .none;
     }
@@ -1989,11 +2250,11 @@ pub const StudioOverlay = struct {
         // press closes the popup and must not start a camera drag.
         const popup_was_open = self.fpsPopupShown(state);
         const menu_was_open = self.menu_state.open != null;
-        const card_was_open = self.transient == .settings_card or self.transient == .help_card;
+        const card_was_open = self.transient == .help_card or self.dropdownShown() != null;
 
         const hit = self.hitTest(layout, state, x, y);
         self.hover_id = hit;
-        self.syncHoverTip();
+        self.syncHoverTip(state);
         self.pressed_id = if (hit.isInteractive()) hit else .{};
 
         const action = self.activate(hit, layout, state, x, y);
@@ -2004,7 +2265,7 @@ pub const StudioOverlay = struct {
         if (!after_hit.eql(hit)) {
             self.pressed_id = .{};
             self.hover_id = after_hit;
-            self.syncHoverTip();
+            self.syncHoverTip(state);
         }
 
         return .{
@@ -2032,7 +2293,7 @@ pub const StudioOverlay = struct {
             action = self.dragAction(layout, state, x);
         } else {
             self.hover_id = self.hitTest(layout, state, x, y);
-            self.syncHoverTip();
+            self.syncHoverTip(state);
             // An open menu follows the pointer to the next name.
             if (self.menu_state.open) |open| {
                 if (self.hover_id.kind == .menu_name) {
@@ -2061,14 +2322,17 @@ pub const StudioOverlay = struct {
         self.dragging_timeline = false;
         self.dragging_point_size = false;
         self.dragging_line_width = false;
+        self.dragging_opacity = false;
         self.dragging_export = .none;
         self.dragging_picker_scroll = false;
+        self.dragging_pane_divider = null;
         if (std.math.isFinite(x) and std.math.isFinite(y)) {
             self.hover_pos = .{ x, y };
             self.hover_id = self.hitTest(self.computeLayout(state), state, x, y);
-            self.syncHoverTip();
+            self.syncHoverTip(state);
         }
         return .{
+            .action = .none,
             .consumed = had_gesture,
             .visual_changed = !before.eql(self.visualState()),
         };
@@ -2086,10 +2350,30 @@ pub const StudioOverlay = struct {
         // content but block the camera behind them.
         if (self.exportResultShown()) return true;
         if (self.export_modal_open and !self.file_picker_open) return true;
+        // The preferences: the wheel scrolls the items column, never what is behind.
+        if (self.preferences_open) {
+            const g = prefsGeoFor(layout.screen_w, layout.screen_h);
+            if (finite_pos and g.items.contains(x, y) and std.math.isFinite(delta_steps) and delta_steps != 0.0) {
+                const max = prefsMaxScroll(g, self.prefs_category);
+                self.prefs_scroll = std.math.clamp(self.prefsScroll(g) - delta_steps * overlay_layout.prefs_scroll_step, 0.0, max);
+            }
+            return true;
+        }
 
         if (!self.file_picker_open) {
             // A panel scrolls its sections; elsewhere the wheel is the camera's.
             if (!finite_pos) return false;
+            // The open dropdown list scrolls its rows (`013` contracts 3).
+            if (self.dropdownShown()) |kind| {
+                if (self.dropdownListRect(layout, state, kind).contains(x, y)) {
+                    if (std.math.isFinite(delta_steps) and delta_steps != 0.0) {
+                        const total = dropdownRowCount(state, kind);
+                        const first = self.dropdownScrollPtr(kind);
+                        first.* = scrollBy(first.*, delta_steps, total, @min(total, dropdown_max_rows));
+                    }
+                    return true;
+                }
+            }
             if (self.leftGeo(state)) |geo| {
                 if (geo.panel.contains(x, y)) {
                     self.scrollLeft(geo, delta_steps);
@@ -2121,8 +2405,14 @@ pub const StudioOverlay = struct {
 
     fn isDragging(self: *const StudioOverlay) bool {
         return self.dragging_slice or self.dragging_timeline or
-            self.dragging_point_size or self.dragging_line_width or
-            self.dragging_export != .none or self.dragging_picker_scroll;
+            self.dragging_point_size or self.dragging_line_width or self.dragging_opacity or
+            self.dragging_export != .none or self.dragging_picker_scroll or self.dragging_pane_divider != null;
+    }
+
+    /// Time of the pointer event the host hands over next (`013` FR-030: the
+    /// double click on a pane divider).
+    pub fn setEventTime(self: *StudioOverlay, time_ns: i96) void {
+        self.event_time_ns = time_ns;
     }
 
     /// The FPS popup is drawn and hit-tested only above a visible timeline and
@@ -2140,14 +2430,13 @@ pub const StudioOverlay = struct {
             .picker_mode = self.picker_mode,
             .picker_generation = self.picker_generation,
             .scroll_offset = self.scroll_offset,
-            .display_panel_open = self.display_panel_open,
-            .variables_panel_open = self.variables_panel_open,
             .scalar_scroll = self.scalar_scroll,
             .time_scroll = self.time_scroll,
             .dragging_slice = self.dragging_slice,
             .dragging_timeline = self.dragging_timeline,
             .dragging_point_size = self.dragging_point_size,
             .dragging_line_width = self.dragging_line_width,
+            .dragging_opacity = self.dragging_opacity,
             .export_open = self.export_modal_open,
             .export_text_focus = self.export_text_focus,
             .export_size_edit_gen = self.export_size_edit_gen,
@@ -2168,6 +2457,10 @@ pub const StudioOverlay = struct {
             .shell_view = self.shell_view,
             .panel_scroll = self.panel_scroll,
             .tooltip = self.tooltip,
+            .section_folded = self.section_folded,
+            .preferences_open = self.preferences_open,
+            .prefs_category = self.prefs_category,
+            .prefs_scroll = self.prefs_scroll,
         };
     }
 
@@ -2188,6 +2481,7 @@ pub const StudioOverlay = struct {
             return self.hitTestPicker(layout.picker_card, x, y);
         }
         if (self.export_modal_open) return self.hitTestExport(layout.export_card, x, y);
+        if (self.preferences_open) return self.hitTestPrefs(layout, state, x, y);
 
         // The open menu, then the menu bar.
         if (self.menu_state.open) |open| {
@@ -2217,12 +2511,20 @@ pub const StudioOverlay = struct {
             }
         }
 
-        // The settings card or the help card.
+        // The open dropdown list (`013` contracts 3), above the panels and the cards.
+        if (self.dropdownShown()) |kind| {
+            const list = self.dropdownListRect(layout, state, kind);
+            if (list.contains(x, y)) {
+                const first = self.dropdownFirstRow(state, kind);
+                for (0..dropdownShownRows(state, kind)) |i| {
+                    if (dropdownItemRect(list, i).contains(x, y)) return WidgetId.at(.dropdown_item, first + i);
+                }
+                return .{ .kind = .dropdown_list };
+            }
+        }
+
+        // The help card.
         switch (self.transient) {
-            .settings_card => {
-                const g = settingsGeoFor(layout.toolbar, layout.screen_w);
-                if (g.card.contains(x, y)) return hitTestSettingsCard(g, x, y);
-            },
             .help_card => |which| {
                 const g = helpGeoFor(layout.screen_w, layout.screen_h, which);
                 if (g.card.contains(x, y)) return if (g.close.contains(x, y)) .{ .kind = .card_close } else .{ .kind = .card };
@@ -2263,11 +2565,6 @@ pub const StudioOverlay = struct {
             }
         }
 
-        // 3. Today's Display Settings card over the left panel, then the
-        // 「?」 of the panels and the playback bar, then the left panel.
-        if (layout.leftShown() and self.display_panel_open and layout.display_section.contains(x, y)) {
-            return hitTestDisplayCard(layout.display_section, x, y);
-        }
         if (self.hitTestHelp(layout, state, x, y)) |id| return id;
         if (self.leftGeo(state)) |geo| {
             if (hitTestLeft(geo, state, x, y)) |id| return id;
@@ -2275,6 +2572,7 @@ pub const StudioOverlay = struct {
         if (self.rightGeo(state)) |geo| {
             if (hitTestRight(geo, state, x, y)) |id| return id;
         }
+        if (hitTestBands(layout.shell, x, y)) |id| return id;
 
         // 4. Toast (drawn above the timeline); the layer-removal toast is the Undo button.
         if (state.toast_text) |toast| {
@@ -2284,14 +2582,31 @@ pub const StudioOverlay = struct {
         }
 
         if (state.has_dataset) {
-            if (state.total_steps > 1 and layout.timeline_bar.contains(x, y)) {
+            if (timelineShown(state) and layout.timeline_bar.contains(x, y)) {
+                // 013 T028: the time variable dropdown; the thin bar has it only.
+                if (timelineDropdownRect(layout.timeline_bar, state).contains(x, y)) return WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.time_axis));
+                if (timelineThin(state)) return .{ .kind = .card };
                 for (0..5) |idx| {
                     if (timelineBtnRect(layout.timeline_bar, idx).contains(x, y)) return WidgetId.at(.timeline_btn, idx);
                 }
                 if (grow(timelineScrubRect(layout.timeline_bar), 8.0, 10.0).contains(x, y)) return .{ .kind = .timeline_scrub };
                 return .{ .kind = .card };
             }
-            if (compareHudShown(state) and layout.compare_card.contains(x, y)) return .{ .kind = .card };
+            if (compareHudShown(state) and layout.compare_card.contains(x, y)) {
+                const card = layout.compare_card;
+                if (compareHudHeaderRect(card).contains(x, y)) return .{ .kind = .compare_hud_header };
+                for (0..@min(layout.compare_rows, visibleLayerRowCount(state))) |i| {
+                    if (compareHudRowRect(card, i).contains(x, y)) return WidgetId.at(.compare_hud_row, i);
+                }
+                return .{ .kind = .card };
+            }
+            var labels: [layer_manager.ComparisonPaneGrid.max_panes]?Rect = undefined;
+            const n = self.paneLabelRects(layout, state, &labels);
+            for (labels[0..n], 0..) |maybe_badge, i| {
+                const badge = maybe_badge orelse continue;
+                if (badge.contains(x, y)) return WidgetId.at(.pane_label, i);
+            }
+            if (self.paneDividerAt(layout, state, x, y)) |d| return WidgetId.at(.pane_divider, d);
         } else if (self.welcomeShown(state) and layout.welcome.contains(x, y)) {
             return .{ .kind = .card };
         }
@@ -2390,6 +2705,9 @@ pub const StudioOverlay = struct {
         if (self.export_phase == .completed and exportResultOkRect(card).contains(x, y)) {
             return .{ .kind = .export_result_ok };
         }
+        if (self.export_phase == .confirm_fallback and exportFallbackAcceptRect(card).contains(x, y)) {
+            return .{ .kind = .export_fallback_accept };
+        }
         return .{ .kind = .modal_body };
     }
 
@@ -2472,11 +2790,21 @@ pub const StudioOverlay = struct {
             }
         }
 
-        // Settings card, help card, a pinned tip: a press outside closes it
-        // (and its tip); on the empty 3D view nothing else, on a part that
-        // part then works. A press inside the settings card takes only its tip.
+        // Dropdown: a press outside the list and its button closes it; on the
+        // empty 3D view nothing else, on another part that part then works.
+        if (self.openDropdownKind()) |kind| {
+            const keeps = hit.kind == .dropdown_item or hit.kind == .dropdown_list or
+                (hit.kind == .dropdown_button and hit.index == @intFromEnum(kind));
+            if (!keeps) {
+                self.closeTransient();
+                if (hit.kind == .none) return .none;
+            }
+        }
+
+        // Help card, a pinned tip: a press outside closes it; on the empty
+        // 3D view nothing else, on a part that part then works.
         switch (self.transient) {
-            .settings_card, .help_card, .tooltip_pinned => {
+            .help_card, .tooltip_pinned => {
                 const inside = if (self.transient == .tooltip_pinned)
                     hit.kind == .tooltip or (hit.kind == .help and self.tooltip.pinned != null and hit.index == @intFromEnum(self.tooltip.pinned.?))
                 else if (self.transientCardRect(layout)) |card| card.contains(x, y) else false;
@@ -2493,7 +2821,7 @@ pub const StudioOverlay = struct {
         // In a modal (picker, export settings), a press on a part or a field
         // takes only the tip; on the scrim the first press takes the tip,
         // the next one closes the modal (UI-008).
-        if ((self.file_picker_open or self.export_modal_open) and hit.kind != .tooltip) {
+        if ((self.file_picker_open or self.export_modal_open or self.preferences_open) and hit.kind != .tooltip) {
             if (self.tooltip.child_tip != null) {
                 self.tooltip.child_tip = null;
                 if (hit.kind == .none) return .none;
@@ -2508,9 +2836,53 @@ pub const StudioOverlay = struct {
                 return .none;
             },
             .card, .modal_body, .fps_popup => return .none,
-            .section_toggle => {
-                self.panel_scroll.left_sections[hit.index] = !self.panel_scroll.left_sections[hit.index];
+            .prefs_category => {
+                const cat: PrefsCategory = @enumFromInt(@min(hit.index, std.enums.values(PrefsCategory).len - 1));
+                // Another category starts at its top, without the tip of the one before.
+                self.prefs_category = cat;
+                self.prefs_scroll = 0.0;
+                self.tooltip.child_tip = null;
+                return .{ .prefs_select_category = cat };
+            },
+            .prefs_switch => return self.prefsSwitchPressed(@enumFromInt(@min(hit.index, std.enums.values(PrefsSwitch).len - 1)), state),
+            .prefs_fps => return .{ .set_fps = fps_popup_presets[@min(hit.index, fps_popup_presets.len - 1)] },
+            .panel_fold, .panel_band => {
+                // The same state as the 「左のパネル」「右のパネル」 items (`013` FR-029).
+                _ = self.runCommand(if (hit.index == @intFromEnum(PanelSide.left)) .toggle_left_panel else .toggle_right_panel);
                 return .none;
+            },
+            .section_fold => {
+                const section: SideSection = @enumFromInt(hit.index);
+                self.closeForPanels();
+                self.section_folded.set(section, !self.section_folded.get(section));
+                return .none;
+            },
+            .dropdown_list => return .none,
+            .colormap_area => return .none,
+            .layer_opacity_slider => {
+                const id = layerIdAt(state, hit.index) orelse return .none;
+                self.dragging_opacity = true;
+                self.drag_layer_id = id;
+                self.drag_box = self.sliderBoxAt(state, hit);
+                return self.dragAction(layout, state, x);
+            },
+            .dropdown_button => {
+                // Opens / closes the list; a row chooses (`013` contracts 3).
+                const kind: DropdownKind = @enumFromInt(@min(hit.index, std.enums.values(DropdownKind).len - 1));
+                if (self.openDropdownKind()) |open| {
+                    if (open == kind) {
+                        self.closeTransient();
+                        return .none;
+                    }
+                }
+                const anchor = self.dropdownButtonRect(layout, state, kind) orelse return .none;
+                self.openDropdownAt(kind, anchor, state);
+                return .{ .open_dropdown = kind };
+            },
+            .dropdown_item => {
+                const kind = self.openDropdownKind() orelse return .none;
+                self.closeTransient();
+                return dropdownRowAction(state, kind, hit.index);
             },
             .menu_name => {
                 const m = menu_model.all_menus[hit.index];
@@ -2645,7 +3017,7 @@ pub const StudioOverlay = struct {
             .slice_toggle => return .toggle_slice,
             .slice_track => {
                 self.dragging_slice = true;
-                self.drag_box = self.sliderBoxAt(state, hit, x, y);
+                self.drag_box = self.sliderBoxAt(state, hit);
                 return self.dragAction(layout, state, x);
             },
             .timeline_btn => return switch (hit.index) {
@@ -2663,11 +3035,10 @@ pub const StudioOverlay = struct {
                 self.dragging_timeline = true;
                 return self.dragAction(layout, state, x);
             },
-            .repr => return .{ .set_representation = representation_modes[hit.index] },
             .bg_preset => return .{ .set_background_preset = background_presets[hit.index] },
             .point_slider => {
                 self.dragging_point_size = true;
-                self.drag_box = self.sliderBoxAt(state, hit, x, y);
+                self.drag_box = self.sliderBoxAt(state, hit);
                 return self.dragAction(layout, state, x);
             },
             .line_slider => {
@@ -2677,13 +3048,10 @@ pub const StudioOverlay = struct {
                     return .none;
                 }
                 self.dragging_line_width = true;
-                self.drag_box = self.sliderBoxAt(state, hit, x, y);
+                self.drag_box = self.sliderBoxAt(state, hit);
                 return self.dragAction(layout, state, x);
             },
             .theme_choice => return .{ .set_theme = if (hit.index == 0) .dark else .light },
-            .scalar_row => return .{ .set_active_scalar = if (hit.index == 0) null else @as(usize, hit.index) - 1 },
-            .time_row => return .{ .set_time_axis = hit.index },
-            .scan_btn => return .scan_time_sources,
             // Another tab picks its first format; the tab shown now changes nothing
             // (`data-model.md` 9).
             .export_tab => {
@@ -2809,6 +3177,12 @@ pub const StudioOverlay = struct {
                 self.dismissExportResult();
                 return .none;
             },
+            .export_fallback_accept => {
+                // Like ［書き出し］: the progress card is up when the host gets it.
+                if (self.export_phase != .confirm_fallback) return .none;
+                self.beginExportProgress();
+                return .export_fallback_accept;
+            },
             .layer_row => {
                 if (layerIdAt(state, hit.index)) |id| return .{ .layer_set_active = id };
                 return .none;
@@ -2849,7 +3223,7 @@ pub const StudioOverlay = struct {
                 return .none;
             },
             .layer_tint_swatch => {
-                const n = layer_manager.studio_tint_palette.len;
+                const n = layer_manager.studio_swatch_palette.len;
                 if (layerIdAt(state, hit.index / n)) |id| {
                     return .{ .layer_set_tint = .{ .id = id, .palette_index = @intCast(hit.index % n) } };
                 }
@@ -2869,8 +3243,36 @@ pub const StudioOverlay = struct {
                 return .none;
             },
             .toast_undo => return .undo_layer_change,
+            .compare_hud_header => {
+                self.compare_hud_collapsed = !self.compare_hud_collapsed;
+                return .toggle_compare_hud_collapsed;
+            },
+            // A row of the card and a pane label are the n-th visible layer.
+            .compare_hud_row, .pane_label => {
+                if (visibleLayerIdAt(state, hit.index)) |id| return .{ .layer_set_active = id };
+                return .none;
+            },
+            // `013` FR-030: a press starts the drag; a second press on the same
+            // divider within `pane_divider_double_ns` gives the equal split back.
+            .pane_divider => {
+                const d: u8 = @intCast(hit.index);
+                const now = self.event_time_ns;
+                if (self.pane_divider_press) |prev| {
+                    if (prev.divider == d and now - prev.time_ns <= pane_divider_double_ns) {
+                        self.pane_divider_press = null;
+                        self.pressed_id = .{};
+                        return .{ .set_pane_split = .{} };
+                    }
+                }
+                self.pane_divider_press = .{ .divider = d, .time_ns = now };
+                self.dragging_pane_divider = d;
+                return .none;
+            },
         }
     }
+
+    /// Longest time between the two presses of a double click on a pane divider.
+    const pane_divider_double_ns: i96 = 500 * std.time.ns_per_ms;
 
     /// Closes the folder / file picker if open, otherwise the export modal.
     fn closeTopModal(self: *StudioOverlay) void {
@@ -2880,6 +3282,8 @@ pub const StudioOverlay = struct {
             self.closeFilePicker();
         } else if (self.export_modal_open) {
             self.closeExportModal();
+        } else if (self.preferences_open) {
+            self.closePreferences();
         }
     }
 
@@ -2962,20 +3366,16 @@ pub const StudioOverlay = struct {
         return .{ .load_path = joined };
     }
 
-    /// Box of the slider `hit` that was pressed: today's Display Settings card
-    /// while it is open (it is drawn over the panels), else the right panel's.
-    fn sliderBoxAt(self: *const StudioOverlay, state: UiSnapshotState, hit: WidgetId, x: f32, y: f32) ?Rect {
-        const layout = self.computeLayout(state);
-        if (layout.leftShown() and self.display_panel_open and layout.display_section.contains(x, y)) {
-            if (hit.kind == .point_slider) return displayPointSliderRect(layout.display_section);
-            if (hit.kind == .line_slider) return displayLineSliderRect(layout.display_section);
-        }
+    /// Box of the slider `hit` that was pressed: the right panel's (013 T025:
+    /// the Display Settings card is gone).
+    fn sliderBoxAt(self: *const StudioOverlay, state: UiSnapshotState, hit: WidgetId) ?Rect {
         const geo = self.rightGeo(state) orelse return null;
         return rightPartRect(geo, state, hit);
     }
 
     /// Value action for the active slider / scrub drag at pointer `x`.
     fn dragAction(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, x: f32) UiAction {
+        if (self.dragging_pane_divider) |d| return paneDividerDragAction(layout, state, d, x);
         if (self.dragging_slice and state.has_dataset and state.slice_enabled) {
             const box = self.drag_box orelse return .none;
             return .{ .set_slice_pos = trackFraction(box, x) };
@@ -2983,12 +3383,18 @@ pub const StudioOverlay = struct {
         if (self.dragging_timeline and state.has_dataset and state.total_steps > 1) {
             return .{ .set_step = stepFromScrubX(timelineScrubRect(layout.timeline_bar), x, state.total_steps) };
         }
+        if (self.dragging_opacity) {
+            const box = self.drag_box orelse return .none;
+            // 5〜100% in steps of 1% (`013` FR-010, `layer_manager.clampOpacity`).
+            const v = layer_manager.min_layer_opacity + (1.0 - layer_manager.min_layer_opacity) * trackFraction(box, x);
+            return .{ .layer_set_opacity = .{ .id = self.drag_layer_id, .opacity = layer_manager.clampOpacity(@round(v * 100.0) / 100.0) } };
+        }
         if (self.dragging_point_size) {
-            const box = self.drag_box orelse displayPointSliderRect(layout.display_section);
+            const box = self.drag_box orelse return .none;
             return .{ .set_point_size = pointSizeFromFraction(trackFraction(box, x)) };
         }
         if (self.dragging_line_width) {
-            const box = self.drag_box orelse displayLineSliderRect(layout.display_section);
+            const box = self.drag_box orelse return .none;
             return .{ .set_line_width = lineWidthFromFraction(trackFraction(box, x)) };
         }
         return .none;
@@ -3013,10 +3419,6 @@ pub const StudioOverlay = struct {
         /// Colorbar legend over the 3D view (`contracts/screen-layout.md` 6),
         /// `null` without data or while 「カラーバー」 is off.
         legend: ?Rect,
-        /// Today's Display Settings card, opened by the toolbar's ［表示設定］
-        /// over the top of the left panel (its background and theme move to
-        /// the settings card in T073; the right panel has the rest).
-        display_section: Rect,
         timeline_bar: Rect,
         toast_box: Rect,
         picker_card: Rect,
@@ -3028,7 +3430,7 @@ pub const StudioOverlay = struct {
         /// 「書き出し中...」 / 「書き出し完了」 / failure card (centered).
         export_result_card: Rect,
 
-        /// The left panel is open: it and today's Display Settings card are drawn.
+        /// The left panel is open.
         fn leftShown(self: Layout) bool {
             return self.shell.left_panel != null;
         }
@@ -3039,7 +3441,13 @@ pub const StudioOverlay = struct {
     /// `shellLayout` (the panels open in `shell_view`); the parts over the 3D
     /// view sit in its visible part (`contracts/screen-layout.md` 6).
     pub fn computeLayout(self: *const StudioOverlay, state: UiSnapshotState) Layout {
-        return layoutFor(self.shell_view, state);
+        var layout = layoutFor(self.shell_view, state);
+        // A folded comparison summary card is its heading only (`012` FR-011).
+        if (self.compare_hud_collapsed) {
+            layout.compare_card.h = compare_hud_header_h;
+            layout.compare_rows = 0;
+        }
+        return layout;
     }
 
     /// `computeLayout` with the panels open as in `view` (for tests that have
@@ -3099,16 +3507,6 @@ pub const StudioOverlay = struct {
             .h = 34.0,
         };
 
-        // Today's Display Settings card, over the top of the left panel.
-        const zero = Rect{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
-        const lp = shell.left_panel orelse zero;
-        const display_section = Rect{
-            .x = @max(0.0, @min(lp.x + section_inset, sw - section_inset - panel_w)),
-            .y = lp.y + section_inset,
-            .w = panel_w,
-            .h = display_card_h,
-        };
-
         const picker_w = @min(640.0, @max(300.0, sw - 48.0));
         const picker_h = @min(470.0, @max(260.0, sh - 48.0));
         const picker_card = Rect{
@@ -3145,7 +3543,6 @@ pub const StudioOverlay = struct {
             .gizmo_box = gizmo_box,
             .welcome = welcome,
             .legend = legend,
-            .display_section = display_section,
             .timeline_bar = timeline_bar,
             .toast_box = toast_box,
             .picker_card = picker_card,
@@ -3193,6 +3590,7 @@ pub const StudioOverlay = struct {
             .no_data => !state.has_dataset,
             // Undo works only while the removal toast is up (`toast_undo`).
             .nothing_to_undo => !state.toast_undo,
+            .fewer_than_two_layers => !compareHudAvailable(state),
         };
     }
 
@@ -3203,10 +3601,11 @@ pub const StudioOverlay = struct {
             .toggle_right_panel => self.shell_view.right_open,
             .toggle_gizmo => self.shell_view.show_gizmo,
             .toggle_colorbar => self.shell_view.show_colorbar,
+            .toggle_compare_hud => compareHudAvailable(state) and state.comparison.show_compare_hud,
             .toggle_grid_floor => state.display.show_grid_floor,
             .toggle_bounds_box => state.display.show_bounds_box,
             .toggle_fullscreen => self.shell_view.fullscreen,
-            .open_file, .open_folder, .export_media, .open_settings, .quit, .reset_view, .undo_layer_removal, .toggle_side_panels, .open_background, .show_shortcuts, .show_about => false,
+            .open_file, .open_folder, .reload, .export_media, .open_settings, .quit, .reset_view, .undo_layer_removal, .toggle_side_panels, .open_background, .show_shortcuts, .show_about => false,
         };
     }
 
@@ -3251,8 +3650,10 @@ pub const StudioOverlay = struct {
                 return .none;
             },
             .open_settings, .open_background => {
-                self.setTransient(.settings_card);
-                return .none;
+                // ［設定］ and 「環境設定…」 at 一般, 「背景色…」 at 表示 (`013` FR-014).
+                const cat: PrefsCategory = if (cmd == .open_background) .display else .general;
+                self.openPreferences(cat);
+                return .{ .open_preferences = cat };
             },
             .show_shortcuts => {
                 self.setTransient(.{ .help_card = .shortcuts });
@@ -3263,23 +3664,26 @@ pub const StudioOverlay = struct {
                 return .none;
             },
             .undo_layer_removal => return .undo_layer_change,
-            .toggle_left_panel => self.shell_view.left_open = !self.shell_view.left_open,
-            .toggle_right_panel => self.shell_view.right_open = !self.shell_view.right_open,
+            .toggle_left_panel => {
+                self.closeForPanels();
+                self.shell_view.left_open = !self.shell_view.left_open;
+            },
+            .toggle_right_panel => {
+                self.closeForPanels();
+                self.shell_view.right_open = !self.shell_view.right_open;
+            },
             .toggle_side_panels => {
+                self.closeForPanels();
                 const any_open = self.shell_view.left_open or self.shell_view.right_open;
                 self.shell_view.left_open = !any_open;
                 self.shell_view.right_open = !any_open;
             },
             .toggle_gizmo => self.shell_view.show_gizmo = !self.shell_view.show_gizmo,
             .toggle_colorbar => self.shell_view.show_colorbar = !self.shell_view.show_colorbar,
-            .quit, .reset_view, .toggle_grid_floor, .toggle_bounds_box, .toggle_fullscreen => return hostCommandAction(cmd).?,
+            .toggle_compare_hud => return .toggle_compare_hud,
+            .quit, .reset_view, .toggle_grid_floor, .toggle_bounds_box, .toggle_fullscreen, .reload => return hostCommandAction(cmd).?,
         }
         return .none;
-    }
-
-    /// `r` without the room of a 「?」 at its right end.
-    fn withoutHelpSlot(r: Rect) Rect {
-        return .{ .x = r.x, .y = r.y, .w = @max(1.0, r.w - help_slot_w), .h = r.h };
     }
 
     /// Rect of the 「?」 of `topic` on the screen of `state`, or `null` when
@@ -3287,63 +3691,36 @@ pub const StudioOverlay = struct {
     /// scrolled out of their viewport (hits check the viewport).
     fn helpRect(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, topic: help_texts.HelpTopic) ?Rect {
         switch (topic) {
-            .representation, .point_size, .line_width, .slice, .colormap => {
-                const geo = self.rightGeo(state) orelse return null;
-                return switch (topic) {
-                    .representation => helpAtEnd(rightHeadRect(geo.sections[0])),
-                    .point_size => helpAtEnd(rightSliderLabelRect(geo, 0)),
-                    .line_width => helpAtEnd(rightSliderLabelRect(geo, 1)),
-                    .slice => blk: {
-                        const sw = rightSliceToggleRect(geo);
-                        break :blk .{ .x = sw.x - 6.0 - help_mark_size, .y = sw.y + (sw.h - help_mark_size) * 0.5, .w = help_mark_size, .h = help_mark_size };
-                    },
-                    else => helpAtEnd(rightHeadRect(geo.sections[3])),
-                };
-            },
-            .color_mode, .opacity, .x_offset => {
-                const geo = self.leftGeo(state) orelse return null;
-                const body = geo.bodies[1] orelse return null;
-                if (activeLayerIndex(state) == null) return null;
-                const g: usize = switch (topic) {
-                    .color_mode => 1,
-                    .opacity => 3,
-                    else => 4,
-                };
-                return helpAtEnd(layerDetailHeadRect(body, state, g));
-            },
-            .layer_mode, .color_scale, .comparison_table, .apply_common_variable => {
-                const geo = self.leftGeo(state) orelse return null;
-                const body = geo.bodies[1] orelse return null;
-                if (!layerCompareShown(state)) return null;
-                const row: usize = switch (topic) {
-                    .layer_mode => 0,
-                    .color_scale => 1,
-                    .comparison_table => 2,
-                    else => 3,
-                };
-                return helpAfter(layerCompareRowRect(body, state, row));
-            },
-            .time_variable, .find_time_candidates => {
-                const geo = self.leftGeo(state) orelse return null;
-                const body = geo.bodies[2] orelse return null;
-                return if (topic == .time_variable) helpAtEnd(varTimeHeadRect(body, state)) else helpAfter(varScanRectAt(body, state));
-            },
+            // 013 T029 (FR-017): the panels' items explain themselves on hover
+            // (`partHelpTopic`); their 「?」 are gone, only the headings' stay.
+            .representation, .point_size, .line_width, .slice, .colormap => return null,
+            .x_offset, .layer_mode, .color_scale, .apply_common_variable => return null,
+            .color_mode, .opacity, .comparison_table, .time_variable, .find_time_candidates => return null,
+            // The 「?」 of 背景 in the preferences (`013` T025).
             .background_theme => {
-                if (self.transient != .settings_card) return null;
-                const g = settingsGeoFor(layout.toolbar, layout.screen_w);
-                return helpAfter(g.backgrounds[g.backgrounds.len - 1]);
+                if (!self.preferences_open) return null;
+                return self.prefsPartRect(prefsGeoFor(layout.screen_w, layout.screen_h), state, WidgetId.at(.help, @intFromEnum(topic)));
             },
             .picker_open_folder => {
                 if (!self.file_picker_open or self.picker_mode != .open_file) return null;
                 return helpAfter(pickerSelectFolderRect(layout.picker_card));
             },
             .playback_fps => {
-                if (!state.has_dataset or !timelineShown(state)) return null;
+                if (!state.has_dataset or !timelineShown(state) or timelineThin(state)) return null;
                 return fpsHelpRect(layout.timeline_bar);
             },
             .export_output_type, .export_motion, .export_size, .export_png_compression, .export_jpg_quality, .export_svg_mode, .export_loop_count, .export_codec, .export_crf, .export_speed_preset, .export_overlays => {
                 if (!self.export_modal_open or self.exportResultShown()) return null;
                 return self.exportHelpRect(layout.export_card, topic);
+            },
+            // The panel headings (`013` FR-017).
+            .left_panel => {
+                const geo = self.leftGeo(state) orelse return null;
+                return leftHeadingHelpRect(geo);
+            },
+            .right_panel => {
+                const geo = self.rightGeo(state) orelse return null;
+                return rightHeadingHelpRect(geo);
             },
         }
     }
@@ -3351,21 +3728,10 @@ pub const StudioOverlay = struct {
     /// The 「?」 of the panels and the playback bar under `(x, y)`.
     fn hitTestHelp(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, x: f32, y: f32) ?WidgetId {
         if (self.leftGeo(state)) |geo| {
-            if (geo.viewport.contains(x, y)) {
-                for (help_left_topics) |topic| {
-                    const r = self.helpRect(layout, state, topic) orelse continue;
-                    if (r.contains(x, y)) return WidgetId.at(.help, @intFromEnum(topic));
-                }
-            }
+            if (leftHeadingHelpRect(geo).contains(x, y)) return WidgetId.at(.help, @intFromEnum(help_texts.HelpTopic.left_panel));
         }
         if (self.rightGeo(state)) |geo| {
-            // Without data they are Disabled (the panel's hit test gives `.card`).
-            if (state.has_dataset and geo.viewport.contains(x, y)) {
-                for (help_right_topics) |topic| {
-                    const r = self.helpRect(layout, state, topic) orelse continue;
-                    if (r.contains(x, y)) return WidgetId.at(.help, @intFromEnum(topic));
-                }
-            }
+            if (rightHeadingHelpRect(geo).contains(x, y)) return WidgetId.at(.help, @intFromEnum(help_texts.HelpTopic.right_panel));
         }
         if (self.helpRect(layout, state, .playback_fps)) |r| {
             if (r.contains(x, y)) return WidgetId.at(.help, @intFromEnum(help_texts.HelpTopic.playback_fps));
@@ -3373,16 +3739,82 @@ pub const StudioOverlay = struct {
         return null;
     }
 
-    /// The tip shown: `child_tip`, else `pinned`, else `hover` (FR-021).
+    /// The tip shown: `child_tip`, else `pinned`, else `hover` (FR-021). The
+    /// button of the open list has no hover tip: it would cover the list
+    /// (`013` T032).
     fn shownTip(self: *const StudioOverlay) ?help_texts.HelpTopic {
-        return self.tooltip.child_tip orelse self.tooltip.pinned orelse self.tooltip.hover;
+        if (self.tooltip.child_tip orelse self.tooltip.pinned) |t| return t;
+        if (self.hover_tip_from_part and self.hover_id.kind == .dropdown_button) {
+            if (self.openDropdownKind()) |kind| {
+                if (self.hover_id.index == @intFromEnum(kind)) return null;
+            }
+        }
+        return self.tooltip.hover;
     }
 
-    /// The hover tip follows the 「?」 under the pointer.
-    fn syncHoverTip(self: *StudioOverlay) void {
-        const under: ?help_texts.HelpTopic = if (self.hover_id.kind == .help) @enumFromInt(self.hover_id.index) else null;
+    /// The hover tip follows the 「?」 under the pointer, else the panel part
+    /// under it (`013` FR-017, `partHelpTopic`).
+    fn syncHoverTip(self: *StudioOverlay, state: UiSnapshotState) void {
+        const on_help = self.hover_id.kind == .help;
+        const under: ?help_texts.HelpTopic = if (on_help) @enumFromInt(self.hover_id.index) else self.partHelpTopic(self.hover_id, state);
         if (self.help_hover_off != null and self.help_hover_off != under) self.help_hover_off = null;
         self.tooltip.hover = if (under != null and under == self.help_hover_off) null else under;
+        self.hover_tip_from_part = self.tooltip.hover != null and !on_help;
+    }
+
+    /// The part whose tip is shown, when the tip shown is the hover tip of a
+    /// part (not a 「?」, not pinned, not in a card or a modal).
+    fn hoverTipPart(self: *const StudioOverlay) ?WidgetId {
+        if (self.tooltip.child_tip != null or self.tooltip.pinned != null) return null;
+        if (self.tooltip.hover == null or !self.hover_tip_from_part) return null;
+        return self.hover_id;
+    }
+
+    /// The help topic shown on hovering part `id` (`013` data-model 2), or
+    /// `null`. Disabled parts never get here: their hit is the panel's background.
+    fn partHelpTopic(self: *const StudioOverlay, id: WidgetId, state: UiSnapshotState) ?help_texts.HelpTopic {
+        return switch (id.kind) {
+            .compare_layout => .layer_mode,
+            .compare_color_scale => .color_scale,
+            .compare_common_scalar => .apply_common_variable,
+            .layer_offset_nudge => .x_offset,
+            .layer_repr => .representation,
+            .layer_color_mode, .layer_tint_swatch => .color_mode,
+            .layer_opacity => .opacity,
+            .point_slider => .point_size,
+            .colormap_area => .colormap,
+            .line_slider => .line_width,
+            .slice_toggle => .slice,
+            .compare_hud_toggle => .comparison_table,
+            .dropdown_button => if (id.index == @intFromEnum(DropdownKind.time_axis)) .time_variable else null,
+            .dropdown_item => blk: {
+                const kind = self.openDropdownKind() orelse break :blk null;
+                break :blk if (kind == .time_axis and id.index + 1 == dropdownRowCount(state, kind)) .find_time_candidates else null;
+            },
+            else => null,
+        };
+    }
+
+    /// Rect of the part `id` drawn on the screen of `state` (a panel part
+    /// scrolled, a dropdown button or row), or `null`.
+    fn partRect(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, id: WidgetId) ?Rect {
+        switch (id.kind) {
+            .dropdown_button => return self.dropdownButtonRect(layout, state, @enumFromInt(@min(id.index, std.enums.values(DropdownKind).len - 1))),
+            .dropdown_item => {
+                const kind = self.dropdownShown() orelse return null;
+                const first = self.dropdownFirstRow(state, kind);
+                if (id.index < first or id.index - first >= dropdownShownRows(state, kind)) return null;
+                return dropdownItemRect(self.dropdownListRect(layout, state, kind), id.index - first);
+            },
+            else => {},
+        }
+        if (self.leftGeo(state)) |geo| {
+            if (leftPartRect(geo, state, id)) |r| return r;
+        }
+        if (self.rightGeo(state)) |geo| {
+            if (rightPartRect(geo, state, id)) |r| return r;
+        }
+        return null;
     }
 
     /// A press hid the tip of `topic`: the hover tip stays away until the pointer leaves its 「?」.
@@ -3441,8 +3873,23 @@ pub const StudioOverlay = struct {
         return .{ .x = x, .y = y, .w = w, .h = h };
     }
 
+    /// A `w` x `h` tip of the part `q` (`013` contracts 5): below it from its
+    /// left end, above it when it would leave the window, 8 inside it.
+    fn partTipPlacement(layout: Layout, q: Rect, w: f32, h: f32) Rect {
+        const x = std.math.clamp(q.x, 8.0, @max(8.0, layout.screen_w - 8.0 - w));
+        var y = q.y + q.h;
+        if (y + h > layout.screen_h - 8.0) y = q.y - h;
+        y = std.math.clamp(y, 8.0, @max(8.0, layout.screen_h - 8.0 - h));
+        return .{ .x = x, .y = y, .w = w, .h = h };
+    }
+
     /// The tip of `topic` by its 「?」 `q` (`tipPlacement`).
     fn emitTooltip(self: *StudioOverlay, layout: Layout, q: Rect, topic: help_texts.HelpTopic) !void {
+        return self.emitTooltipAt(layout, tipPlacement, q, topic);
+    }
+
+    /// The tip of `topic` by `q`, placed by `place` (`tipPlacement` or `partTipPlacement`).
+    fn emitTooltipAt(self: *StudioOverlay, layout: Layout, comptime place: fn (Layout, Rect, f32, f32) Rect, q: Rect, topic: help_texts.HelpTopic) !void {
         const t = self.tok;
         const w = @min(tip_max_w, @max(1.0, layout.screen_w - 16.0));
         const inner_w = w - tip_pad * 2.0;
@@ -3451,11 +3898,11 @@ pub const StudioOverlay = struct {
         var body_lines: [tip_max_lines][]const u8 = undefined;
         const nb = try self.wrapByAdvance(help_texts.body(topic), tip_body_px, inner_w, &body_lines);
         const h = tip_pad * 2.0 + @as(f32, @floatFromInt(nt + nb)) * tip_line_h + 4.0;
-        const tip = tipPlacement(layout, q, w, h);
+        const tip = place(layout, q, w, h);
         self.tip_rect = tip;
 
         const prev_layer = self.part_layer;
-        self.part_layer = if (self.tooltip.child_tip != null and (self.file_picker_open or self.export_modal_open)) .modal else .transient;
+        self.part_layer = if (self.tooltip.child_tip != null and (self.file_picker_open or self.export_modal_open or self.preferences_open)) .modal else .transient;
         defer self.part_layer = prev_layer;
         try self.recordPart(tip, .{ .kind = .tooltip }, false);
         try self.emitCard(tip, t.radius_md);
@@ -3495,21 +3942,12 @@ pub const StudioOverlay = struct {
         try self.emitTextVCenteredLeft(line, 0.0, toolbar_buttons[index].label, tip_title_px, t.text_primary, false);
     }
 
-    /// The card of the open settings / help card, `null` otherwise.
+    /// The card of the open help card, `null` otherwise.
     fn transientCardRect(self: *const StudioOverlay, layout: Layout) ?Rect {
         return switch (self.transient) {
-            .settings_card => settingsGeoFor(layout.toolbar, layout.screen_w).card,
             .help_card => |which| helpGeoFor(layout.screen_w, layout.screen_h, which).card,
             else => null,
         };
-    }
-
-    fn hitTestSettingsCard(g: SettingsGeo, x: f32, y: f32) WidgetId {
-        if (g.close.contains(x, y)) return .{ .kind = .card_close };
-        if (helpAfter(g.backgrounds[g.backgrounds.len - 1]).contains(x, y)) return WidgetId.at(.help, @intFromEnum(help_texts.HelpTopic.background_theme));
-        for (g.themes, 0..) |r, k| if (r.contains(x, y)) return WidgetId.at(.theme_choice, k);
-        for (g.backgrounds, 0..) |r, k| if (r.contains(x, y)) return WidgetId.at(.bg_preset, k);
-        return .{ .kind = .card };
     }
 
     fn emitCardHeader(self: *StudioOverlay, card: Rect, close: Rect, title: []const u8) !void {
@@ -3518,31 +3956,81 @@ pub const StudioOverlay = struct {
         try self.emitControl(close, .{ .kind = .card_close }, .control, .{}, "", .close, 12);
     }
 
-    /// The settings card (FR-006): the theme and the background (UI-013).
-    fn emitSettingsCard(self: *StudioOverlay, layout: Layout, state: UiSnapshotState) !void {
+    /// The preferences modal (`013` FR-014・FR-015, contracts 6): the
+    /// categories on the left, the items of the chosen one on the right,
+    /// scrolled in their column.
+    fn emitPreferences(self: *StudioOverlay, layout: Layout, state: UiSnapshotState) !void {
         const t = self.tok;
-        const g = settingsGeoFor(layout.toolbar, layout.screen_w);
-        self.part_layer = .transient;
-        defer self.part_layer = .shell;
-        try self.emitCard(g.card, t.radius_lg);
-        try self.emitCardHeader(g.card, g.close, "設定");
-        const disp = state.display;
-        try self.emitTextVCenteredLeft(g.theme_label, 0.0, "テーマ", 12, t.text_secondary, false);
-        const theme_labels = [_][]const u8{ "ダーク", "ライト" };
-        const theme_modes = [_]design_tokens.ThemeMode{ .dark, .light };
-        for (g.themes, 0..) |r, k| {
-            try self.emitPillButton(r, WidgetId.at(.theme_choice, k), theme_labels[k], disp.theme == theme_modes[k], 12);
+        const g = prefsGeoFor(layout.screen_w, layout.screen_h);
+        const prev_layer = self.part_layer;
+        self.part_layer = .modal;
+        defer self.part_layer = prev_layer;
+
+        try self.emitSolidRect(.{ .x = 0.0, .y = 0.0, .w = layout.screen_w, .h = layout.screen_h }, t.scrim);
+        try self.emitCardStyled(g.card, t.radius_lg, t.surface_modal, t.shadow_modal);
+        try self.emitTextVCenteredLeft(.{ .x = g.card.x, .y = g.card.y, .w = @max(1.0, g.card.w - card_close_size - 16.0), .h = card_header_h }, card_pad, overlay_texts.prefs_title, 16, t.text_primary, false);
+        try self.emitControl(g.close, .{ .kind = .modal_close_x }, .icon_button, .{}, "", .close, 12);
+        for (g.categories, 0..) |r, k| {
+            const label = overlay_texts.prefs_category_labels[k];
+            try self.emitControl(r, WidgetId.at(.prefs_category, k), .row, .{ .active = k == @intFromEnum(self.prefs_category) }, label, null, 13);
         }
-        try self.emitTextVCenteredLeft(g.bg_label, 0.0, "背景", 12, t.text_secondary, false);
-        for (background_presets, g.backgrounds, 0..) |preset, r, i| {
-            try self.emitControl(r, WidgetId.at(.bg_preset, i), .control, .{ .active = disp.bg_preset == preset }, background_labels[i], null, 11);
-            // Color swatch of the preset under the current theme.
-            if (preset.rgb(disp.theme)) |rgb| {
-                const sw = Rect{ .x = r.x + r.w * 0.5 - 7.0, .y = r.y + r.h - 8.0, .w = 14.0, .h = 3.0 };
-                try self.emitRoundedRect(sw, 1.5, .{ rgb[0], rgb[1], rgb[2], 1.0 });
+        try self.emitThinRect(.{ .x = g.items.x - 8.0, .y = g.items.y, .w = 1.0, .h = g.items.h }, t.border_hairline);
+
+        const cat = self.prefs_category;
+        const scroll = self.prefsScroll(g);
+        const disp = state.display;
+        try self.beginClip(shell_layout.rectPx(layout.shell, g.items, state.ui_scale));
+        for (prefsRows(cat), 0..) |row, i| {
+            const r = prefsRowRect(g, cat, i, scroll);
+            if (!prefsRowShown(r, g.items)) continue;
+            switch (row) {
+                .heading => |text| try self.emitTextVCenteredLeft(r, 0.0, text, 12, t.text_secondary, false),
+                .theme => {
+                    var seg: [theme_choice_modes.len]SegmentChoice = undefined;
+                    for (&seg, 0..) |*c, k| c.* = .{ .rect = prefsChoiceRect(r, k, theme_choice_modes.len, false), .id = WidgetId.at(.theme_choice, k), .label = theme_choice_labels[k], .selected = disp.theme == theme_choice_modes[k] };
+                    try self.emitSegmented(&seg, 12);
+                },
+                .background => {
+                    var seg: [background_presets.len]SegmentChoice = undefined;
+                    for (&seg, background_presets, 0..) |*c, preset, k| c.* = .{ .rect = prefsChoiceRect(r, k, background_presets.len, true), .id = WidgetId.at(.bg_preset, k), .label = background_labels[k], .selected = disp.bg_preset == preset };
+                    try self.emitSegmented(&seg, 11);
+                    for (seg, background_presets) |c, preset| {
+                        // Color swatch of the preset under the current theme.
+                        if (preset.rgb(disp.theme)) |rgb| {
+                            const sw = Rect{ .x = c.rect.x + c.rect.w * 0.5 - 7.0, .y = c.rect.y + c.rect.h - 6.0, .w = 14.0, .h = 3.0 };
+                            try self.emitRoundedRect(sw, 1.5, .{ rgb[0], rgb[1], rgb[2], 1.0 });
+                        }
+                    }
+                    try self.emitHelpMark(helpAfter(seg[seg.len - 1].rect), .background_theme);
+                },
+                .fps => {
+                    const cur_fps = if (std.math.isFinite(state.fps) and state.fps > 0.0) state.fps else 30.0;
+                    var bufs: [fps_popup_presets.len][8]u8 = undefined;
+                    var seg: [fps_popup_presets.len]SegmentChoice = undefined;
+                    for (&seg, &bufs, fps_popup_presets, 0..) |*c, *buf, fps, k| {
+                        const label = std.fmt.bufPrint(buf, "{d}", .{@as(u32, @intFromFloat(fps))}) catch "";
+                        c.* = .{ .rect = prefsChoiceRect(r, k, fps_popup_presets.len, false), .id = WidgetId.at(.prefs_fps, k), .label = label, .selected = @abs(cur_fps - fps) < 0.5 };
+                    }
+                    try self.emitSegmented(&seg, 12);
+                },
+                .toggle => |sw| {
+                    const off = prefsSwitchOff(sw, state);
+                    try self.emitTextVCenteredLeft(r, 0.0, overlay_texts.prefs_switch_labels[@intFromEnum(sw)], 13, if (off) t.text_disabled else t.text_primary, false);
+                    try self.emitSwitch(prefsSwitchRect(r), WidgetId.at(.prefs_switch, @intFromEnum(sw)), !off and self.prefsSwitchOn(sw, state), off);
+                },
+                .shortcut => |k| {
+                    // As the 「キーボードショートカット」 card: the name, the keys at the right.
+                    const entry = help_shortcuts[k];
+                    const keys = helpShortcutKeys(entry, menu_model.host_os);
+                    const keys_w = (try self.measureText(keys, 12, false)).width;
+                    var name_buf: [128]u8 = undefined;
+                    const name = try truncateRightUtf8(self, entry.name, @max(1.0, r.w - keys_w - 12.0), 12, false, &name_buf);
+                    try self.emitTextVCenteredLeft(r, 0.0, name, 12, t.text_primary, false);
+                    try self.emitTextVCenteredLeft(.{ .x = r.x + r.w - keys_w, .y = r.y, .w = keys_w, .h = r.h }, 0.0, keys, 12, t.text_secondary, false);
+                },
             }
         }
-        try self.emitHelpMark(helpAfter(g.backgrounds[g.backgrounds.len - 1]), .background_theme);
+        try self.endClip();
     }
 
     /// The help card (FR-018): the shortcut list, or 「p3 について」.
@@ -3638,9 +4126,11 @@ pub const StudioOverlay = struct {
     }
 
     // -----------------------------------------------------------------------
-    // Left panel (T069, `contracts/screen-layout.md` 3.1): the heading
-    // 「データ」 and three sections that scroll together, clipped to the
-    // inside of the panel. Every rect is logical and already scrolled.
+    // Left panel 「データ・レイヤー」 (`013` FR-001〜FR-006, contracts 1): the
+    // heading with its 「?」, then in a fixed order 表示モード, the add
+    // buttons, the layer rows, the step line, 位置調整 and 比較設定. They
+    // scroll together, clipped to the inside of the panel. Every rect is
+    // logical and already scrolled.
     // -----------------------------------------------------------------------
 
     pub const LeftGeo = struct {
@@ -3649,16 +4139,91 @@ pub const StudioOverlay = struct {
         /// The part that scrolls (below the heading).
         viewport: Rect,
         /// The column of the contents, unscrolled: `y` is the viewport top,
-        /// `h` the whole height of the sections.
+        /// `h` the whole height of the contents.
         content: Rect,
         offset: f32,
-        /// Section headings; `null` without data.
-        headers: ?[3]Rect,
-        /// Section contents; `null` while closed or without data.
-        bodies: [3]?Rect,
+        /// The items, scrolled. Without data only `add` is shown.
+        items: LeftItems,
         /// The one sentence without data.
         no_data: ?Rect,
     };
+
+    /// Items of the left panel, top to bottom (contracts 1).
+    const LeftItems = struct {
+        mode_head: Rect,
+        mode_row: Rect,
+        add: Rect,
+        /// The rows, or the one line 「レイヤーがありません」.
+        list: Rect,
+        /// 「ステップ i / n  t=…」 of the selected layer, with two layers or more.
+        step: ?Rect,
+        offset_head: Rect,
+        auto_space: Rect,
+        reset_offset: Rect,
+        nudge_head: Rect,
+        nudge_row: Rect,
+        compare_head: Rect,
+        scale_head: Rect,
+        scale_row: Rect,
+        common_scalar: Rect,
+        /// Top of the full-width lines between the sections (`013` FR-023):
+        /// below 比較モード, above 位置調整, above 比較設定.
+        rules: [3]f32,
+        /// Sections folded by their ∨ (`013` FR-028): their items are 0 high
+        /// and are neither drawn nor pressed.
+        folded: std.EnumArray(SideSection, bool),
+        /// Bottom of the contents.
+        bottom: f32,
+    };
+
+    /// Places the items from `top` down; the buttons of 位置調整 are one under
+    /// the other (side by side they do not fit a column of 168).
+    fn leftItems(col_x: f32, col_w: f32, top: f32, state: UiSnapshotState, folded: std.EnumArray(SideSection, bool)) LeftItems {
+        const Col = struct {
+            x: f32,
+            w: f32,
+            y: f32,
+            fn take(c: *@This(), h: f32, gap_after: f32) Rect {
+                const r = Rect{ .x = c.x, .y = c.y, .w = c.w, .h = h };
+                c.y += h + gap_after;
+                return r;
+            }
+            /// A line between two sections, with room above and below it.
+            fn rule(c: *@This()) f32 {
+                const y = c.y + section_rule_pad;
+                c.y = y + 1.0 + section_rule_pad;
+                return y;
+            }
+        };
+        var c = Col{ .x = col_x, .w = col_w, .y = top + left_body_pad_top };
+        var it: LeftItems = undefined;
+        it.folded = folded;
+        // The items of a folded section: 0 high, where its contents were.
+        const mode_h: f32 = if (folded.get(.compare_mode)) 0.0 else 1.0;
+        const offset_h: f32 = if (folded.get(.offset)) 0.0 else 1.0;
+        const compare_h: f32 = if (folded.get(.compare_settings)) 0.0 else 1.0;
+        it.mode_head = c.take(left_section_header_h, 0.0);
+        it.mode_row = c.take(left_ctrl_h * mode_h, 0.0);
+        it.rules[0] = c.rule();
+        it.add = c.take(left_ctrl_h, left_gap);
+        const list_h = if (state.layers.len == 0) left_ctrl_h else @as(f32, @floatFromInt(state.layers.len)) * left_layer_row_h;
+        it.list = c.take(list_h, left_gap);
+        var step_buf: [96]u8 = undefined;
+        it.step = if (layerCompareShown(state) and activeLayerStepLine(&step_buf, state) != null) c.take(data_line_h, left_gap) else null;
+        it.rules[1] = c.rule();
+        it.offset_head = c.take(left_section_header_h, 0.0);
+        it.auto_space = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
+        it.reset_offset = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
+        it.nudge_head = c.take(left_sub_h * offset_h, 0.0);
+        it.nudge_row = c.take(left_ctrl_h * offset_h, 0.0);
+        it.rules[2] = c.rule();
+        it.compare_head = c.take(left_section_header_h, 0.0);
+        it.scale_head = c.take(left_sub_h * compare_h, 0.0);
+        it.scale_row = c.take(left_ctrl_h * compare_h, left_gap * compare_h);
+        it.common_scalar = c.take(left_ctrl_h * compare_h, 0.0);
+        it.bottom = c.y + left_body_pad_bottom;
+        return it;
+    }
 
     /// Left panel of `state` (`null` when it is closed).
     fn leftGeo(self: *const StudioOverlay, state: UiSnapshotState) ?LeftGeo {
@@ -3669,62 +4234,32 @@ pub const StudioOverlay = struct {
         const col_x = panel.x + left_pad_x;
         const col_w = @max(1.0, panel.w - left_pad_x * 2.0);
         if (!state.has_dataset) {
+            // The sentence, then the add buttons (contracts 1).
             const n = wrapLineCount(left_no_data_text, 12, col_w);
+            const note = Rect{ .x = col_x, .y = viewport.y + 8.0, .w = col_w, .h = @as(f32, @floatFromInt(n)) * 18.0 };
+            var items = leftItems(col_x, col_w, viewport.y, state, self.section_folded);
+            items.add = .{ .x = col_x, .y = note.y + note.h + left_gap, .w = col_w, .h = left_ctrl_h };
             return .{
                 .panel = panel,
                 .heading = heading,
                 .viewport = viewport,
-                .content = .{ .x = col_x, .y = viewport.y, .w = col_w, .h = 0.0 },
+                .content = .{ .x = col_x, .y = viewport.y, .w = col_w, .h = items.add.y + items.add.h - viewport.y },
                 .offset = 0.0,
-                .headers = null,
-                .bodies = .{ null, null, null },
-                .no_data = .{ .x = col_x, .y = viewport.y + 8.0, .w = col_w, .h = @as(f32, @floatFromInt(n)) * 18.0 },
+                .items = items,
+                .no_data = note,
             };
         }
-        const heights = [3]f32{ dataBodyHeight(state), layerBodyHeight(state), varBodyHeight(state) };
-        var total: f32 = 0.0;
-        for (0..3) |i| {
-            total += left_section_header_h;
-            if (self.panel_scroll.left_sections[i]) total += heights[i];
-        }
-        const max_off = @max(0.0, total - viewport.h);
-        const offset = std.math.clamp(self.panel_scroll.left_offset, 0.0, max_off);
-        var headers: [3]Rect = undefined;
-        var bodies: [3]?Rect = .{ null, null, null };
-        var y = viewport.y - offset;
-        for (0..3) |i| {
-            headers[i] = .{ .x = col_x, .y = y, .w = col_w, .h = left_section_header_h };
-            y += left_section_header_h;
-            if (self.panel_scroll.left_sections[i]) {
-                bodies[i] = .{ .x = col_x, .y = y, .w = col_w, .h = heights[i] };
-                y += heights[i];
-            }
-        }
+        const total = leftItems(col_x, col_w, 0.0, state, self.section_folded).bottom;
+        const offset = std.math.clamp(self.panel_scroll.left_offset, 0.0, @max(0.0, total - viewport.h));
         return .{
             .panel = panel,
             .heading = heading,
             .viewport = viewport,
             .content = .{ .x = col_x, .y = viewport.y, .w = col_w, .h = total },
             .offset = offset,
-            .headers = headers,
-            .bodies = bodies,
+            .items = leftItems(col_x, col_w, viewport.y - offset, state, self.section_folded),
             .no_data = null,
         };
-    }
-
-    /// Lines of the 「データ」 section: name, vertices, cells, and with two
-    /// layers or more the active layer's step and time (005 `FR-008`).
-    fn dataLineCount(state: UiSnapshotState) usize {
-        var buf: [96]u8 = undefined;
-        return if (activeLayerStepLine(&buf, state) != null) 4 else 3;
-    }
-
-    fn dataBodyHeight(state: UiSnapshotState) f32 {
-        return left_body_pad_top + @as(f32, @floatFromInt(dataLineCount(state))) * data_line_h + left_body_pad_bottom;
-    }
-
-    fn dataLineRect(body: Rect, i: usize) Rect {
-        return .{ .x = body.x, .y = body.y + left_body_pad_top + @as(f32, @floatFromInt(i)) * data_line_h, .w = body.w, .h = data_line_h };
     }
 
     /// Index of the active layer row, if any.
@@ -3739,167 +4274,90 @@ pub const StudioOverlay = struct {
         return state.layers.len >= 2;
     }
 
-    /// Top of the row list (below ［+ ファイル追加］［+ フォルダ追加］).
-    fn layerListTop(body: Rect) f32 {
-        return body.y + left_ctrl_h + left_gap;
+    /// 「比較サマリを表示」 takes input: data with two layers or more. The one
+    /// rule of the right panel's switch, the 表示 menu and the preferences
+    /// (`013` FR-015・FR-018).
+    fn compareHudAvailable(state: UiSnapshotState) bool {
+        return state.has_dataset and layerCompareShown(state);
     }
 
-    /// Height of the rows and the active row's details.
-    fn layerRowsHeight(state: UiSnapshotState) f32 {
-        if (state.layers.len == 0) return left_ctrl_h;
-        const details: f32 = if (activeLayerIndex(state) != null) layer_details_h else 0.0;
-        return @as(f32, @floatFromInt(state.layers.len)) * left_ctrl_h + details;
+    fn layerAddRect(geo: LeftGeo, k: usize) Rect {
+        const add = geo.items.add;
+        const w = (add.w - left_gap) * 0.5;
+        return .{ .x = add.x + @as(f32, @floatFromInt(k)) * (w + left_gap), .y = add.y, .w = w, .h = add.h };
     }
 
-    fn layerBodyHeight(state: UiSnapshotState) f32 {
-        const compare: f32 = if (layerCompareShown(state)) layer_compare_block_h else 0.0;
-        return left_ctrl_h + left_gap + layerRowsHeight(state) + compare + left_body_pad_bottom;
+    /// Row `i`: the eye, the tint dot, the name and ［×］ on the first line,
+    /// 「頂点 N・セル M」 on the second (`013` FR-002).
+    fn layerRowRectAt(geo: LeftGeo, i: usize) Rect {
+        const list = geo.items.list;
+        return .{ .x = list.x, .y = list.y + @as(f32, @floatFromInt(i)) * left_layer_row_h, .w = list.w, .h = left_layer_row_h };
     }
 
-    fn layerAddRect(body: Rect, k: usize) Rect {
-        const w = (body.w - left_gap) * 0.5;
-        return .{ .x = body.x + @as(f32, @floatFromInt(k)) * (w + left_gap), .y = body.y, .w = w, .h = left_ctrl_h };
+    /// Second line of a layer row, below the name.
+    fn layerStatsRect(row: Rect) Rect {
+        const name = layerNameRect(row);
+        const rm = layerRemoveRect(row);
+        const y = name.y + name.h;
+        return .{ .x = name.x, .y = y, .w = @max(1.0, rm.x + rm.w - name.x), .h = @max(1.0, row.y + row.h - 2.0 - y) };
     }
 
-    /// Row `i` (eye, name, ×); the rows below the active one sit below its details.
-    fn layerRowRectAt(body: Rect, state: UiSnapshotState, i: usize) Rect {
-        var y = layerListTop(body) + @as(f32, @floatFromInt(i)) * left_ctrl_h;
-        if (activeLayerIndex(state)) |a| {
-            if (i > a) y += layer_details_h;
-        }
-        return .{ .x = body.x, .y = y, .w = body.w, .h = left_ctrl_h };
-    }
-
-    /// Details below the active row: group `g` (0 表現, 1 配色, 2 識別色,
-    /// 3 不透明度, 4 X のずらし), its small heading and its controls.
-    fn layerDetailHeadRect(body: Rect, state: UiSnapshotState, g: usize) Rect {
-        const a = activeLayerIndex(state).?;
-        const top = layerRowRectAt(body, state, a).y + left_ctrl_h + left_gap;
-        const y = top + @as(f32, @floatFromInt(g)) * (left_sub_h + left_ctrl_h + left_gap);
-        return .{ .x = body.x, .y = y, .w = body.w, .h = left_sub_h };
-    }
-
-    fn layerDetailRect(body: Rect, state: UiSnapshotState, g: usize, k: usize) Rect {
-        const head = layerDetailHeadRect(body, state, g);
-        const row = Rect{ .x = body.x, .y = head.y + left_sub_h, .w = body.w, .h = left_ctrl_h };
-        const spec: struct { n: usize, w: f32 } = switch (g) {
-            0 => .{ .n = representation_modes.len, .w = 44.0 },
-            1 => .{ .n = layer_color_modes.len, .w = 102.0 },
-            2 => .{ .n = layer_manager.studio_tint_palette.len, .w = 24.0 },
-            3 => .{ .n = layer_opacity_choices.len, .w = 46.0 },
-            else => .{ .n = 2, .w = 60.0 },
-        };
-        return slotRect(row, spec.n, k, spec.w);
-    }
-
-    /// Comparison block: its small heading, then the rows `r` (0 layout pair,
-    /// 1 color scale pair, 2 the table switch, 3..5 the three actions).
-    fn layerCompareHeadRect(body: Rect, state: UiSnapshotState) Rect {
-        const y = layerListTop(body) + layerRowsHeight(state) + left_gap;
-        return .{ .x = body.x, .y = y, .w = body.w, .h = left_sub_h };
-    }
-
-    fn layerCompareRowRect(body: Rect, state: UiSnapshotState, r: usize) Rect {
-        const head = layerCompareHeadRect(body, state);
-        const y = head.y + left_sub_h + @as(f32, @floatFromInt(r)) * (left_ctrl_h + left_gap);
-        // Rows 0..3 have a 「?」 after them (layout, color scale, table, common variable).
-        const w = if (r <= 3) body.w - help_slot_w else body.w;
-        return .{ .x = body.x, .y = y, .w = w, .h = left_ctrl_h };
-    }
-
-    /// Variables: 「スカラー」 rows (the parser default first), 「時間変数」 rows,
-    /// and ［時間の候補を探す］. No cut: the panel scrolls (FR-004).
-    fn varTimeRowCount(state: UiSnapshotState) usize {
-        return @max(state.time_axis_choices.len, 1);
-    }
-
-    fn varScalarHeadRect(body: Rect) Rect {
-        return .{ .x = body.x, .y = body.y, .w = body.w, .h = left_sub_h };
-    }
-
-    fn varScalarRowRect(body: Rect, i: usize) Rect {
-        return .{ .x = body.x, .y = body.y + left_sub_h + @as(f32, @floatFromInt(i)) * panel_row_h, .w = body.w, .h = panel_row_h };
-    }
-
-    fn varTimeHeadRect(body: Rect, state: UiSnapshotState) Rect {
-        const y = varScalarRowRect(body, 1 + state.scalar_choices.len).y + left_gap;
-        return .{ .x = body.x, .y = y, .w = body.w, .h = left_sub_h };
-    }
-
-    fn varTimeRowRect(body: Rect, state: UiSnapshotState, i: usize) Rect {
-        const head = varTimeHeadRect(body, state);
-        return .{ .x = body.x, .y = head.y + left_sub_h + @as(f32, @floatFromInt(i)) * panel_row_h, .w = body.w, .h = panel_row_h };
-    }
-
-    fn varScanRectAt(body: Rect, state: UiSnapshotState) Rect {
-        const y = varTimeRowRect(body, state, varTimeRowCount(state)).y + left_gap;
-        return .{ .x = body.x, .y = y, .w = body.w - help_slot_w, .h = left_ctrl_h };
-    }
-
-    fn varBodyHeight(state: UiSnapshotState) f32 {
-        const zero = Rect{ .x = 0.0, .y = 0.0, .w = 1.0, .h = 0.0 };
-        return varScanRectAt(zero, state).y + left_ctrl_h + left_body_pad_bottom;
-    }
-
-    /// Calls `v.visit(id, rect)` for every part of the left panel, the most
-    /// specific first (the eye before its row); stops at the first non-null.
+    /// Calls `v.visit(id, rect, disabled)` for every part of the left panel,
+    /// the most specific first (the eye before its row); stops at the first
+    /// non-null. Without data only the add buttons.
     fn walkLeftParts(comptime R: type, geo: LeftGeo, state: UiSnapshotState, v: anytype) ?R {
-        const headers = geo.headers orelse return null;
-        for (headers, 0..) |h, i| {
-            if (v.visit(WidgetId.at(.section_toggle, i), h)) |r| return r;
+        if (v.visit(.{ .kind = .layer_add_files }, layerAddRect(geo, 0), false)) |r| return r;
+        if (v.visit(.{ .kind = .layer_add_folder }, layerAddRect(geo, 1), false)) |r| return r;
+        if (geo.no_data != null) return null;
+        const it = geo.items;
+        // The ∨ of the headings (`013` FR-028).
+        for ([_]SideSection{ .compare_mode, .offset, .compare_settings }, [_]Rect{ it.mode_head, it.offset_head, it.compare_head }) |sec, head| {
+            if (v.visit(WidgetId.at(.section_fold, @intFromEnum(sec)), sectionFoldRow(head), false)) |r| return r;
         }
-        if (geo.bodies[1]) |body| {
-            if (v.visit(.{ .kind = .layer_add_files }, layerAddRect(body, 0))) |r| return r;
-            if (v.visit(.{ .kind = .layer_add_folder }, layerAddRect(body, 1))) |r| return r;
-            for (state.layers, 0..) |_, i| {
-                const row = layerRowRectAt(body, state, i);
-                if (v.visit(WidgetId.at(.layer_eye, i), layerEyeRect(row))) |r| return r;
-                if (v.visit(WidgetId.at(.layer_remove, i), layerRemoveRect(row))) |r| return r;
-                if (v.visit(WidgetId.at(.layer_row, i), row)) |r| return r;
-            }
-            if (activeLayerIndex(state)) |a| {
-                const kinds = [_]WidgetKind{ .layer_repr, .layer_color_mode, .layer_tint_swatch, .layer_opacity, .layer_offset_nudge };
-                const counts = [_]usize{ representation_modes.len, layer_color_modes.len, layer_manager.studio_tint_palette.len, layer_opacity_choices.len, 2 };
-                for (kinds, counts, 0..) |kind, n, g| {
-                    for (0..n) |k| {
-                        if (v.visit(WidgetId.at(kind, a * n + k), layerDetailRect(body, state, g, k))) |r| return r;
-                    }
-                }
-            }
-            if (layerCompareShown(state)) {
-                for (0..2) |k| {
-                    if (v.visit(WidgetId.at(.compare_layout, k), slotRect(layerCompareRowRect(body, state, 0), 2, k, slot_no_cap))) |r| return r;
-                }
-                for (0..2) |k| {
-                    if (v.visit(WidgetId.at(.compare_color_scale, k), slotRect(layerCompareRowRect(body, state, 1), 2, k, slot_no_cap))) |r| return r;
-                }
-                if (v.visit(.{ .kind = .compare_hud_toggle }, layerCompareRowRect(body, state, 2))) |r| return r;
-                if (v.visit(.{ .kind = .compare_common_scalar }, layerCompareRowRect(body, state, 3))) |r| return r;
-                if (v.visit(.{ .kind = .compare_auto_space }, layerCompareRowRect(body, state, 4))) |r| return r;
-                if (v.visit(.{ .kind = .compare_reset_offset }, layerCompareRowRect(body, state, 5))) |r| return r;
+        // The comparison parts need two layers (`013` FR-005).
+        const cmp_off = !layerCompareShown(state);
+        if (!it.folded.get(.compare_mode)) {
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.compare_layout, k), slotRect(it.mode_row, 2, k, slot_no_cap), cmp_off)) |r| return r;
             }
         }
-        if (geo.bodies[2]) |body| {
-            for (0..1 + state.scalar_choices.len) |i| {
-                if (v.visit(WidgetId.at(.scalar_row, i), varScalarRowRect(body, i))) |r| return r;
+        for (state.layers, 0..) |_, i| {
+            const row = layerRowRectAt(geo, i);
+            if (v.visit(WidgetId.at(.layer_eye, i), layerEyeRect(row), false)) |r| return r;
+            if (v.visit(WidgetId.at(.layer_remove, i), layerRemoveRect(row), false)) |r| return r;
+            if (v.visit(WidgetId.at(.layer_row, i), row, false)) |r| return r;
+        }
+        if (!it.folded.get(.offset)) {
+            if (v.visit(.{ .kind = .compare_auto_space }, it.auto_space, cmp_off)) |r| return r;
+            if (v.visit(.{ .kind = .compare_reset_offset }, it.reset_offset, cmp_off)) |r| return r;
+            // -X・+X act on the selected layer, also when it is the only one.
+            const active = activeLayerIndex(state);
+            const a = active orelse 0;
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.layer_offset_nudge, a * 2 + k), slotRect(it.nudge_row, 2, k, 60.0), active == null)) |r| return r;
             }
-            for (0..state.time_axis_choices.len) |i| {
-                if (v.visit(WidgetId.at(.time_row, i), varTimeRowRect(body, state, i))) |r| return r;
+        }
+        if (!it.folded.get(.compare_settings)) {
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.compare_color_scale, k), slotRect(it.scale_row, 2, k, slot_no_cap), cmp_off)) |r| return r;
             }
-            if (v.visit(.{ .kind = .scan_btn }, varScanRectAt(body, state))) |r| return r;
+            if (v.visit(.{ .kind = .compare_common_scalar }, it.common_scalar, cmp_off)) |r| return r;
         }
         return null;
     }
 
-    /// The part of the left panel under `(x, y)`, or `null`.
+    /// The part of the left panel under `(x, y)`, or `null`. A Disabled part
+    /// takes the press with no action (the panel's background).
     fn hitTestLeft(geo: LeftGeo, state: UiSnapshotState, x: f32, y: f32) ?WidgetId {
         if (!geo.panel.contains(x, y)) return null;
+        if (panelFoldRect(geo.heading).contains(x, y)) return WidgetId.at(.panel_fold, @intFromEnum(PanelSide.left));
         if (!geo.viewport.contains(x, y)) return .{ .kind = .card };
         const V = struct {
             x: f32,
             y: f32,
-            fn visit(s: *const @This(), id: WidgetId, r: Rect) ?WidgetId {
-                return if (r.contains(s.x, s.y)) id else null;
+            fn visit(s: *const @This(), id: WidgetId, r: Rect, disabled: bool) ?WidgetId {
+                if (!r.contains(s.x, s.y)) return null;
+                return if (disabled) .{ .kind = .card } else id;
             }
         };
         const v = V{ .x = x, .y = y };
@@ -3910,7 +4368,8 @@ pub const StudioOverlay = struct {
     fn leftPartRect(geo: LeftGeo, state: UiSnapshotState, id: WidgetId) ?Rect {
         const V = struct {
             id: WidgetId,
-            fn visit(s: *const @This(), got: WidgetId, r: Rect) ?Rect {
+            fn visit(s: *const @This(), got: WidgetId, r: Rect, disabled: bool) ?Rect {
+                _ = disabled;
                 return if (got.eql(s.id)) r else null;
             }
         };
@@ -3950,13 +4409,71 @@ pub const StudioOverlay = struct {
         self.panel_scroll.left_offset = panelOffsetScrolled(geo, delta_steps) orelse return;
     }
 
-    /// The left panel: background, heading, and the sections in a clip segment.
+    /// The 「?」 of the panel heading, at its right end.
+    fn leftHeadingHelpRect(geo: LeftGeo) Rect {
+        return helpAtEnd(.{ .x = geo.heading.x + left_pad_x, .y = geo.heading.y, .w = @max(1.0, geo.heading.w - left_pad_x * 2.0 - panel_fold_w - 4.0), .h = geo.heading.h });
+    }
+
+    /// The fold button of a side panel, at the right end of its heading (`013` FR-029).
+    fn panelFoldRect(heading: Rect) Rect {
+        const size = @min(panel_fold_w, heading.h);
+        return .{ .x = heading.x + heading.w - left_pad_x - size, .y = heading.y + (heading.h - size) * 0.5, .w = size, .h = size };
+    }
+
+    const panel_fold_w: f32 = 22.0;
+
+    /// The open button in the band of a closed side panel, at its top (`013` FR-029).
+    fn panelBandButtonRect(band: Rect) Rect {
+        const size = @min(panel_fold_w, band.w - 4.0);
+        return .{ .x = band.x + (band.w - size) * 0.5, .y = band.y + (left_heading_h - size) * 0.5, .w = size, .h = size };
+    }
+
+    /// Labels of the fold buttons and of the band buttons: toward where the panel goes.
+    fn panelFoldLabel(side: PanelSide, open: bool) []const u8 {
+        return switch (side) {
+            .left => if (open) "«" else "»",
+            .right => if (open) "»" else "«",
+        };
+    }
+
+    /// The bands of the closed side panels and their open buttons (`013` FR-029).
+    fn emitPanelBands(self: *StudioOverlay, layout: Layout) !void {
+        const t = self.tok;
+        const shell = layout.shell;
+        if (shell.left_band) |band| {
+            try self.emitRoundedRect(band, 0.0, t.surface_card);
+            try self.emitThinRect(.{ .x = band.x + band.w - 1.0, .y = band.y, .w = 1.0, .h = band.h }, t.border_hairline);
+            try self.emitControl(panelBandButtonRect(band), WidgetId.at(.panel_band, @intFromEnum(PanelSide.left)), .icon_button, .{}, panelFoldLabel(.left, false), null, 14);
+        }
+        if (shell.right_band) |band| {
+            try self.emitRoundedRect(band, 0.0, t.surface_card);
+            try self.emitThinRect(.{ .x = band.x, .y = band.y, .w = 1.0, .h = band.h }, t.border_hairline);
+            try self.emitControl(panelBandButtonRect(band), WidgetId.at(.panel_band, @intFromEnum(PanelSide.right)), .icon_button, .{}, panelFoldLabel(.right, false), null, 14);
+        }
+    }
+
+    /// The open button of a band under `(x, y)`; the rest of a band takes the press.
+    fn hitTestBands(shell: shell_layout.ShellLayout, x: f32, y: f32) ?WidgetId {
+        const bands = [_]?Rect{ shell.left_band, shell.right_band };
+        for (bands, 0..) |maybe, i| {
+            const band = maybe orelse continue;
+            if (!band.contains(x, y)) continue;
+            if (panelBandButtonRect(band).contains(x, y)) return WidgetId.at(.panel_band, i);
+            return .{ .kind = .card };
+        }
+        return null;
+    }
+
+    /// The left panel: background, heading, and the items in a clip segment.
     fn emitLeftPanel(self: *StudioOverlay, layout: Layout, state: UiSnapshotState, geo: LeftGeo) !void {
         const t = self.tok;
         try self.emitRoundedRect(geo.panel, 0.0, t.surface_card);
         try self.emitThinRect(.{ .x = geo.panel.x + geo.panel.w - 1.0, .y = geo.panel.y, .w = 1.0, .h = geo.panel.h }, t.border_hairline);
-        try self.emitTextVCenteredLeft(geo.heading, left_pad_x, "データ", 14, t.text_primary, false);
+        try self.emitTextVCenteredLeft(geo.heading, left_pad_x, left_panel_title, 14, t.text_primary, false);
+        try self.emitHelpMark(leftHeadingHelpRect(geo), .left_panel);
+        try self.emitControl(panelFoldRect(geo.heading), WidgetId.at(.panel_fold, @intFromEnum(PanelSide.left)), .icon_button, .{}, panelFoldLabel(.left, true), null, 14);
 
+        try self.beginClip(shell_layout.rectPx(layout.shell, geo.viewport, state.ui_scale));
         if (geo.no_data) |note| {
             var lines: [6][]const u8 = undefined;
             const n = wrapByEstimate(left_no_data_text, 12, note.w, &lines);
@@ -3964,62 +4481,131 @@ pub const StudioOverlay = struct {
                 const r = Rect{ .x = note.x, .y = note.y + @as(f32, @floatFromInt(i)) * 18.0, .w = note.w, .h = 18.0 };
                 try self.emitTextVCenteredLeft(r, 0.0, line, 12, t.text_secondary, false);
             }
+            try self.emitLayerAddButtons(geo);
+            try self.endClip();
             return;
         }
+        const it = geo.items;
+        const cmp_off = !layerCompareShown(state);
+        const cmp_color = if (cmp_off) t.text_disabled else t.text_secondary;
 
-        try self.beginClip(shell_layout.rectPx(layout.shell, geo.viewport, state.ui_scale));
-        var title_buf: [32]u8 = undefined;
-        const layers_title = std.fmt.bufPrint(&title_buf, "レイヤー ({d})", .{state.layers.len}) catch "レイヤー";
-        const titles = [3][]const u8{ "データ", layers_title, "変数" };
-        for (geo.headers.?, 0..) |h, i| {
-            try self.emitControl(h, WidgetId.at(.section_toggle, i), .row, .{}, "", null, 13);
-            const icon: vector_icons.Icon = if (self.panel_scroll.left_sections[i]) .disclosure_open else .disclosure_closed;
-            try self.emitIconAA(icon, h.x + 8.0, h.y + h.h * 0.5, 12.0, t.text_secondary);
-            try self.emitTextVCenteredLeft(.{ .x = h.x + 20.0, .y = h.y, .w = h.w - 20.0, .h = h.h }, 0.0, titles[i], 13, t.text_primary, false);
+        // 比較モード: 重ね合わせ・並べて比較.
+        try self.emitSectionHeading(it.mode_head, sectionFoldRow(it.mode_head), compare_layout_title, cmp_off, .compare_mode, false);
+        if (!it.folded.get(.compare_mode)) {
+            const lay_modes = [_]layer_manager.ComparisonLayoutMode{ .overlay, .side_by_side };
+            var mode_seg: [2]SegmentChoice = undefined;
+            for (compare_layout_labels, 0..) |lbl, k| {
+                mode_seg[k] = .{ .rect = slotRect(it.mode_row, 2, k, slot_no_cap), .id = WidgetId.at(.compare_layout, k), .label = lbl, .selected = state.comparison.layout == lay_modes[k], .disabled = cmp_off };
+            }
+            try self.emitSegmented(&mode_seg, 11);
         }
-        if (geo.bodies[0]) |body| try self.emitDataSection(body, state);
-        if (geo.bodies[1]) |body| try self.emitLayerSection(body, state);
-        if (geo.bodies[2]) |body| try self.emitVariablesSection(body, state);
-        for (help_left_topics) |topic| {
-            if (self.helpRect(layout, state, topic)) |r| try self.emitHelpMark(r, topic);
+
+        for (it.rules) |y| try self.emitSectionRule(geo.panel, y);
+        try self.emitLayerAddButtons(geo);
+        try self.emitLayerRows(geo, state);
+
+        var step_buf: [96]u8 = undefined;
+        if (it.step) |step_r| {
+            if (activeLayerStepLine(&step_buf, state)) |line| {
+                var step_trunc: [96]u8 = undefined;
+                const shown = try truncateRightUtf8(self, line, step_r.w, 12, true, &step_trunc);
+                try self.emitTextVCenteredLeft(step_r, 0.0, shown, 12, t.text_secondary, true);
+            }
         }
+
+        // 位置調整.
+        try self.emitSectionHeading(it.offset_head, sectionFoldRow(it.offset_head), left_offset_title, false, .offset, false);
+        if (!it.folded.get(.offset)) {
+            try self.emitControl(it.auto_space, .{ .kind = .compare_auto_space }, .control, .{ .disabled = cmp_off }, auto_space_label, null, 12);
+            try self.emitControl(it.reset_offset, .{ .kind = .compare_reset_offset }, .control, .{ .disabled = cmp_off }, reset_offsets_label, null, 12);
+            const active = activeLayerIndex(state);
+            try self.emitTextVCenteredLeft(it.nudge_head, 0.0, "X のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
+            const a = active orelse 0;
+            const shifted = if (active) |i| @abs(state.layers[i].offset[0]) > 1e-4 else false;
+            for (offset_nudge_labels, 0..) |nl, k| {
+                try self.emitControl(slotRect(it.nudge_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge, a * 2 + k), .control, .{ .active = shifted, .disabled = active == null }, nl, null, 11);
+            }
+        }
+
+        // 比較設定.
+        try self.emitSectionHeading(it.compare_head, sectionFoldRow(it.compare_head), left_compare_title, false, .compare_settings, false);
+        if (!it.folded.get(.compare_settings)) {
+            try self.emitTextVCenteredLeft(it.scale_head, 0.0, color_scale_title, 12, cmp_color, false);
+            const scale_modes = [_]layer_manager.ColorScaleMode{ .global_unified, .per_layer };
+            var scale_seg: [2]SegmentChoice = undefined;
+            for (color_scale_labels, 0..) |lbl, k| {
+                scale_seg[k] = .{ .rect = slotRect(it.scale_row, 2, k, slot_no_cap), .id = WidgetId.at(.compare_color_scale, k), .label = lbl, .selected = state.comparison.color_scale == scale_modes[k], .disabled = cmp_off };
+            }
+            try self.emitSegmented(&scale_seg, 11);
+            try self.emitControl(it.common_scalar, .{ .kind = .compare_common_scalar }, .control, .{ .disabled = cmp_off }, apply_common_scalar_label, null, 12);
+        }
+
         try self.endClip();
     }
 
-    fn emitDataSection(self: *StudioOverlay, body: Rect, state: UiSnapshotState) !void {
+    /// Heading of a section of a side panel: its ∨ (＞ while folded,
+    /// `013` FR-028), then the text 13px in the text color, not bold (no bold
+    /// font; `013` contracts 9, the answer of 2026-12-18).
+    /// Without data the ∨ of the right panel is Disabled like its other parts (UI-004).
+    /// The whole heading row folds the section; the mark is about as large as
+    /// the 13 px text and in its color (the user's answer of 2026-12-18).
+    fn emitSectionHeading(self: *StudioOverlay, r: Rect, fold: Rect, text: []const u8, disabled: bool, section: SideSection, fold_off: bool) !void {
         const t = self.tok;
-        var trunc_buf: [160]u8 = undefined;
-        const raw_label = if (state.dataset_label.len > 0) state.dataset_label else "データセット";
-        const label = try truncateRightUtf8(self, raw_label, body.w, 14, false, &trunc_buf);
-        try self.emitTextVCenteredLeft(dataLineRect(body, 0), 0.0, label, 14, t.text_primary, false);
-        var v_buf: [48]u8 = undefined;
-        var cell_buf: [48]u8 = undefined;
-        const v_str = std.fmt.bufPrint(&v_buf, "頂点: {d}", .{state.vertex_count}) catch "頂点: 0";
-        const cell_str = std.fmt.bufPrint(&cell_buf, "セル: {d}", .{state.cell_count}) catch "セル: 0";
-        try self.emitTextVCenteredLeft(dataLineRect(body, 1), 0.0, v_str, 12, t.text_secondary, true);
-        try self.emitTextVCenteredLeft(dataLineRect(body, 2), 0.0, cell_str, 12, t.text_secondary, true);
-        var step_buf: [96]u8 = undefined;
-        if (activeLayerStepLine(&step_buf, state)) |line| {
-            var step_trunc: [96]u8 = undefined;
-            const shown = try truncateRightUtf8(self, line, body.w, 12, true, &step_trunc);
-            try self.emitTextVCenteredLeft(dataLineRect(body, 3), 0.0, shown, 12, t.text_secondary, true);
-        }
+        const icon: vector_icons.Icon = if (self.section_folded.get(section)) .disclosure_closed else .disclosure_open;
+        try self.recordPart(fold, WidgetId.at(.section_fold, @intFromEnum(section)), fold_off);
+        const mark_color = if (fold_off) t.text_disabled else t.text_primary;
+        try self.emitIconAA(icon, r.x + section_fold_w * 0.5, r.y + r.h * 0.5, section_mark_size, mark_color);
+        try self.emitTextVCenteredLeft(r, section_fold_w + 2.0, text, 13, if (disabled) self.tok.text_disabled else self.tok.text_primary, false);
     }
 
-    fn emitLeftSub(self: *StudioOverlay, r: Rect, text: []const u8) !void {
-        try self.emitTextVCenteredLeft(r, 0.0, text, 12, self.tok.text_secondary, false);
+    /// What folds the section of heading `head`: the row up to `right_end`
+    /// (the user's answer of 2026-12-18: the slice switch keeps its own work;
+    /// the headings' 「?」 are gone since 013 T029).
+    fn sectionFoldRect(head: Rect, right_end: f32) Rect {
+        return .{ .x = head.x, .y = head.y, .w = @max(section_fold_w, right_end - head.x), .h = head.h };
     }
 
-    fn emitLayerSection(self: *StudioOverlay, body: Rect, state: UiSnapshotState) !void {
+    /// `sectionFoldRect` of a heading with nothing on it: the whole row.
+    fn sectionFoldRow(head: Rect) Rect {
+        return sectionFoldRect(head, head.x + head.w);
+    }
+
+    /// Room of the mark at the left of the heading text.
+    const section_fold_w: f32 = 20.0;
+    /// Icon box of the mark: the triangle is about 10 x 6 px.
+    const section_mark_size: f32 = 22.0;
+
+    fn emitListFrame(self: *StudioOverlay, r: Rect) !void {
+        try self.recordShape(.list_frame, r, self.tok.radius_md, .{ 0.0, 0.0, 0.0, 0.0 });
+        try self.emitHairline(r, self.tok.radius_md, self.tok.border_hairline);
+    }
+
+    /// The full-width line at `y` between two sections of `panel` (`013` FR-023).
+    fn emitSectionRule(self: *StudioOverlay, panel: Rect, y: f32) !void {
+        const r = Rect{ .x = panel.x, .y = y, .w = panel.w, .h = 1.0 };
+        try self.recordShape(.section_rule, r, 0.0, self.tok.border_hairline);
+        try self.emitThinRect(r, self.tok.border_hairline);
+    }
+
+    fn emitLayerAddButtons(self: *StudioOverlay, geo: LeftGeo) !void {
+        try self.emitControl(layerAddRect(geo, 0), .{ .kind = .layer_add_files }, .control, .{}, "+ ファイル追加", null, 12);
+        try self.emitControl(layerAddRect(geo, 1), .{ .kind = .layer_add_folder }, .control, .{}, "+ フォルダ追加", null, 12);
+    }
+
+    /// 「頂点 N・セル M」 of a layer row, or 「—」 before the layer is read
+    /// (its stats are made when it is read: `layer_manager.zig` `computeMeshStats`).
+    pub fn layerStatsLine(buf: []u8, lv: LayerRowView) []const u8 {
+        if (lv.stats.vertex_count == 0 and lv.stats.cell_count == 0) return layer_stats_unread;
+        return std.fmt.bufPrint(buf, layer_stats_format, .{ lv.stats.vertex_count, lv.stats.cell_count }) catch layer_stats_unread;
+    }
+
+    fn emitLayerRows(self: *StudioOverlay, geo: LeftGeo, state: UiSnapshotState) !void {
         const t = self.tok;
-        try self.emitControl(layerAddRect(body, 0), .{ .kind = .layer_add_files }, .control, .{}, "+ ファイル追加", null, 12);
-        try self.emitControl(layerAddRect(body, 1), .{ .kind = .layer_add_folder }, .control, .{}, "+ フォルダ追加", null, 12);
         if (state.layers.len == 0) {
-            const r = Rect{ .x = body.x, .y = layerListTop(body), .w = body.w, .h = left_ctrl_h };
-            try self.emitTextCentered(r, "レイヤーがありません", 13, t.text_secondary, false);
+            try self.emitTextCentered(geo.items.list, "レイヤーがありません", 13, t.text_secondary, false);
         }
         for (state.layers, 0..) |lv, i| {
-            const rr = layerRowRectAt(body, state, i);
+            const rr = layerRowRectAt(geo, i);
             const row_id = WidgetId.at(.layer_row, i);
             // The row's own part is between the eye and ［×］ (they are parts of their own).
             const eye_r = layerEyeRect(rr);
@@ -4031,109 +4617,30 @@ pub const StudioOverlay = struct {
             try self.emitHairline(rr, t.radius_sm, style.border);
             const eye_icon: vector_icons.Icon = if (lv.visible) .eye else .eye_off;
             try self.emitControl(layerEyeRect(rr), WidgetId.at(.layer_eye, i), .icon_button, .{}, "", eye_icon, 12);
+            // The layer's tint, as on the pane label and the comparison summary (`012` FR-015).
+            try self.emitRoundedRect(layerTintDotRect(rr), layer_tint_dot_d * 0.5, .{ lv.tint_rgb[0], lv.tint_rgb[1], lv.tint_rgb[2], 1.0 });
             var name_buf: [160]u8 = undefined;
             const name_r = layerNameRect(rr);
             const name_shown = try truncateRightUtf8(self, lv.name, name_r.w, 13, false, &name_buf);
             try self.emitTextVCenteredLeft(name_r, 0.0, name_shown, 13, if (lv.visible) t.text_primary else t.text_disabled, false);
             try self.emitControl(layerRemoveRect(rr), WidgetId.at(.layer_remove, i), .icon_button, .{}, "", .close, 12);
+            var stats_buf: [64]u8 = undefined;
+            const stats_r = layerStatsRect(rr);
+            var stats_trunc: [64]u8 = undefined;
+            const stats_shown = try truncateRightUtf8(self, layerStatsLine(&stats_buf, lv), stats_r.w, 11, true, &stats_trunc);
+            try self.emitTextVCenteredLeft(stats_r, 0.0, stats_shown, 11, t.text_secondary, true);
         }
-        if (activeLayerIndex(state)) |a| try self.emitLayerDetails(body, state, a);
-        if (layerCompareShown(state)) try self.emitLayerCompare(body, state);
-    }
-
-    fn emitLayerDetails(self: *StudioOverlay, body: Rect, state: UiSnapshotState, a: usize) !void {
-        const t = self.tok;
-        const lv = state.layers[a];
-        const heads = [_][]const u8{ "表現", "配色", "識別色", "不透明度", "X のずらし" };
-        for (heads, 0..) |h, g| try self.emitLeftSub(layerDetailHeadRect(body, state, g), h);
-        for (representation_modes, 0..) |mode, k| {
-            try self.emitPillButton(layerDetailRect(body, state, 0, k), WidgetId.at(.layer_repr, a * representation_modes.len + k), representation_labels[k], lv.representation == mode, 11);
-        }
-        for (layer_color_mode_labels, 0..) |lbl, k| {
-            try self.emitPillButton(layerDetailRect(body, state, 1, k), WidgetId.at(.layer_color_mode, a * layer_color_modes.len + k), lbl, lv.color_mode == layer_color_modes[k], 11);
-        }
-        const tint_sel = layerTintChoiceIndex(lv.tint_rgb);
-        for (layer_manager.studio_tint_palette, 0..) |pal, k| {
-            const sw_r = layerDetailRect(body, state, 2, k);
-            const sw_id = WidgetId.at(.layer_tint_swatch, a * layer_manager.studio_tint_palette.len + k);
-            try self.recordPart(sw_r, sw_id, false);
-            if (tint_sel != null and tint_sel.? == k) {
-                try self.emitRoundedRect(grow(sw_r, 2.0, 2.0), t.radius_sm + 2.0, t.text_primary);
-            }
-            try self.emitRoundedRect(sw_r, t.radius_sm, .{ pal[0], pal[1], pal[2], 1.0 });
-            try self.emitHairline(sw_r, t.radius_sm, if (self.hover_id.eql(sw_id)) t.text_primary else t.border_strong);
-        }
-        const op_sel = layerOpacityChoiceIndex(lv.opacity);
-        for (layer_opacity_labels, 0..) |lbl, k| {
-            try self.emitPillButton(layerDetailRect(body, state, 3, k), WidgetId.at(.layer_opacity, a * layer_opacity_choices.len + k), lbl, op_sel != null and op_sel.? == k, 11);
-        }
-        if (op_sel == null) {
-            // The current opacity, when it is none of the choices, after the heading.
-            var op_buf: [24]u8 = undefined;
-            const op_pct: u32 = @intFromFloat(@round(std.math.clamp(lv.opacity, 0.05, 1.0) * 100.0));
-            const op_str = std.fmt.bufPrint(&op_buf, "（今 {d}%）", .{op_pct}) catch "";
-            const head = layerDetailHeadRect(body, state, 3);
-            try self.emitTextVCenteredLeft(.{ .x = head.x + 60.0, .y = head.y, .w = @max(1.0, head.w - 60.0), .h = head.h }, 0.0, op_str, 11, t.text_secondary, false);
-        }
-        const nudge_labels = [_][]const u8{ "-X", "+X" };
-        for (nudge_labels, 0..) |nl, k| {
-            try self.emitPillButton(layerDetailRect(body, state, 4, k), WidgetId.at(.layer_offset_nudge, a * 2 + k), nl, @abs(lv.offset[0]) > 1e-4, 11);
-        }
-    }
-
-    fn emitLayerCompare(self: *StudioOverlay, body: Rect, state: UiSnapshotState) !void {
-        try self.emitLeftSub(layerCompareHeadRect(body, state), "比較");
-        const lay_labels = [_][]const u8{ "重ね合わせ", "並べて比較" };
-        const lay_modes = [_]layer_manager.ComparisonLayoutMode{ .overlay, .side_by_side };
-        for (lay_labels, 0..) |lbl, k| {
-            try self.emitPillButton(slotRect(layerCompareRowRect(body, state, 0), 2, k, slot_no_cap), WidgetId.at(.compare_layout, k), lbl, state.comparison.layout == lay_modes[k], 11);
-        }
-        const scale_labels = [_][]const u8{ "共通", "レイヤーごと" };
-        const scale_modes = [_]layer_manager.ColorScaleMode{ .global_unified, .per_layer };
-        for (scale_labels, 0..) |lbl, k| {
-            try self.emitPillButton(slotRect(layerCompareRowRect(body, state, 1), 2, k, slot_no_cap), WidgetId.at(.compare_color_scale, k), lbl, state.comparison.color_scale == scale_modes[k], 11);
-        }
-        try self.emitPillButton(layerCompareRowRect(body, state, 2), .{ .kind = .compare_hud_toggle }, "比較表", state.comparison.show_compare_hud, 11);
-        try self.emitControl(layerCompareRowRect(body, state, 3), .{ .kind = .compare_common_scalar }, .control, .{}, "共通の変数を当てる", null, 12);
-        try self.emitControl(layerCompareRowRect(body, state, 4), .{ .kind = .compare_auto_space }, .control, .{}, "X 方向に並べる", null, 12);
-        try self.emitControl(layerCompareRowRect(body, state, 5), .{ .kind = .compare_reset_offset }, .control, .{}, "ずらしを元に戻す", null, 12);
-    }
-
-    fn emitVariablesSection(self: *StudioOverlay, body: Rect, state: UiSnapshotState) !void {
-        const t = self.tok;
-        try self.emitLeftSub(varScalarHeadRect(body), "スカラー");
-        for (0..1 + state.scalar_choices.len) |i| {
-            const field_idx: ?usize = if (i == 0) null else i - 1;
-            var label_buf: [160]u8 = undefined;
-            const label = scalarChoiceLabel(&label_buf, state, field_idx);
-            const row_r = varScalarRowRect(body, i);
-            try self.recordPart(row_r, WidgetId.at(.scalar_row, i), false);
-            try self.emitListRow(row_r, WidgetId.at(.scalar_row, i), i, label, optionalIndexEql(state.active_scalar_idx, field_idx));
-        }
-        var tl_buf: [160]u8 = undefined;
-        const tl_label = std.fmt.bufPrint(&tl_buf, "時間変数: {s}", .{activeTimeAxisName(state)}) catch "時間変数";
-        var tl_trunc: [160]u8 = undefined;
-        const tl_shown = try truncateRightUtf8(self, tl_label, body.w - help_slot_w, 12, false, &tl_trunc);
-        try self.emitLeftSub(varTimeHeadRect(body, state), tl_shown);
-        if (state.time_axis_choices.len == 0) {
-            try self.emitTextVCenteredLeft(varTimeRowRect(body, state, 0), 10.0, "連番（sequence_index）", 12, t.text_secondary, false);
-        }
-        for (state.time_axis_choices, 0..) |choice, i| {
-            var label_buf: [160]u8 = undefined;
-            const label = timeChoiceLabel(&label_buf, choice);
-            const row_r = varTimeRowRect(body, state, i);
-            try self.recordPart(row_r, WidgetId.at(.time_row, i), false);
-            try self.emitListRow(row_r, WidgetId.at(.time_row, i), i, label, i == state.active_time_axis);
-        }
-        const scan_label = if (state.time_sources_scanned) "時間の候補を探し直す" else "時間の候補を探す";
-        try self.emitControl(varScanRectAt(body, state), .{ .kind = .scan_btn }, .control, .{}, scan_label, null, 12);
+        // One box around all the rows, over them (`013` FR-023).
+        try self.emitListFrame(geo.items.list);
     }
 
     // -----------------------------------------------------------------------
-    // Right panel (T070, `contracts/screen-layout.md` 3.2): the heading
-    // 「表示・解析設定」 and four sections that scroll together, over the right
-    // end of the 3D view with the card shadow. Without data every control is
-    // Disabled (UI-004).
+    // Right panel (`013` FR-007〜FR-013, contracts 2): the heading
+    // 「インスペクタ・解析」 with its 「?」 and three sections that scroll
+    // together, over the right end of the 3D view with the card shadow.
+    // 「選択中のレイヤー設定」 acts on the selected (active) layer; its parts
+    // carry the layer's position like the layer rows (index = position *
+    // choices + choice). Without data every control is Disabled (UI-004).
     // -----------------------------------------------------------------------
 
     pub const RightGeo = struct {
@@ -4143,23 +4650,56 @@ pub const StudioOverlay = struct {
         /// The column of the contents, unscrolled (`y` the viewport top, `h` all sections).
         content: Rect,
         offset: f32,
-        /// Sections (heading and contents), scrolled: 表示モード, 点と線, 断面, カラーマップ.
-        sections: [4]Rect,
+        /// Sections (heading and contents), scrolled: 選択中のレイヤー設定, 断面, 解析・集計.
+        sections: [3]Rect,
+        /// Sections folded by their ∨ (`013` FR-028): only their headings are drawn.
+        folded: std.EnumArray(SideSection, bool),
     };
 
-    const right_section_h = [4]f32{
-        // 表示モード: heading, the 4 choices.
-        left_section_header_h + left_ctrl_h + left_body_pad_bottom,
-        // 点と線: two rows of a label and a slider.
-        left_section_header_h + 2.0 * (left_sub_h + panel_slider_h) + left_gap + left_body_pad_bottom,
-        // 断面: heading with the switch, the 3 axes, the value and the slider.
-        left_section_header_h + left_ctrl_h + left_gap + left_sub_h + panel_slider_h + left_body_pad_bottom,
+    /// Rows of 「選択中のレイヤー設定」, in order (`013` FR-008).
+    const RightRow = enum { repr, scalar, color, colormap, opacity, points_lines };
+
+    /// Each row: its small label, then its controls.
+    const right_row_h = [_]f32{
+        // 表示モード: the 4 choices.
+        left_sub_h + left_ctrl_h,
+        // 変数: the dropdown.
+        left_sub_h + left_ctrl_h,
+        // カラー: スカラー・単色, then the 6 swatches.
+        left_sub_h + left_ctrl_h + left_gap + left_ctrl_h,
         // カラーマップ: the scalar name, the bar, min and max.
-        left_section_header_h + data_line_h + 4.0 + colormap_bar_h + 2.0 + data_line_h + left_body_pad_bottom,
+        left_sub_h + data_line_h + 4.0 + colormap_bar_h + 2.0 + data_line_h,
+        // 不透明度: the slider, then the 4 choices.
+        left_sub_h + panel_slider_h + left_gap + left_ctrl_h,
+        // 点と線: two rows of a label and a slider.
+        left_sub_h + 2.0 * (left_sub_h + panel_slider_h) + left_gap,
     };
+
+    /// Room for the line above 「点と線」 (`013` FR-023, contracts 9).
+    const right_points_rule_h: f32 = section_rule_pad * 2.0 + 1.0;
+
+    /// Heights of the 3 sections; a folded one keeps its heading (`013` FR-028).
+    /// 「点と線」 folds apart from the rows of 「選択中のレイヤー設定」 above it.
+    fn rightSectionHeights(folded: std.EnumArray(SideSection, bool)) [3]f32 {
+        const last = right_row_h.len - 1;
+        var layer: f32 = left_section_header_h + left_body_pad_bottom + right_points_rule_h + left_sub_h;
+        if (!folded.get(.layer_settings)) {
+            for (right_row_h[0..last]) |row_h| layer += row_h + left_gap;
+        }
+        if (!folded.get(.points_lines)) layer += right_row_h[last] - left_sub_h;
+        return .{
+            layer,
+            // 断面: heading with the switch, the 3 axes, the value and the slider.
+            left_section_header_h + (if (folded.get(.slice)) 0.0 else left_ctrl_h + left_gap + left_sub_h + panel_slider_h) + left_body_pad_bottom,
+            // 解析・集計: 「比較サマリ」 and its switch.
+            left_section_header_h + (if (folded.get(.analysis)) 0.0 else left_ctrl_h) + left_body_pad_bottom,
+        };
+    }
     const colormap_bar_h: f32 = 12.0;
     /// Room for 「0%」 / 「100%」 beside the slice slider.
     const slice_end_label_w: f32 = 34.0;
+    const right_switch_w: f32 = 40.0;
+    const right_switch_h: f32 = 22.0;
 
     fn rightGeo(self: *const StudioOverlay, state: UiSnapshotState) ?RightGeo {
         const shell = self.shellLayout(state);
@@ -4168,12 +4708,13 @@ pub const StudioOverlay = struct {
         const viewport = Rect{ .x = panel.x, .y = panel.y + left_heading_h, .w = panel.w, .h = @max(0.0, panel.h - left_heading_h) };
         const col_x = panel.x + left_pad_x;
         const col_w = @max(1.0, panel.w - left_pad_x * 2.0);
+        const section_h = rightSectionHeights(self.section_folded);
         var total: f32 = 0.0;
-        for (right_section_h) |h| total += h;
+        for (section_h) |h| total += h;
         const offset = std.math.clamp(self.panel_scroll.right_offset, 0.0, @max(0.0, total - viewport.h));
-        var sections: [4]Rect = undefined;
+        var sections: [3]Rect = undefined;
         var y = viewport.y - offset;
-        for (right_section_h, 0..) |h, i| {
+        for (section_h, 0..) |h, i| {
             sections[i] = .{ .x = col_x, .y = y, .w = col_w, .h = h };
             y += h;
         }
@@ -4184,6 +4725,7 @@ pub const StudioOverlay = struct {
             .content = .{ .x = col_x, .y = viewport.y, .w = col_w, .h = total },
             .offset = offset,
             .sections = sections,
+            .folded = self.section_folded,
         };
     }
 
@@ -4191,49 +4733,54 @@ pub const StudioOverlay = struct {
         return .{ .x = sec.x, .y = sec.y, .w = sec.w, .h = left_section_header_h };
     }
 
-    fn rightReprRect(geo: RightGeo, k: usize) Rect {
-        const sec = geo.sections[0];
-        return slotRect(.{ .x = sec.x, .y = sec.y + left_section_header_h, .w = sec.w, .h = left_ctrl_h }, representation_modes.len, k, slot_no_cap);
+    /// The 「?」 of the panel heading, at its right end.
+    fn rightHeadingHelpRect(geo: RightGeo) Rect {
+        return helpAtEnd(.{ .x = geo.heading.x + left_pad_x, .y = geo.heading.y, .w = @max(1.0, geo.heading.w - left_pad_x * 2.0 - panel_fold_w - 4.0), .h = geo.heading.h });
     }
 
-    /// Label row `k` (0 点の大きさ, 1 線幅) of 「点と線」.
-    fn rightSliderLabelRect(geo: RightGeo, k: usize) Rect {
-        const sec = geo.sections[1];
-        const y = sec.y + left_section_header_h + @as(f32, @floatFromInt(k)) * (left_sub_h + panel_slider_h + left_gap);
+    /// Small label of row `row` of 「選択中のレイヤー設定」; its controls are below it.
+    fn rightRowLabelRect(geo: RightGeo, row: RightRow) Rect {
+        const sec = geo.sections[0];
+        var y = sec.y + left_section_header_h;
+        if (row == .points_lines) {
+            // Below the rows of the section, or right below its heading while folded.
+            if (!geo.folded.get(.layer_settings)) {
+                for (right_row_h[0..@intFromEnum(row)]) |h| y += h + left_gap;
+            }
+            y += right_points_rule_h;
+        } else {
+            for (right_row_h[0..@intFromEnum(row)]) |h| y += h + left_gap;
+        }
         return .{ .x = sec.x, .y = y, .w = sec.w, .h = left_sub_h };
     }
 
-    fn rightSliderRect(geo: RightGeo, k: usize) Rect {
-        const l = rightSliderLabelRect(geo, k);
-        return .{ .x = l.x + 8.0, .y = l.y + left_sub_h, .w = @max(1.0, l.w - 16.0), .h = panel_slider_h };
+    /// The first control line of `row` (below its label).
+    fn rightRowCtrlRect(geo: RightGeo, row: RightRow) Rect {
+        const l = rightRowLabelRect(geo, row);
+        return .{ .x = l.x, .y = l.y + left_sub_h, .w = l.w, .h = left_ctrl_h };
     }
 
-    fn rightSliceToggleRect(geo: RightGeo) Rect {
-        const h = rightHeadRect(geo.sections[2]);
-        const w: f32 = 40.0;
-        const th: f32 = 22.0;
-        return .{ .x = h.x + h.w - w, .y = h.y + (h.h - th) * 0.5, .w = w, .h = th };
+    fn rightReprRect(geo: RightGeo, k: usize) Rect {
+        return slotRect(rightRowCtrlRect(geo, .repr), representation_modes.len, k, slot_no_cap);
     }
 
-    fn rightSliceAxisRect(geo: RightGeo, k: usize) Rect {
-        const sec = geo.sections[2];
-        return slotRect(.{ .x = sec.x, .y = sec.y + left_section_header_h, .w = sec.w, .h = left_ctrl_h }, 3, k, 64.0);
+    fn rightScalarRect(geo: RightGeo) Rect {
+        return rightRowCtrlRect(geo, .scalar);
     }
 
-    fn rightSliceValueRect(geo: RightGeo) Rect {
-        const sec = geo.sections[2];
-        return .{ .x = sec.x, .y = sec.y + left_section_header_h + left_ctrl_h + left_gap, .w = sec.w, .h = left_sub_h };
+    fn rightColorModeRect(geo: RightGeo, k: usize) Rect {
+        return slotRect(rightRowCtrlRect(geo, .color), layer_color_modes.len, k, slot_no_cap);
     }
 
-    /// Box of the slice position slider (between 「0%」 and 「100%」).
-    fn rightSliceTrackRect(geo: RightGeo) Rect {
-        const v = rightSliceValueRect(geo);
-        return .{ .x = v.x + slice_end_label_w, .y = v.y + left_sub_h, .w = @max(1.0, v.w - slice_end_label_w * 2.0), .h = panel_slider_h };
+    fn rightSwatchRect(geo: RightGeo, k: usize) Rect {
+        const pair = rightRowCtrlRect(geo, .color);
+        const row = Rect{ .x = pair.x, .y = pair.y + left_ctrl_h + left_gap, .w = pair.w, .h = left_ctrl_h };
+        return slotRect(row, layer_manager.studio_swatch_palette.len, k, 24.0);
     }
 
     fn rightColormapNameRect(geo: RightGeo) Rect {
-        const sec = geo.sections[3];
-        return .{ .x = sec.x, .y = sec.y + left_section_header_h, .w = sec.w, .h = data_line_h };
+        const l = rightRowLabelRect(geo, .colormap);
+        return .{ .x = l.x, .y = l.y + left_sub_h, .w = l.w, .h = data_line_h };
     }
 
     fn rightColormapBarRect(geo: RightGeo) Rect {
@@ -4246,42 +4793,175 @@ pub const StudioOverlay = struct {
         return .{ .x = b.x, .y = b.y + colormap_bar_h + 2.0, .w = b.w, .h = data_line_h };
     }
 
+    /// The colormap's name, bar and min / max: where its tip is shown (`013` data-model 2).
+    fn rightColormapArea(geo: RightGeo) Rect {
+        const n = rightColormapNameRect(geo);
+        const r = rightColormapRangeRect(geo);
+        return .{ .x = n.x, .y = n.y, .w = n.w, .h = r.y + r.h - n.y };
+    }
+
+    /// Box of the opacity slider (5〜100%).
+    fn rightOpacitySliderRect(geo: RightGeo) Rect {
+        const l = rightRowLabelRect(geo, .opacity);
+        return .{ .x = l.x + 8.0, .y = l.y + left_sub_h, .w = @max(1.0, l.w - 16.0), .h = panel_slider_h };
+    }
+
+    fn rightOpacityRect(geo: RightGeo, k: usize) Rect {
+        const s = rightOpacitySliderRect(geo);
+        const row = Rect{ .x = geo.sections[0].x, .y = s.y + panel_slider_h + left_gap, .w = geo.sections[0].w, .h = left_ctrl_h };
+        return slotRect(row, layer_opacity_choices.len, k, slot_no_cap);
+    }
+
+    /// Label row `k` (0 点の大きさ, 1 線幅) of 「点と線」.
+    fn rightSliderLabelRect(geo: RightGeo, k: usize) Rect {
+        const l = rightRowLabelRect(geo, .points_lines);
+        const y = l.y + left_sub_h + @as(f32, @floatFromInt(k)) * (left_sub_h + panel_slider_h + left_gap);
+        return .{ .x = l.x, .y = y, .w = l.w, .h = left_sub_h };
+    }
+
+    fn rightSliderRect(geo: RightGeo, k: usize) Rect {
+        const l = rightSliderLabelRect(geo, k);
+        return .{ .x = l.x + 8.0, .y = l.y + left_sub_h, .w = @max(1.0, l.w - 16.0), .h = panel_slider_h };
+    }
+
+    fn rightSliceToggleRect(geo: RightGeo) Rect {
+        const h = rightHeadRect(geo.sections[1]);
+        return .{ .x = h.x + h.w - right_switch_w, .y = h.y + (h.h - right_switch_h) * 0.5, .w = right_switch_w, .h = right_switch_h };
+    }
+
+    fn rightSliceAxisRect(geo: RightGeo, k: usize) Rect {
+        const sec = geo.sections[1];
+        return slotRect(.{ .x = sec.x, .y = sec.y + left_section_header_h, .w = sec.w, .h = left_ctrl_h }, 3, k, 64.0);
+    }
+
+    fn rightSliceValueRect(geo: RightGeo) Rect {
+        const sec = geo.sections[1];
+        return .{ .x = sec.x, .y = sec.y + left_section_header_h + left_ctrl_h + left_gap, .w = sec.w, .h = left_sub_h };
+    }
+
+    /// Box of the slice position slider (between 「0%」 and 「100%」).
+    fn rightSliceTrackRect(geo: RightGeo) Rect {
+        const v = rightSliceValueRect(geo);
+        return .{ .x = v.x + slice_end_label_w, .y = v.y + left_sub_h, .w = @max(1.0, v.w - slice_end_label_w * 2.0), .h = panel_slider_h };
+    }
+
+    /// 「比較サマリ」 of 「解析・集計」: its label and its switch at the right end.
+    fn rightCompareHudRowRect(geo: RightGeo) Rect {
+        const sec = geo.sections[2];
+        return .{ .x = sec.x, .y = sec.y + left_section_header_h, .w = sec.w, .h = left_ctrl_h };
+    }
+
+    fn rightCompareHudSwitchRect(geo: RightGeo) Rect {
+        const row = rightCompareHudRowRect(geo);
+        return .{ .x = row.x + row.w - right_switch_w, .y = row.y + (row.h - right_switch_h) * 0.5, .w = right_switch_w, .h = right_switch_h };
+    }
+
     /// The slice axes and position take input only with the slice on.
     fn sliceControlsEnabled(state: UiSnapshotState) bool {
         return state.has_dataset and state.slice_enabled;
     }
 
+    /// 「点と線」 takes input unless the selected layer is drawn 「面」 (`013` FR-011).
+    fn pointsLinesEnabled(state: UiSnapshotState) bool {
+        if (!state.has_dataset) return false;
+        const a = activeLayerIndex(state) orelse return true;
+        return state.layers[a].representation != .surface;
+    }
+
     /// Calls `v.visit(id, rect, disabled)` for every control of the right panel.
     fn walkRightParts(comptime R: type, geo: RightGeo, state: UiSnapshotState, v: anytype) ?R {
         const off = !state.has_dataset;
-        for (0..representation_modes.len) |k| {
-            if (v.visit(WidgetId.at(.repr, k), rightReprRect(geo, k), off)) |r| return r;
-        }
-        if (v.visit(.{ .kind = .point_slider }, rightSliderRect(geo, 0), off)) |r| return r;
-        if (v.visit(.{ .kind = .line_slider }, rightSliderRect(geo, 1), off or !state.wide_lines_supported)) |r| return r;
+        // The layer parts need a selected layer; without one they are Disabled
+        // and carry position 0.
+        const active = activeLayerIndex(state);
+        const layer_off = off or active == null;
+        const a = active orelse 0;
+        // The slice switch on its heading row, then the rows that fold (`013` FR-028).
         if (v.visit(.{ .kind = .slice_toggle }, rightSliceToggleRect(geo), off)) |r| return r;
-        for (0..3) |k| {
-            if (v.visit(WidgetId.at(.slice_axis, k), rightSliceAxisRect(geo, k), !sliceControlsEnabled(state))) |r| return r;
+        for (right_fold_sections) |sec| {
+            if (v.visit(WidgetId.at(.section_fold, @intFromEnum(sec)), rightSectionFoldRect(geo, sec), off)) |r| return r;
         }
-        if (v.visit(.{ .kind = .slice_track }, rightSliceTrackRect(geo), !sliceControlsEnabled(state))) |r| return r;
+        if (!geo.folded.get(.layer_settings)) {
+            if (walkRightLayerRows(R, geo, a, off, layer_off, v)) |r| return r;
+        }
+        if (!geo.folded.get(.points_lines)) {
+            const pl_off = !pointsLinesEnabled(state);
+            if (v.visit(.{ .kind = .point_slider }, rightSliderRect(geo, 0), pl_off)) |r| return r;
+            if (v.visit(.{ .kind = .line_slider }, rightSliderRect(geo, 1), pl_off or !state.wide_lines_supported)) |r| return r;
+        }
+        if (!geo.folded.get(.slice)) {
+            for (0..3) |k| {
+                if (v.visit(WidgetId.at(.slice_axis, k), rightSliceAxisRect(geo, k), !sliceControlsEnabled(state))) |r| return r;
+            }
+            if (v.visit(.{ .kind = .slice_track }, rightSliceTrackRect(geo), !sliceControlsEnabled(state))) |r| return r;
+        }
+        if (!geo.folded.get(.analysis)) {
+            if (v.visit(.{ .kind = .compare_hud_toggle }, rightCompareHudSwitchRect(geo), !compareHudAvailable(state))) |r| return r;
+        }
+        return null;
+    }
+
+    /// The sections of the right panel with a ∨, top to bottom.
+    const right_fold_sections = [_]SideSection{ .layer_settings, .points_lines, .slice, .analysis };
+
+    /// What folds right section `sec`: its heading row, for 断面 left of its switch.
+    fn rightSectionFoldRect(geo: RightGeo, sec: SideSection) Rect {
+        const head = rightSectionHeadRect(geo, sec);
+        if (sec == .slice) return sectionFoldRect(head, rightSliceToggleRect(geo).x - 6.0);
+        return sectionFoldRow(head);
+    }
+
+    /// The heading of right section `sec`.
+    fn rightSectionHeadRect(geo: RightGeo, sec: SideSection) Rect {
+        return switch (sec) {
+            .points_lines => rightRowLabelRect(geo, .points_lines),
+            .slice => rightHeadRect(geo.sections[1]),
+            .analysis => rightHeadRect(geo.sections[2]),
+            else => rightHeadRect(geo.sections[0]),
+        };
+    }
+
+    /// The rows of 「選択中のレイヤー設定」 above 「点と線」, for `walkRightParts`.
+    fn walkRightLayerRows(comptime R: type, geo: RightGeo, a: usize, off: bool, layer_off: bool, v: anytype) ?R {
+        for (0..representation_modes.len) |k| {
+            if (v.visit(WidgetId.at(.layer_repr, a * representation_modes.len + k), rightReprRect(geo, k), layer_off)) |r| return r;
+        }
+        if (v.visit(WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar)), rightScalarRect(geo), off)) |r| return r;
+        for (0..layer_color_modes.len) |k| {
+            if (v.visit(WidgetId.at(.layer_color_mode, a * layer_color_modes.len + k), rightColorModeRect(geo, k), layer_off)) |r| return r;
+        }
+        for (0..layer_manager.studio_swatch_palette.len) |k| {
+            if (v.visit(WidgetId.at(.layer_tint_swatch, a * layer_manager.studio_swatch_palette.len + k), rightSwatchRect(geo, k), layer_off)) |r| return r;
+        }
+        if (v.visit(.{ .kind = .colormap_area }, rightColormapArea(geo), off)) |r| return r;
+        if (v.visit(WidgetId.at(.layer_opacity_slider, a), rightOpacitySliderRect(geo), layer_off)) |r| return r;
+        for (0..layer_opacity_choices.len) |k| {
+            if (v.visit(WidgetId.at(.layer_opacity, a * layer_opacity_choices.len + k), rightOpacityRect(geo, k), layer_off)) |r| return r;
+        }
         return null;
     }
 
     fn hitTestRight(geo: RightGeo, state: UiSnapshotState, x: f32, y: f32) ?WidgetId {
         if (!geo.panel.contains(x, y)) return null;
+        if (panelFoldRect(geo.heading).contains(x, y)) return WidgetId.at(.panel_fold, @intFromEnum(PanelSide.right));
         if (!geo.viewport.contains(x, y)) return .{ .kind = .card };
         const V = struct {
             x: f32,
             y: f32,
+            /// 「点と線」 takes input: the line slider of a 1 px only device then
+            /// answers itself (`activate` gives no feedback and no action).
+            points_lines_on: bool,
             fn visit(s: *const @This(), id: WidgetId, r: Rect, disabled: bool) ?WidgetId {
                 // Sliders take the press a little around the track.
-                const area = if (id.kind == .point_slider or id.kind == .line_slider or id.kind == .slice_track) grow(r, 8.0, 2.0) else r;
+                const slider = id.kind == .point_slider or id.kind == .line_slider or id.kind == .slice_track or id.kind == .layer_opacity_slider;
+                const area = if (slider) grow(r, 8.0, 2.0) else r;
                 if (!area.contains(s.x, s.y)) return null;
+                if (!disabled) return id;
                 // Disabled: consumed, no action (the panel's background).
-                return if (disabled and id.kind != .line_slider) .{ .kind = .card } else id;
+                return if (id.kind == .line_slider and s.points_lines_on) id else .{ .kind = .card };
             }
         };
-        const v = V{ .x = x, .y = y };
+        const v = V{ .x = x, .y = y, .points_lines_on = pointsLinesEnabled(state) };
         return walkRightParts(WidgetId, geo, state, &v) orelse .{ .kind = .card };
     }
 
@@ -4332,68 +5012,93 @@ pub const StudioOverlay = struct {
 
     fn emitRightPanel(self: *StudioOverlay, layout: Layout, state: UiSnapshotState, geo: RightGeo) !void {
         const t = self.tok;
-        const disp = state.display;
         const off = !state.has_dataset;
+        const active = activeLayerIndex(state);
+        const layer_off = off or active == null;
+        const a = active orelse 0;
         // Over the 3D view: the card shadow (UI-005), the fill and the hairline border.
         try self.emitShadow(geo.panel, 0.0, t.shadow_card);
         try self.emitRoundedRect(geo.panel, 0.0, t.surface_card);
         try self.emitThinRect(.{ .x = geo.panel.x, .y = geo.panel.y, .w = 1.0, .h = geo.panel.h }, t.border_hairline);
-        try self.emitTextVCenteredLeft(geo.heading, left_pad_x, "表示・解析設定", 14, t.text_primary, false);
+        try self.emitTextVCenteredLeft(geo.heading, left_pad_x, right_panel_title, 14, t.text_primary, false);
+        try self.emitHelpMark(rightHeadingHelpRect(geo), .right_panel);
+        try self.emitControl(panelFoldRect(geo.heading), WidgetId.at(.panel_fold, @intFromEnum(PanelSide.right)), .icon_button, .{}, panelFoldLabel(.right, true), null, 14);
 
         try self.beginClip(shell_layout.rectPx(layout.shell, geo.viewport, state.ui_scale));
-        const titles = [4][]const u8{ "表示モード", "点と線", "断面", "カラーマップ" };
-        for (geo.sections, 0..) |sec, i| {
-            try self.emitTextVCenteredLeft(rightHeadRect(sec), 0.0, titles[i], 13, t.text_primary, false);
+        for ([_]SideSection{ .layer_settings, .slice, .analysis }, right_section_titles) |sec, title| {
+            try self.emitSectionHeading(rightSectionHeadRect(geo, sec), rightSectionFoldRect(geo, sec), title, false, sec, off);
         }
-
-        // 表示モード
-        for (representation_modes, 0..) |mode, k| {
-            try self.emitControl(rightReprRect(geo, k), WidgetId.at(.repr, k), .control, .{ .active = !off and disp.representation == mode, .disabled = off }, representation_labels[k], null, 12);
-        }
-
-        // 点と線
-        var p_buf: [32]u8 = undefined;
-        const p_val = std.fmt.bufPrint(&p_buf, "{d:.0} px", .{disp.point_size_px}) catch "";
-        try self.emitRightSliderLabel(withoutHelpSlot(rightSliderLabelRect(geo, 0)), "点の大きさ", p_val, off);
-        try self.emitSlider(rightSliderRect(geo, 0), .{ .kind = .point_slider }, pointSizeFraction(disp.point_size_px), off);
-        var l_buf: [32]u8 = undefined;
-        const l_val = if (state.wide_lines_supported)
-            std.fmt.bufPrint(&l_buf, "{d:.1} px", .{disp.line_width_px}) catch ""
-        else
-            "1 px 固定";
-        try self.emitRightSliderLabel(withoutHelpSlot(rightSliderLabelRect(geo, 1)), "線幅", l_val, off);
-        try self.emitSlider(rightSliderRect(geo, 1), .{ .kind = .line_slider }, lineWidthFraction(disp.line_width_px), off or !state.wide_lines_supported);
-
-        // 断面
+        // The lines above 点と線, 断面 and 解析・集計 (`013` FR-023, contracts 9).
+        try self.emitSectionRule(geo.panel, rightRowLabelRect(geo, .points_lines).y - section_rule_pad - 1.0);
+        for (geo.sections[1..]) |sec| try self.emitSectionRule(geo.panel, sec.y);
+        // 点と線: a section of its own, its heading like the others.
+        try self.emitSectionHeading(rightSectionHeadRect(geo, .points_lines), rightSectionFoldRect(geo, .points_lines), right_layer_labels[@intFromEnum(RightRow.points_lines)], false, .points_lines, off);
+        const lv: ?LayerRowView = if (active) |i| state.layers[i] else null;
+        if (!geo.folded.get(.layer_settings)) try self.emitRightLayerRows(state, geo, lv, a, off, layer_off);
+        if (!geo.folded.get(.points_lines)) try self.emitRightPointsLines(state, geo);
         try self.emitSwitch(rightSliceToggleRect(geo), .{ .kind = .slice_toggle }, state.has_dataset and state.slice_enabled, off);
-        const slice_on = sliceControlsEnabled(state);
-        const axis_labels = [_][]const u8{ "X軸", "Y軸", "Z軸" };
-        const axes = [_]plane_slice.Axis{ .x, .y, .z };
-        for (axes, 0..) |ax, k| {
-            try self.emitControl(rightSliceAxisRect(geo, k), WidgetId.at(.slice_axis, k), .control, .{ .active = slice_on and state.slice_axis == ax, .disabled = !slice_on }, axis_labels[k], null, 12);
+        if (!geo.folded.get(.slice)) try self.emitRightSlice(state, geo);
+        if (!geo.folded.get(.analysis)) {
+            // 解析・集計: the comparison summary, with two layers or more (`013` FR-013).
+            const hud_off = !compareHudAvailable(state);
+            try self.emitTextVCenteredLeft(rightCompareHudRowRect(geo), 0.0, compare_hud_label, 12, if (hud_off) t.text_disabled else t.text_primary, false);
+            try self.emitSwitch(rightCompareHudSwitchRect(geo), .{ .kind = .compare_hud_toggle }, !hud_off and state.comparison.show_compare_hud, hud_off);
         }
-        const track = rightSliceTrackRect(geo);
-        const pos_t = if (std.math.isFinite(state.slice_pos)) std.math.clamp(state.slice_pos, 0.0, 1.0) else 0.5;
-        try self.emitSlider(track, .{ .kind = .slice_track }, pos_t, !slice_on);
-        const end_color = if (slice_on) t.text_secondary else t.text_disabled;
-        try self.emitTextVCenteredLeft(.{ .x = track.x - slice_end_label_w, .y = track.y, .w = slice_end_label_w, .h = track.h }, 0.0, "0%", 11, end_color, true);
-        try self.emitTextVCenteredLeft(.{ .x = track.x + track.w + 6.0, .y = track.y, .w = slice_end_label_w - 6.0, .h = track.h }, 0.0, "100%", 11, end_color, true);
-        // The current value above the thumb.
-        var pct_buf: [16]u8 = undefined;
-        const pct: u32 = @intFromFloat(@round(pos_t * 100.0));
-        const pct_str = std.fmt.bufPrint(&pct_buf, "{d}%", .{pct}) catch "";
-        const vbox = rightSliceValueRect(geo);
-        const thumb_x = track.x + track.w * pos_t;
-        const label_w: f32 = 40.0;
-        const lx = std.math.clamp(thumb_x - label_w * 0.5, vbox.x, vbox.x + vbox.w - label_w);
-        try self.emitTextCentered(.{ .x = lx, .y = vbox.y, .w = label_w, .h = vbox.h }, pct_str, 11, end_color, true);
 
-        // カラーマップ
+        try self.endClip();
+    }
+
+    /// The rows of 「選択中のレイヤー設定」 above 「点と線」 (`013` FR-008).
+    fn emitRightLayerRows(self: *StudioOverlay, state: UiSnapshotState, geo: RightGeo, lv: ?LayerRowView, a: usize, off: bool, layer_off: bool) !void {
+        const t = self.tok;
+        const row_color = if (off) t.text_disabled else t.text_secondary;
+        for (std.enums.values(RightRow), right_layer_labels) |row, label| {
+            if (row == .points_lines) continue;
+            try self.emitTextVCenteredLeft(rightRowLabelRect(geo, row), 0.0, label, 12, row_color, false);
+        }
+
+        // 表示モード: the selected layer's own value (`013` FR-009).
+        var repr_seg: [representation_modes.len]SegmentChoice = undefined;
+        for (representation_modes, 0..) |mode, k| {
+            const on = if (lv) |row| row.representation == mode else false;
+            repr_seg[k] = .{ .rect = rightReprRect(geo, k), .id = WidgetId.at(.layer_repr, a * representation_modes.len + k), .label = representation_labels[k], .selected = on, .disabled = layer_off };
+        }
+        try self.emitSegmented(&repr_seg, 11);
+
+        // 変数
+        var scalar_buf: [160]u8 = undefined;
+        const scalar_name = if (off) "—" else scalarChoiceLabel(&scalar_buf, state, state.active_scalar_idx);
+        try self.emitDropdownButton(rightScalarRect(geo), .scalar, scalar_name, off);
+
+        // カラー: with 「スカラー」 the swatches are faint, unframed and none is
+        // selected; pressing one still switches to 単色 (`012` FR-014).
+        const color_mode: layer_manager.LayerColorMode = if (lv) |row| row.color_mode else .scalar_colormap;
+        var color_seg: [layer_color_modes.len]SegmentChoice = undefined;
+        for (layer_color_mode_labels, 0..) |lbl, k| {
+            color_seg[k] = .{ .rect = rightColorModeRect(geo, k), .id = WidgetId.at(.layer_color_mode, a * layer_color_modes.len + k), .label = lbl, .selected = lv != null and color_mode == layer_color_modes[k], .disabled = layer_off };
+        }
+        try self.emitSegmented(&color_seg, 11);
+        const scalar = color_mode == .scalar_colormap;
+        const tint_sel = if (scalar or lv == null) null else layerTintChoiceIndex(lv.?.tint_rgb);
+        const swatch_alpha: f32 = (if (scalar) layer_tint_scalar_alpha else 1.0) * (if (layer_off) t.disabled_opacity else 1.0);
+        for (layer_manager.studio_swatch_palette, 0..) |pal, k| {
+            const sw_r = rightSwatchRect(geo, k);
+            const sw_id = WidgetId.at(.layer_tint_swatch, a * layer_manager.studio_swatch_palette.len + k);
+            try self.recordPart(sw_r, sw_id, layer_off);
+            if (tint_sel != null and tint_sel.? == k) {
+                try self.emitRoundedRect(grow(sw_r, 2.0, 2.0), t.radius_sm + 2.0, t.text_primary);
+            }
+            try self.emitRoundedRect(sw_r, t.radius_sm, .{ pal[0], pal[1], pal[2], swatch_alpha });
+            try self.emitHairline(sw_r, t.radius_sm, if (!layer_off and self.hover_id.eql(sw_id)) t.text_primary else design_tokens.withOpacity(t.border_strong, if (layer_off) t.disabled_opacity else 1.0));
+        }
+
+        // カラーマップ: the selected layer's variable and range (as before).
+        try self.recordPart(rightColormapArea(geo), .{ .kind = .colormap_area }, off);
         var name_buf: [160]u8 = undefined;
         var name_trunc: [160]u8 = undefined;
         const name_r = rightColormapNameRect(geo);
-        const scalar_name = if (off) "—" else scalarChoiceLabel(&name_buf, state, state.active_scalar_idx);
-        const shown_name = try truncateRightUtf8(self, scalar_name, name_r.w, 12, false, &name_trunc);
+        const colormap_name = if (off) "—" else scalarChoiceLabel(&name_buf, state, state.active_scalar_idx);
+        const shown_name = try truncateRightUtf8(self, colormap_name, name_r.w, 12, false, &name_trunc);
         try self.emitTextVCenteredLeft(name_r, 0.0, shown_name, 12, if (off) t.text_disabled else t.accent_primary, false);
         if (!off) {
             const bar = rightColormapBarRect(geo);
@@ -4409,11 +5114,66 @@ pub const StudioOverlay = struct {
             const max_w = (try self.measureText(max_str, 11, true)).width;
             try self.emitTextVCenteredLeft(.{ .x = range.x + range.w - max_w, .y = range.y, .w = max_w, .h = range.h }, 0.0, max_str, 11, t.text_secondary, true);
         }
-        // Without data the 「?」 are Disabled too, like every part of the panel (`contracts/screen-layout.md` 3.2).
-        for (help_right_topics) |topic| {
-            if (self.helpRect(layout, state, topic)) |r| try self.emitHelpMarkFlags(r, topic, off);
+
+        // 不透明度: the slider (5〜100%), the value after the label, and the 4 choices (`013` FR-010).
+        const opacity = if (lv) |row| std.math.clamp(row.opacity, layer_manager.min_layer_opacity, 1.0) else 1.0;
+        if (lv != null) {
+            var op_buf: [16]u8 = undefined;
+            const op_str = std.fmt.bufPrint(&op_buf, "{d}%", .{@as(u32, @intFromFloat(@round(opacity * 100.0)))}) catch "";
+            const label = rightRowLabelRect(geo, .opacity);
+            const w = (try self.measureText(op_str, 12, true)).width;
+            try self.emitTextVCenteredLeft(.{ .x = label.x + label.w - w, .y = label.y, .w = w, .h = label.h }, 0.0, op_str, 12, row_color, true);
         }
-        try self.endClip();
+        try self.emitSlider(rightOpacitySliderRect(geo), WidgetId.at(.layer_opacity_slider, a), (opacity - layer_manager.min_layer_opacity) / (1.0 - layer_manager.min_layer_opacity), layer_off);
+        const op_sel = if (lv) |row| layerOpacityChoiceIndex(row.opacity) else null;
+        for (layer_opacity_labels, 0..) |lbl, k| {
+            try self.emitChoiceButton(rightOpacityRect(geo, k), WidgetId.at(.layer_opacity, a * layer_opacity_choices.len + k), lbl, op_sel != null and op_sel.? == k, layer_off, 11);
+        }
+    }
+
+    /// 点と線 (the whole view; Disabled while the selected layer is 「面」)
+    fn emitRightPointsLines(self: *StudioOverlay, state: UiSnapshotState, geo: RightGeo) !void {
+        const disp = state.display;
+        const pl_off = !pointsLinesEnabled(state);
+        var p_buf: [32]u8 = undefined;
+        const p_val = std.fmt.bufPrint(&p_buf, "{d:.0} px", .{disp.point_size_px}) catch "";
+        try self.emitRightSliderLabel(rightSliderLabelRect(geo, 0), "点の大きさ", p_val, pl_off);
+        try self.emitSlider(rightSliderRect(geo, 0), .{ .kind = .point_slider }, pointSizeFraction(disp.point_size_px), pl_off);
+        var l_buf: [32]u8 = undefined;
+        const l_val = if (state.wide_lines_supported)
+            std.fmt.bufPrint(&l_buf, "{d:.1} px", .{disp.line_width_px}) catch ""
+        else
+            "1 px 固定";
+        try self.emitRightSliderLabel(rightSliderLabelRect(geo, 1), "線幅", l_val, pl_off);
+        try self.emitSlider(rightSliderRect(geo, 1), .{ .kind = .line_slider }, lineWidthFraction(disp.line_width_px), pl_off or !state.wide_lines_supported);
+    }
+
+    /// 断面: the 3 axes, the value and the slider (its switch is in the heading).
+    fn emitRightSlice(self: *StudioOverlay, state: UiSnapshotState, geo: RightGeo) !void {
+        const t = self.tok;
+        const slice_on = sliceControlsEnabled(state);
+        const axis_labels = [_][]const u8{ "X軸", "Y軸", "Z軸" };
+        const axes = [_]plane_slice.Axis{ .x, .y, .z };
+        var axis_seg: [axes.len]SegmentChoice = undefined;
+        for (axes, 0..) |ax, k| {
+            axis_seg[k] = .{ .rect = rightSliceAxisRect(geo, k), .id = WidgetId.at(.slice_axis, k), .label = axis_labels[k], .selected = slice_on and state.slice_axis == ax, .disabled = !slice_on };
+        }
+        try self.emitSegmented(&axis_seg, 12);
+        const track = rightSliceTrackRect(geo);
+        const pos_t = if (std.math.isFinite(state.slice_pos)) std.math.clamp(state.slice_pos, 0.0, 1.0) else 0.5;
+        try self.emitSlider(track, .{ .kind = .slice_track }, pos_t, !slice_on);
+        const end_color = if (slice_on) t.text_secondary else t.text_disabled;
+        try self.emitTextVCenteredLeft(.{ .x = track.x - slice_end_label_w, .y = track.y, .w = slice_end_label_w, .h = track.h }, 0.0, "0%", 11, end_color, true);
+        try self.emitTextVCenteredLeft(.{ .x = track.x + track.w + 6.0, .y = track.y, .w = slice_end_label_w - 6.0, .h = track.h }, 0.0, "100%", 11, end_color, true);
+        // The current value above the thumb.
+        var pct_buf: [16]u8 = undefined;
+        const pct: u32 = @intFromFloat(@round(pos_t * 100.0));
+        const pct_str = std.fmt.bufPrint(&pct_buf, "{d}%", .{pct}) catch "";
+        const vbox = rightSliceValueRect(geo);
+        const thumb_x = track.x + track.w * pos_t;
+        const label_w: f32 = 40.0;
+        const lx = std.math.clamp(thumb_x - label_w * 0.5, vbox.x, vbox.x + vbox.w - label_w);
+        try self.emitTextCentered(.{ .x = lx, .y = vbox.y, .w = label_w, .h = vbox.h }, pct_str, 11, end_color, true);
     }
 
     fn emitRightSliderLabel(self: *StudioOverlay, r: Rect, label: []const u8, value: []const u8, disabled: bool) !void {
@@ -4487,6 +5247,7 @@ pub const StudioOverlay = struct {
             .left_open = view.left_open,
             .right_open = view.right_open,
             .timeline_shown = timelineShown(state),
+            .timeline_thin = timelineThin(state),
         });
     }
 
@@ -4515,10 +5276,33 @@ pub const StudioOverlay = struct {
                 };
                 return leftPartRect(geo, state, id);
             },
-            .section => |sec| {
+            .layer_row => |i| {
                 const geo = self.leftGeo(state) orelse return null;
-                const headers = geo.headers orelse return null;
-                return headers[@intFromEnum(sec)];
+                return leftPartRect(geo, state, WidgetId.at(.layer_row, i));
+            },
+            .layer_add => |which| {
+                const geo = self.leftGeo(state) orelse return null;
+                return layerAddRect(geo, @intFromEnum(which));
+            },
+            .dropdown => |kind| return self.dropdownButtonRect(layout, state, kind),
+            .section_fold => |sec| {
+                const id = WidgetId.at(.section_fold, @intFromEnum(sec));
+                if (@intFromEnum(sec) < @intFromEnum(SideSection.layer_settings)) {
+                    const geo = self.leftGeo(state) orelse return null;
+                    return leftPartRect(geo, state, id);
+                }
+                const geo = self.rightGeo(state) orelse return null;
+                return rightPartRect(geo, state, id);
+            },
+            .panel_fold => |side| {
+                const shell = self.shellLayout(state);
+                const panel = (if (side == .left) shell.left_panel else shell.right_panel) orelse return null;
+                return panelFoldRect(.{ .x = panel.x, .y = panel.y, .w = panel.w, .h = left_heading_h });
+            },
+            .panel_band => |side| {
+                const shell = self.shellLayout(state);
+                const band = (if (side == .left) shell.left_band else shell.right_band) orelse return null;
+                return panelBandButtonRect(band);
             },
             .status_shortcuts => {
                 var st: StatusTexts = .{};
@@ -4526,9 +5310,21 @@ pub const StudioOverlay = struct {
             },
             .help => |topic| return self.helpRect(layout, state, topic),
             .card_close => return switch (self.transient) {
-                .settings_card => settingsGeoFor(layout.toolbar, layout.screen_w).close,
                 .help_card => |which| helpGeoFor(layout.screen_w, layout.screen_h, which).close,
                 else => null,
+            },
+            .prefs => |part| {
+                if (!self.preferences_open) return null;
+                const g = prefsGeoFor(layout.screen_w, layout.screen_h);
+                const id: WidgetId = switch (part) {
+                    .category => |c| return g.categories[@intFromEnum(c)],
+                    .close => return g.close,
+                    .theme => |k| WidgetId.at(.theme_choice, k),
+                    .background => |k| WidgetId.at(.bg_preset, k),
+                    .fps => |k| WidgetId.at(.prefs_fps, k),
+                    .toggle => |sw| WidgetId.at(.prefs_switch, @intFromEnum(sw)),
+                };
+                return self.prefsPartRect(g, state, id);
             },
             // T070: the switch of the right panel's 「断面」 section.
             .panel => |p| if (p == .slice) {
@@ -4572,18 +5368,12 @@ pub const StudioOverlay = struct {
                 break :blk if (i < n) labels[i] else null;
             },
             .menu_dropdown => if (self.menu_state.open) |open| menuDropdownRect(layout, open) else null,
-            .data_step_line => blk: {
-                const geo = self.leftGeo(state) orelse break :blk null;
-                const body = geo.bodies[0] orelse break :blk null;
-                if (dataLineCount(state) < 4) break :blk null;
-                break :blk dataLineRect(body, 3);
-            },
-            .left_section_header => |i| if (self.leftGeo(state)) |geo| (if (geo.headers) |h| (if (i < 3) h[i] else null) else null) else null,
-            .left_section_body => |i| if (self.leftGeo(state)) |geo| (if (i < 3) geo.bodies[i] else null) else null,
+            .data_step_line => if (self.leftGeo(state)) |geo| (if (geo.no_data == null) geo.items.step else null) else null,
+            .left_layer_list => if (self.leftGeo(state)) |geo| (if (geo.no_data == null) geo.items.list else null) else null,
             .left_viewport => if (self.leftGeo(state)) |geo| geo.viewport else null,
             .left_content => if (self.leftGeo(state)) |geo| geo.content else null,
             .left_no_data => if (self.leftGeo(state)) |geo| geo.no_data else null,
-            .right_section => |i| if (self.rightGeo(state)) |geo| (if (i < 4) geo.sections[i] else null) else null,
+            .right_section => |i| if (self.rightGeo(state)) |geo| (if (i < geo.sections.len) geo.sections[i] else null) else null,
             .right_viewport => if (self.rightGeo(state)) |geo| geo.viewport else null,
             .right_content => if (self.rightGeo(state)) |geo| geo.content else null,
             .toolbar_separator => |k| toolbarSeparatorAt(layout.toolbar, k),
@@ -4592,12 +5382,13 @@ pub const StudioOverlay = struct {
                 var st: StatusTexts = .{};
                 break :blk statusItemRects(shell.status_bar, st.texts(state))[i];
             },
-            .settings_card => if (self.transient == .settings_card) settingsGeoFor(layout.toolbar, layout.screen_w).card else null,
             .help_card => switch (self.transient) {
                 .help_card => |which| helpGeoFor(layout.screen_w, layout.screen_h, which).card,
                 else => null,
             },
             .tooltip => if (self.shownTip() != null) self.tip_rect else null,
+            .preferences => if (self.preferences_open) prefsGeoFor(layout.screen_w, layout.screen_h).card else null,
+            .prefs_items => if (self.preferences_open) prefsGeoFor(layout.screen_w, layout.screen_h).items else null,
         };
     }
 
@@ -4675,12 +5466,6 @@ pub const StudioOverlay = struct {
         return null;
     }
 
-    /// The box around the middle group (radius 6, hairline).
-    fn toolbarViewBox(toolbar: Rect) Rect {
-        const first = toolbarButtonRect(toolbar, toolbarIndexOf(.fit_all));
-        const last = toolbarButtonRect(toolbar, toolbarIndexOf(.preset_iso));
-        return .{ .x = first.x - 2.0, .y = first.y - 2.0, .w = last.x + last.w - first.x + 4.0, .h = first.h + 4.0 };
-    }
 
     /// FPS popup card: centered above the timeline fps button, kept on screen.
     fn fpsPopupRect(layout: Layout) Rect {
@@ -4716,7 +5501,7 @@ pub const StudioOverlay = struct {
         const widths = if (timelineCompact(bar))
             [_]f32{ 34.0, 34.0, 34.0, 58.0, 68.0 }
         else
-            [_]f32{ 34.0, 78.0, 34.0, 58.0, 68.0 };
+            shell_layout.timeline_btn_w;
         const gap: f32 = 6.0;
         var bx = bar.x + 14.0;
         for (0..index) |i| {
@@ -4740,6 +5525,39 @@ pub const StudioOverlay = struct {
     /// (18 high), its text at the right (`contracts/screen-layout.md` 1).
     fn timelineCounterRowRect(bar: Rect) Rect {
         return .{ .x = bar.x + 14.0, .y = bar.y + 38.0, .w = bar.w - 30.0, .h = 18.0 };
+    }
+
+    /// Width of the time variable dropdown of the playback bar, and of the
+    /// value 「=t」 right of it (`013` contracts 4; the one row's width
+    /// `shell_layout.timeline_row_w` is made of them).
+    const timeline_drop_w = shell_layout.timeline_drop_w;
+    const timeline_value_w = shell_layout.timeline_value_w;
+
+    /// The time variable dropdown of the playback bar (`013` contracts 4):
+    /// right of the counter on the buttons' row, on the second row of the
+    /// compact bar, alone on the thin bar of one-step data.
+    fn timelineDropdownRect(bar: Rect, state: UiSnapshotState) Rect {
+        if (timelineThin(state)) return .{ .x = bar.x + 14.0, .y = bar.y + 8.0, .w = @max(1.0, bar.w - 28.0), .h = 26.0 };
+        const right = bar.x + bar.w - shell_layout.timeline_pad_right - timeline_value_w - 4.0;
+        if (timelineCompact(bar)) {
+            // The second row has the counter at its left: the dropdown takes the rest.
+            const row = timelineCounterRowRect(bar);
+            const w = std.math.clamp(right - (row.x + shell_layout.timeline_counter_w), 1.0, timeline_drop_w);
+            return .{ .x = right - w, .y = row.y - 3.0, .w = w, .h = 22.0 };
+        }
+        return .{ .x = right - timeline_drop_w, .y = bar.y + 8.0, .w = timeline_drop_w, .h = 26.0 };
+    }
+
+    /// 「=t」 of the time variable, right of the dropdown.
+    fn timelineValueRect(bar: Rect, state: UiSnapshotState) Rect {
+        const d = timelineDropdownRect(bar, state);
+        return .{ .x = d.x + d.w + 4.0, .y = d.y, .w = timeline_value_w, .h = d.h };
+    }
+
+    /// The value shown on the time variable dropdown: the chosen one, or
+    /// 「連番（sequence_index）」 without any.
+    fn timelineAxisLabel(state: UiSnapshotState) []const u8 {
+        return if (state.time_axis_choices.len == 0) time_axis_fallback_label else activeTimeAxisName(state);
     }
 
     fn timelineScrubRect(bar: Rect) Rect {
@@ -5031,6 +5849,14 @@ pub const StudioOverlay = struct {
         return .{ .x = row.x + @as(f32, @floatFromInt(k)) * export_check_w, .y = row.y, .w = export_check_w, .h = row.h };
     }
 
+    /// ［連番PNG で書き出す］ of the `confirm_fallback` modal, left of ［やめる］
+    /// (`pickerCloseRect`).
+    pub fn exportFallbackAcceptRect(card: Rect) Rect {
+        const close_r = pickerCloseRect(card);
+        const w = export_fallback_accept_w;
+        return .{ .x = close_r.x - picker_btn_gap - w, .y = close_r.y, .w = w, .h = close_r.h };
+    }
+
     /// 「書き出し完了」 ［OK］, left of ［閉じる］.
     pub fn exportResultOkRect(card: Rect) Rect {
         const close_r = pickerCloseRect(card);
@@ -5157,11 +5983,24 @@ pub const StudioOverlay = struct {
         return .{ .x = row.x + row.w - 4.0 - 24.0, .y = row.y + 4.0, .w = 24.0, .h = 24.0 };
     }
 
+    /// Diameter of the tint dot of a layer row (`012` FR-015).
+    const layer_tint_dot_d: f32 = 8.0;
+    /// Opacity of the tint swatches while the layer is colored by 「スカラー」 (`012` FR-014).
+    const layer_tint_scalar_alpha: f32 = 0.35;
+
+    /// Tint dot of a layer row, between the eye and the name (`012` FR-015).
+    fn layerTintDotRect(row: Rect) Rect {
+        const eye = layerEyeRect(row);
+        return .{ .x = eye.x + eye.w + 6.0, .y = eye.y + (eye.h - layer_tint_dot_d) * 0.5, .w = layer_tint_dot_d, .h = layer_tint_dot_d };
+    }
+
     /// Name text between the eye and ［×］.
     fn layerNameRect(row: Rect) Rect {
         const eye = layerEyeRect(row);
         const rm = layerRemoveRect(row);
-        const x = eye.x + eye.w + 6.0;
+        // Right of the tint dot, after a gap of 6 (`012` FR-015).
+        const dot = layerTintDotRect(row);
+        const x = dot.x + dot.w + 6.0;
         return .{ .x = x, .y = eye.y, .w = @max(rm.x - 6.0 - x, 1.0), .h = eye.h };
     }
 
@@ -5187,61 +6026,6 @@ pub const StudioOverlay = struct {
 
     fn bannerCloseRect(box: Rect) Rect {
         return .{ .x = box.x + box.w - 8.0 - 28.0, .y = box.y + banner_pad, .w = 28.0, .h = 28.0 };
-    }
-
-    // Display Settings card rows (offsets from the card top).
-    const display_card_h: f32 = 292.0;
-
-    fn panelInner(card: Rect) Rect {
-        return .{ .x = card.x + panel_pad, .y = card.y, .w = card.w - panel_pad * 2.0, .h = card.h };
-    }
-
-    fn displayReprRect(card: Rect, index: usize) Rect {
-        const inner = panelInner(card);
-        const gap: f32 = 6.0;
-        const bw = (inner.w - gap * 3.0) / 4.0;
-        return .{ .x = inner.x + @as(f32, @floatFromInt(index)) * (bw + gap), .y = card.y + 54.0, .w = bw, .h = panel_btn_h };
-    }
-
-    fn displayBgRect(card: Rect, index: usize) Rect {
-        const inner = panelInner(card);
-        const gap: f32 = 6.0;
-        const bw = (inner.w - gap * 4.0) / 5.0;
-        return .{ .x = inner.x + @as(f32, @floatFromInt(index)) * (bw + gap), .y = card.y + 112.0, .w = bw, .h = panel_btn_h };
-    }
-
-    /// Hit / layout box of the point size slider (the track is drawn centered in it).
-    fn displayPointSliderRect(card: Rect) Rect {
-        const inner = panelInner(card);
-        return .{ .x = inner.x + 8.0, .y = card.y + 170.0, .w = inner.w - 16.0, .h = panel_slider_h };
-    }
-
-    fn displayLineSliderRect(card: Rect) Rect {
-        const inner = panelInner(card);
-        return .{ .x = inner.x + 8.0, .y = card.y + 216.0, .w = inner.w - 16.0, .h = panel_slider_h };
-    }
-
-    /// Theme choice `k` (0: ダーク, 1: ライト) at the right of the テーマ label (`UI-024`).
-    pub fn displayThemeRect(card: Rect, k: usize) Rect {
-        const w: f32 = 64.0;
-        const gap: f32 = 4.0;
-        const x0 = card.x + card.w - panel_pad - (w * 2.0 + gap);
-        return .{ .x = x0 + @as(f32, @floatFromInt(k)) * (w + gap), .y = card.y + 248.0, .w = w, .h = panel_btn_h };
-    }
-
-    fn hitTestDisplayCard(card: Rect, x: f32, y: f32) WidgetId {
-        for (0..representation_modes.len) |i| {
-            if (displayReprRect(card, i).contains(x, y)) return WidgetId.at(.repr, i);
-        }
-        for (0..background_presets.len) |i| {
-            if (displayBgRect(card, i).contains(x, y)) return WidgetId.at(.bg_preset, i);
-        }
-        if (grow(displayPointSliderRect(card), 8.0, 2.0).contains(x, y)) return .{ .kind = .point_slider };
-        if (grow(displayLineSliderRect(card), 8.0, 2.0).contains(x, y)) return .{ .kind = .line_slider };
-        for (0..2) |k| {
-            if (displayThemeRect(card, k).contains(x, y)) return WidgetId.at(.theme_choice, k);
-        }
-        return .{ .kind = .card };
     }
 
     // Variable card rows: header, scalar label, scalar rows, gap, time label,
@@ -5373,6 +6157,12 @@ pub const StudioOverlay = struct {
         try self.drawn_parts.append(self.gpa, .{ .id = id, .rect = r, .clip = self.segment_clip, .layer = self.part_layer, .disabled = disabled });
     }
 
+    /// Lists a drawn shape for the tests when `record_parts` is set (`013` T037).
+    fn recordShape(self: *StudioOverlay, kind: ShapeKind, r: Rect, radius: f32, fill: [4]f32) !void {
+        if (!self.record_parts) return;
+        try self.drawn_shapes.append(self.gpa, .{ .kind = kind, .rect = r, .radius = radius, .fill = fill });
+    }
+
     /// Draws a button / pill / row with State Layer colors from `design_tokens`.
     /// `StateStyle.container` already contains the State Layer and is drawn as-is.
     fn emitControl(
@@ -5389,31 +6179,117 @@ pub const StudioOverlay = struct {
         const t = self.tok;
         const style = design_tokens.widgetStyleFlags(t, role, self.widgetFlags(id, extra));
         const box = Rect{ .x = r.x, .y = r.y + style.offset_y_px, .w = r.w, .h = r.h };
-        const radius = if (role == .row) t.radius_sm else @min(t.radius_pill, box.h * 0.5);
+        // A square with slightly rounded corners, never a pill (`013` FR-021).
+        const radius = if (role == .row) t.radius_sm else @min(t.radius_md, box.h * 0.5);
 
+        if (role != .row) try self.recordShape(.control, box, radius, style.container);
         try self.emitRoundedRect(box, radius, style.container);
         try self.emitHairline(box, radius, style.border);
+        try self.emitControlContent(box, label, icon, px_size, style.content);
+    }
 
+    /// The icon and / or the label of a button, centered in `box`.
+    fn emitControlContent(self: *StudioOverlay, box: Rect, label: []const u8, icon: ?vector_icons.Icon, px_size: u16, content: [4]f32) !void {
         const icon_size = @min(18.0, @max(box.h - 10.0, 8.0));
         if (icon) |ic| {
             if (label.len == 0) {
-                try self.emitIconAA(ic, box.x + box.w * 0.5, box.y + box.h * 0.5, icon_size, style.content);
+                try self.emitIconAA(ic, box.x + box.w * 0.5, box.y + box.h * 0.5, icon_size, content);
                 return;
             }
             const text_w = (try self.measureText(label, px_size, false)).width;
             const gap: f32 = 6.0;
             const total = icon_size + gap + text_w;
             const start_x = box.x + @max((box.w - total) * 0.5, 4.0);
-            try self.emitIconAA(ic, start_x + icon_size * 0.5, box.y + box.h * 0.5, icon_size, style.content);
+            try self.emitIconAA(ic, start_x + icon_size * 0.5, box.y + box.h * 0.5, icon_size, content);
             const text_box = Rect{ .x = start_x + icon_size + gap, .y = box.y, .w = text_w, .h = box.h };
-            try self.emitTextVCenteredLeft(text_box, 0.0, label, px_size, style.content, false);
+            try self.emitTextVCenteredLeft(text_box, 0.0, label, px_size, content, false);
             return;
         }
-        if (label.len > 0) try self.emitTextCentered(box, label, px_size, style.content, false);
+        if (label.len > 0) try self.emitTextCentered(box, label, px_size, content, false);
     }
 
     fn emitPillButton(self: *StudioOverlay, r: Rect, id: WidgetId, label: []const u8, active: bool, px_size: u16) !void {
         try self.emitControl(r, id, .control, .{ .active = active }, label, null, px_size);
+    }
+
+    /// One choice of a segmented control (`013` FR-022).
+    const SegmentChoice = struct {
+        rect: Rect,
+        id: WidgetId,
+        label: []const u8,
+        selected: bool,
+        disabled: bool = false,
+        icon: ?vector_icons.Icon = null,
+    };
+
+    /// A segmented control (`013` FR-022, contracts 9): one box around the
+    /// choices, a thin line between two choices unless one of them is the
+    /// selected one, and the selected one filled gray inside the box. The
+    /// choices keep their own rects as parts.
+    fn emitSegmented(self: *StudioOverlay, choices: []const SegmentChoice, px_size: u16) !void {
+        if (choices.len == 0) return;
+        const t = self.tok;
+        var x0 = choices[0].rect.x;
+        var y0 = choices[0].rect.y;
+        var x1 = x0 + choices[0].rect.w;
+        var y1 = y0 + choices[0].rect.h;
+        var all_off = true;
+        for (choices) |c| {
+            x0 = @min(x0, c.rect.x);
+            y0 = @min(y0, c.rect.y);
+            x1 = @max(x1, c.rect.x + c.rect.w);
+            y1 = @max(y1, c.rect.y + c.rect.h);
+            all_off = all_off and c.disabled;
+        }
+        const frame = Rect{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+        const radius = @min(t.radius_md, frame.h * 0.5);
+        const frame_border = design_tokens.withOpacity(t.border_hairline, if (all_off) t.disabled_opacity else 1.0);
+        try self.recordShape(.segment_frame, frame, radius, .{ 0.0, 0.0, 0.0, 0.0 });
+        try self.emitHairline(frame, radius, frame_border);
+        for (choices, 0..) |c, k| {
+            try self.recordPart(c.rect, c.id, c.disabled);
+            const opacity: f32 = if (c.disabled) t.disabled_opacity else 1.0;
+            const flags = self.widgetFlags(c.id, .{ .disabled = c.disabled });
+            const inner = segmentInnerRect(c.rect);
+            if (c.selected) {
+                const fill = design_tokens.withOpacity(design_tokens.segmentSelectedFill(t), opacity);
+                try self.recordShape(.segment_fill, inner, t.radius_sm, fill);
+                try self.emitRoundedRect(inner, t.radius_sm, fill);
+            } else if (flags.pressed or flags.hovered) {
+                const alpha = if (flags.pressed) t.state_pressed_alpha else t.state_hover_alpha;
+                try self.emitRoundedRect(inner, t.radius_sm, design_tokens.withOpacity(t.text_primary, alpha));
+            }
+            if (k > 0 and !c.selected and !choices[k - 1].selected) {
+                const prev = choices[k - 1].rect;
+                const line = Rect{ .x = @round((prev.x + prev.w + c.rect.x) * 0.5 - 0.5), .y = frame.y + 7.0, .w = 1.0, .h = @max(1.0, frame.h - 14.0) };
+                try self.recordShape(.segment_divider, line, 0.0, frame_border);
+                try self.emitThinRect(line, frame_border);
+            }
+            const content = design_tokens.withOpacity(if (c.selected) t.text_primary else t.text_secondary, opacity);
+            try self.emitControlContent(c.rect, c.label, c.icon, px_size, content);
+        }
+    }
+
+    /// The gray fill (selected) or the hover layer of a segment choice: a
+    /// little inside the box.
+    fn segmentInnerRect(r: Rect) Rect {
+        return .{ .x = r.x + 2.0, .y = r.y + 3.0, .w = @max(1.0, r.w - 4.0), .h = @max(1.0, r.h - 6.0) };
+    }
+
+    /// A button that picks a value, apart from the others (the opacity and
+    /// CRF presets, `013` contracts 9): the one equal to the current value is
+    /// filled gray like a selected segment, not blue.
+    fn emitChoiceButton(self: *StudioOverlay, r: Rect, id: WidgetId, label: []const u8, selected: bool, disabled: bool, px_size: u16) !void {
+        try self.recordPart(r, id, disabled);
+        const t = self.tok;
+        const style = design_tokens.widgetStyleFlags(t, .control, self.widgetFlags(id, .{ .disabled = disabled }));
+        const box = Rect{ .x = r.x, .y = r.y + style.offset_y_px, .w = r.w, .h = r.h };
+        const radius = @min(t.radius_md, box.h * 0.5);
+        const fill = if (selected) design_tokens.withOpacity(design_tokens.segmentSelectedFill(t), if (disabled) t.disabled_opacity else 1.0) else style.container;
+        try self.recordShape(.control, box, radius, fill);
+        try self.emitRoundedRect(box, radius, fill);
+        try self.emitHairline(box, radius, style.border);
+        try self.emitControlContent(box, label, null, px_size, style.content);
     }
 
     /// Emits a vector icon and switches its solid strokes to the anti-aliased
@@ -5588,6 +6464,8 @@ pub const StudioOverlay = struct {
         const phys_baseline = baseline_y * s;
         var idx: usize = 0;
         const params = [4]f32{ 0.0, 0.0, 0.0, 1.0 };
+        // Physical box around the glyph quads, for `drawn_texts`.
+        var ink = [4]f32{ std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
 
         while (idx < text.len) {
             const cp = nextUtf8Codepoint(text, &idx);
@@ -5602,8 +6480,16 @@ pub const StudioOverlay = struct {
                 const gw: f32 = @floatFromInt(gm.size_px[0]);
                 const gh: f32 = @floatFromInt(gm.size_px[1]);
                 try self.emitQuadPx(gx, gy, gx + gw, gy + gh, gm.uv_min, gm.uv_max, color, params);
+                ink = .{ @min(ink[0], gx), @min(ink[1], gy), @max(ink[2], gx + gw), @max(ink[3], gy + gh) };
             }
             pen_x += gm.advance_px;
+        }
+        if (self.record_parts and ink[0] < ink[2]) {
+            try self.drawn_texts.append(self.gpa, .{
+                .rect = .{ .x = ink[0] / s, .y = ink[1] / s, .w = (ink[2] - ink[0]) / s, .h = (ink[3] - ink[1]) / s },
+                .clip = self.segment_clip,
+                .layer = self.part_layer,
+            });
         }
     }
 
@@ -5645,9 +6531,12 @@ pub const StudioOverlay = struct {
         const bar = layout.toolbar;
         // A full-width bar (an SDF rect with no rounding, like the panels' cards).
         try self.emitRoundedRect(bar, 0.0, t.surface_card);
-        // The middle group in one box (`contracts/screen-layout.md` 2.3).
-        const box = toolbarViewBox(bar);
-        try self.emitHairline(box, 6.0, t.border_hairline);
+        // The 5 views and the 2 themes are segmented controls (`013` FR-022,
+        // contracts 9); the views have no selected one.
+        var views: [5]SegmentChoice = undefined;
+        var n_views: usize = 0;
+        var themes: [2]SegmentChoice = undefined;
+        var n_themes: usize = 0;
         for (toolbar_buttons, 0..) |btn, idx| {
             if (idx > 0 and toolbar_buttons[idx - 1].group != btn.group) {
                 try self.emitThinRect(toolbarSeparatorRect(bar, idx), t.border_hairline);
@@ -5658,15 +6547,22 @@ pub const StudioOverlay = struct {
             const label = if (toolbarIconOnly(bar, idx)) "" else btn.label;
             const icon = if (toolbarIconOnly(bar, idx)) btn.compact_icon else btn.icon;
             switch (btn.kind) {
+                .fit_all, .preset_front, .preset_top, .preset_side, .preset_iso => {
+                    views[n_views] = .{ .rect = r, .id = id, .label = label, .selected = false, .icon = icon };
+                    n_views += 1;
+                    if (n_views == views.len) try self.emitSegmented(views[0..n_views], 13);
+                },
                 .theme_dark, .theme_light => {
                     const want: design_tokens.ThemeMode = if (btn.kind == .theme_dark) .dark else .light;
-                    try self.emitPillButton(r, id, btn.label, state.display.theme == want, 13);
+                    themes[n_themes] = .{ .rect = r, .id = id, .label = btn.label, .selected = state.display.theme == want };
+                    n_themes += 1;
+                    if (n_themes == themes.len) try self.emitSegmented(themes[0..n_themes], 13);
                 },
-                // The primary action (the blue).
-                .open_export => try self.emitControl(r, id, .accent, .{}, label, icon, 13),
+                // A button with a border like ［開く］, not blue (`013` contracts 9).
+                .open_export => try self.emitControl(r, id, .control, .{}, label, icon, 13),
                 .open_settings, .open_help => {
                     const active = switch (btn.kind) {
-                        .open_settings => self.transient == .settings_card,
+                        .open_settings => self.preferences_open,
                         else => self.transient == .help_card,
                     };
                     try self.emitControl(r, id, .control, .{ .active = active }, "", btn.icon, 13);
@@ -5762,6 +6658,13 @@ pub const StudioOverlay = struct {
         }
     }
 
+    /// One-step data: the thin bar with the time variable dropdown only (`013` FR-016).
+    fn emitTimelineThin(self: *StudioOverlay, layout: Layout, state: UiSnapshotState) !void {
+        const bar = layout.timeline_bar;
+        try self.emitCard(bar, self.tok.radius_lg);
+        try self.emitDropdownButton(timelineDropdownRect(bar, state), .time_axis, timelineAxisLabel(state), false);
+    }
+
     fn emitTimelineBar(self: *StudioOverlay, layout: Layout, state: UiSnapshotState) !void {
         const t = self.tok;
         const bar = layout.timeline_bar;
@@ -5786,23 +6689,32 @@ pub const StudioOverlay = struct {
         const fps_str = std.fmt.bufPrint(&fps_buf, "{d} fps", .{@as(u32, @intFromFloat(@round(fps_val)))}) catch "30 fps";
         try self.emitPillButton(timelineBtnRect(bar, fps_btn_index), WidgetId.at(.timeline_btn, fps_btn_index), fps_str, self.fps_popup_open, 12);
 
-        // Counter with the active time variable name (FR-013).
+        // Counter, then the time variable as a dropdown and its value (FR-013,
+        // `013` contracts 4).
         const total = @max(@as(u32, 1), state.total_steps);
         const cur_idx = @min(state.step_index, total - 1);
-        const t_val = if (std.math.isFinite(state.step_time)) state.step_time else 0.0;
-        const axis_name = activeTimeAxisName(state);
         var counter_buf: [96]u8 = undefined;
-        const counter_str = std.fmt.bufPrint(&counter_buf, "{d:0>3} / {d:0>3}  {s}={d:.2}", .{ cur_idx + 1, total, axis_name, t_val }) catch "001 / 001";
+        const counter_str = std.fmt.bufPrint(&counter_buf, "{d:0>3} / {d:0>3}", .{ cur_idx + 1, total }) catch "001 / 001";
         var counter_trunc: [96]u8 = undefined;
         try self.emitHelpMark(fpsHelpRect(bar), .playback_fps);
         const fps_help = fpsHelpRect(bar);
-        // Right of the buttons, or (compact) the row under them; cut at the right as before.
+        const drop = timelineDropdownRect(bar, state);
+        try self.emitDropdownButton(drop, .time_axis, timelineAxisLabel(state), false);
+        var value_buf: [48]u8 = undefined;
+        var t_buf: [40]u8 = undefined;
+        const value_str = std.fmt.bufPrint(&value_buf, "={s}", .{stepTimeShown(&t_buf, state.step_time, state.step_time_float32, state.step_time_missing)}) catch "";
+        var value_trunc: [48]u8 = undefined;
+        const value_r = timelineValueRect(bar, state);
+        try self.emitTextVCenteredLeft(value_r, 0.0, try truncateRightUtf8(self, value_str, value_r.w, 13, true, &value_trunc), 13, t.text_primary, true);
+        // Left of the dropdown: right of the buttons, or (compact) on the row
+        // under them; cut at the right as before.
         const row = timelineCounterRowRect(bar);
-        const counter_max_w = if (compact) row.w else @max(40.0, bar.x + bar.w - 16.0 - (fps_help.x + fps_help.w + 12.0));
+        const counter_left = if (compact) row.x else fps_help.x + fps_help.w + 12.0;
+        const counter_max_w = @max(1.0, drop.x - 8.0 - counter_left);
         const counter_shown = try truncateRightUtf8(self, counter_str, counter_max_w, 13, true, &counter_trunc);
         const counter_size = try self.measureText(counter_shown, 13, true);
         const counter_box = Rect{
-            .x = bar.x + bar.w - 16.0 - counter_size.width,
+            .x = drop.x - 8.0 - counter_size.width,
             .y = if (compact) row.y else bar.y + 8.0,
             .w = counter_size.width,
             .h = if (compact) row.h else 26.0,
@@ -5818,6 +6730,188 @@ pub const StudioOverlay = struct {
         try self.emitSlider(slider_box, .{ .kind = .timeline_scrub }, frac, false);
     }
 
+    // -----------------------------------------------------------------------
+    // Dropdown (`013` contracts 3, research 3): a button with the value and ▼,
+    // and its list as the one `Transient`, opened and closed like the FPS popup.
+    // -----------------------------------------------------------------------
+
+    /// The open dropdown, or `null`.
+    pub fn openDropdownKind(self: *const StudioOverlay) ?DropdownKind {
+        return switch (self.transient) {
+            .dropdown => |kind| kind,
+            else => null,
+        };
+    }
+
+    /// The open dropdown while no modal covers it (drawn and hit-tested).
+    fn dropdownShown(self: *const StudioOverlay) ?DropdownKind {
+        if (self.file_picker_open or self.export_modal_open or self.preferences_open or self.exportResultShown()) return null;
+        return self.openDropdownKind();
+    }
+
+    /// Opens the `kind` list by `anchor` (its button), closing the other open
+    /// `Transient`, with its chosen row in view. Nothing opens under a modal.
+    fn openDropdownAt(self: *StudioOverlay, kind: DropdownKind, anchor: Rect, state: UiSnapshotState) void {
+        if (self.file_picker_open or self.export_modal_open or self.preferences_open or self.exportResultShown()) return;
+        self.setTransient(.{ .dropdown = kind });
+        self.dropdown_anchor = anchor;
+        const total = dropdownRowCount(state, kind);
+        const shown = @min(total, dropdown_max_rows);
+        const chosen = dropdownChosenRow(state, kind) orelse 0;
+        self.dropdownScrollPtr(kind).* = if (chosen < shown) 0 else chosen + 1 - shown;
+    }
+
+    fn dropdownScrollPtr(self: *StudioOverlay, kind: DropdownKind) *usize {
+        return switch (kind) {
+            .scalar => &self.scalar_scroll,
+            .time_axis => &self.time_scroll,
+        };
+    }
+
+    /// First row shown (the scroll, kept within the rows).
+    fn dropdownFirstRow(self: *const StudioOverlay, state: UiSnapshotState, kind: DropdownKind) usize {
+        const scroll = switch (kind) {
+            .scalar => self.scalar_scroll,
+            .time_axis => self.time_scroll,
+        };
+        const total = dropdownRowCount(state, kind);
+        return @min(scroll, total - @min(total, dropdown_max_rows));
+    }
+
+    /// Rows of the `kind` list: the parser default and the scalars; or the
+    /// time variables (「連番（sequence_index）」 alone without any) and the scan row.
+    fn dropdownRowCount(state: UiSnapshotState, kind: DropdownKind) usize {
+        return switch (kind) {
+            .scalar => 1 + state.scalar_choices.len,
+            .time_axis => @max(state.time_axis_choices.len, 1) + 1,
+        };
+    }
+
+    fn dropdownShownRows(state: UiSnapshotState, kind: DropdownKind) usize {
+        return @min(dropdownRowCount(state, kind), dropdown_max_rows);
+    }
+
+    /// Row of the current value, or `null` (none chosen).
+    fn dropdownChosenRow(state: UiSnapshotState, kind: DropdownKind) ?usize {
+        switch (kind) {
+            .scalar => {
+                const i = state.active_scalar_idx orelse return 0;
+                return if (i < state.scalar_choices.len) i + 1 else 0;
+            },
+            .time_axis => {
+                if (state.time_axis_choices.len == 0) return 0;
+                return if (state.active_time_axis < state.time_axis_choices.len) state.active_time_axis else null;
+            },
+        }
+    }
+
+    /// Text of row `row` of the `kind` list.
+    fn dropdownRowLabel(buf: []u8, state: UiSnapshotState, kind: DropdownKind, row: usize) []const u8 {
+        switch (kind) {
+            .scalar => return scalarChoiceLabel(buf, state, if (row == 0) null else row - 1),
+            .time_axis => {
+                if (row + 1 == dropdownRowCount(state, kind)) return if (state.time_sources_scanned) rescan_time_label else scan_time_label;
+                if (state.time_axis_choices.len == 0) return time_axis_fallback_label;
+                return timeChoiceLabel(buf, state.time_axis_choices[row]);
+            },
+        }
+    }
+
+    /// What pressing row `row` of the `kind` list does.
+    fn dropdownRowAction(state: UiSnapshotState, kind: DropdownKind, row: usize) UiAction {
+        switch (kind) {
+            .scalar => return .{ .set_active_scalar = if (row == 0) null else row - 1 },
+            .time_axis => {
+                if (row + 1 == dropdownRowCount(state, kind)) return .scan_time_sources;
+                // 「連番（sequence_index）」 alone is what is used already.
+                if (state.time_axis_choices.len == 0) return .none;
+                return .{ .set_time_axis = @intCast(row) };
+            },
+        }
+    }
+
+    /// The button of the `kind` dropdown on the screen of `state`, or `null`
+    /// while it is not drawn. 「変数」 comes with the right panel (`013` T014),
+    /// the time variable with the playback bar (`013` T028).
+    fn dropdownButtonRect(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, kind: DropdownKind) ?Rect {
+        return switch (kind) {
+            .scalar => if (self.rightGeo(state)) |geo| (if (geo.folded.get(.layer_settings)) null else rightScalarRect(geo)) else null,
+            .time_axis => if (timelineShown(state)) timelineDropdownRect(layout.timeline_bar, state) else null,
+        };
+    }
+
+    /// The button the open list hangs from: the drawn button, else the one it was opened by.
+    fn dropdownAnchor(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, kind: DropdownKind) Rect {
+        return self.dropdownButtonRect(layout, state, kind) orelse self.dropdown_anchor;
+    }
+
+    /// The list (`013` contracts 3): at most `dropdown_max_rows` rows, below its
+    /// button from its left end, above it when it does not fit below, 8 inside the window.
+    fn dropdownListRect(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, kind: DropdownKind) Rect {
+        const anchor = self.dropdownAnchor(layout, state, kind);
+        const rows: f32 = @floatFromInt(dropdownShownRows(state, kind));
+        const h = dropdown_pad * 2.0 + rows * dropdown_item_h;
+        const w = @min(@max(anchor.w, dropdown_min_w), @max(1.0, layout.screen_w - 16.0));
+        const x = std.math.clamp(anchor.x, 8.0, @max(8.0, layout.screen_w - 8.0 - w));
+        const below = anchor.y + anchor.h + dropdown_gap;
+        const y = if (below + h <= layout.screen_h - 8.0) below else @max(8.0, anchor.y - dropdown_gap - h);
+        return .{ .x = x, .y = y, .w = w, .h = h };
+    }
+
+    /// Slot `i` of the rows shown.
+    fn dropdownItemRect(list: Rect, i: usize) Rect {
+        return .{
+            .x = list.x + dropdown_pad,
+            .y = list.y + dropdown_pad + @as(f32, @floatFromInt(i)) * dropdown_item_h,
+            .w = list.w - dropdown_pad * 2.0,
+            .h = dropdown_item_h,
+        };
+    }
+
+    /// The closed dropdown (`013` contracts 3): its value at the left and ▼ at the right end.
+    fn emitDropdownButton(self: *StudioOverlay, r: Rect, kind: DropdownKind, value: []const u8, disabled: bool) !void {
+        const t = self.tok;
+        const id = WidgetId.at(.dropdown_button, @intFromEnum(kind));
+        const open = if (self.openDropdownKind()) |k| k == kind else false;
+        try self.emitControl(r, id, .control, .{ .active = open, .disabled = disabled }, "", null, 12);
+        const icon_w: f32 = 20.0;
+        const color = if (disabled) t.text_disabled else t.text_primary;
+        var buf: [160]u8 = undefined;
+        const shown = try truncateRightUtf8(self, value, @max(1.0, r.w - 10.0 - icon_w), 12, false, &buf);
+        try self.emitTextVCenteredLeft(.{ .x = r.x, .y = r.y, .w = @max(1.0, r.w - icon_w), .h = r.h }, 10.0, shown, 12, color, false);
+        try self.emitIconAA(.disclosure_open, r.x + r.w - icon_w * 0.5 - 4.0, r.y + r.h * 0.5, 12.0, if (disabled) t.text_disabled else t.text_secondary);
+    }
+
+    /// The open list: the rows shown, the chosen one checked, and a thin
+    /// thumb at the right when it scrolls.
+    fn emitDropdownList(self: *StudioOverlay, layout: Layout, state: UiSnapshotState, kind: DropdownKind) !void {
+        const t = self.tok;
+        const list = self.dropdownListRect(layout, state, kind);
+        self.part_layer = .transient;
+        defer self.part_layer = .shell;
+        try self.recordPart(list, .{ .kind = .dropdown_list }, false);
+        try self.emitCardStyled(list, t.radius_md, t.surface_modal, t.shadow_card);
+        const total = dropdownRowCount(state, kind);
+        const first = self.dropdownFirstRow(state, kind);
+        const shown = dropdownShownRows(state, kind);
+        const chosen = dropdownChosenRow(state, kind);
+        for (0..shown) |i| {
+            const row = first + i;
+            var buf: [160]u8 = undefined;
+            const id = WidgetId.at(.dropdown_item, row);
+            const r = dropdownItemRect(list, i);
+            try self.recordPart(r, id, false);
+            try self.emitListRow(r, id, row, dropdownRowLabel(&buf, state, kind, row), chosen != null and chosen.? == row);
+        }
+        if (total > shown) {
+            const track_h = list.h - dropdown_pad * 2.0;
+            const thumb_h = @max(12.0, track_h * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(total)));
+            const ratio = @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(total - shown));
+            const thumb = Rect{ .x = list.x + list.w - 4.0, .y = list.y + dropdown_pad + (track_h - thumb_h) * ratio, .w = 2.0, .h = thumb_h };
+            try self.emitRoundedRect(thumb, 1.0, t.border_strong);
+        }
+    }
+
     /// YouTube-style FPS menu above the fps button; the current rate is checked.
     fn emitFpsPopup(self: *StudioOverlay, layout: Layout, state: UiSnapshotState) !void {
         const t = self.tok;
@@ -5830,65 +6924,6 @@ pub const StudioOverlay = struct {
             const active = @abs(cur_fps - preset_fps) < 0.5;
             try self.emitListRow(fpsOptionRect(pop, i), WidgetId.at(.fps_option, i), i, label, active);
         }
-    }
-
-    fn emitDisplayCard(self: *StudioOverlay, layout: Layout, state: UiSnapshotState) !void {
-        const t = self.tok;
-        const c = layout.display_section;
-        const disp = state.display;
-        try self.emitCard(c, t.radius_lg);
-
-        try self.emitTextVCenteredLeft(.{ .x = c.x, .y = c.y + 8.0, .w = c.w, .h = 24.0 }, panel_pad, "表示設定", 15, t.text_primary, false);
-
-        try self.emitPanelLabel(c, 36.0, "表現モード");
-        for (representation_modes, 0..) |mode, i| {
-            try self.emitControl(
-                displayReprRect(c, i),
-                WidgetId.at(.repr, i),
-                .control,
-                .{ .active = disp.representation == mode },
-                representation_labels[i],
-                representation_icons[i],
-                12,
-            );
-        }
-
-        try self.emitPanelLabel(c, 94.0, "背景");
-        for (background_presets, 0..) |preset, i| {
-            const r = displayBgRect(c, i);
-            try self.emitControl(r, WidgetId.at(.bg_preset, i), .control, .{ .active = disp.bg_preset == preset }, background_labels[i], null, 11);
-            // Color swatch of the preset under the current theme.
-            if (preset.rgb(disp.theme)) |rgb| {
-                const sw = Rect{ .x = r.x + r.w * 0.5 - 7.0, .y = r.y + r.h - 6.0, .w = 14.0, .h = 3.0 };
-                try self.emitRoundedRect(sw, 1.5, .{ rgb[0], rgb[1], rgb[2], 1.0 });
-            }
-        }
-
-        var p_buf: [48]u8 = undefined;
-        const p_label = std.fmt.bufPrint(&p_buf, "粒子サイズ: {d:.0} px", .{disp.point_size_px}) catch "粒子サイズ";
-        try self.emitPanelLabel(c, 152.0, p_label);
-        try self.emitSlider(displayPointSliderRect(c), .{ .kind = .point_slider }, pointSizeFraction(disp.point_size_px), false);
-
-        var l_buf: [64]u8 = undefined;
-        const l_label = if (state.wide_lines_supported)
-            std.fmt.bufPrint(&l_buf, "線幅: {d:.1} px", .{disp.line_width_px}) catch "線幅"
-        else
-            "線幅: このGPUでは 1 px 固定";
-        try self.emitPanelLabel(c, 198.0, l_label);
-        try self.emitSlider(displayLineSliderRect(c), .{ .kind = .line_slider }, lineWidthFraction(disp.line_width_px), !state.wide_lines_supported);
-
-        const theme_r = displayThemeRect(c, 0);
-        try self.emitTextVCenteredLeft(.{ .x = c.x, .y = theme_r.y, .w = c.w, .h = theme_r.h }, panel_pad, "テーマ", 12, t.text_secondary, false);
-        const theme_labels = [_][]const u8{ "ダーク", "ライト" };
-        const theme_modes = [_]design_tokens.ThemeMode{ .dark, .light };
-        for (theme_labels, 0..) |lbl, k| {
-            try self.emitPillButton(displayThemeRect(c, k), WidgetId.at(.theme_choice, k), lbl, disp.theme == theme_modes[k], 12);
-        }
-    }
-
-    fn emitPanelLabel(self: *StudioOverlay, card: Rect, offset_y: f32, text: []const u8) !void {
-        const box = Rect{ .x = card.x, .y = card.y + offset_y, .w = card.w, .h = panel_label_h };
-        try self.emitTextVCenteredLeft(box, panel_pad, text, 12, self.tok.text_secondary, false);
     }
 
     /// Selectable list row (role `.row`): alternate tint, hover / press layer,
@@ -5932,8 +6967,9 @@ pub const StudioOverlay = struct {
         const caption = if (state.has_dataset and state.total_steps > 1) blk: {
             const total = state.total_steps;
             const cur = @min(state.step_index, total - 1) + 1;
-            const t_val = if (std.math.isFinite(state.step_time)) state.step_time else 0.0;
-            break :blk std.fmt.bufPrint(&buf, "{s}  [{d:0>3}/{d:0>3} t={d:.2}]", .{ label, cur, total, t_val }) catch label;
+            var t_buf: [40]u8 = undefined;
+            const t_str = stepTimeText(&t_buf, state.step_time, state.step_time_float32);
+            break :blk std.fmt.bufPrint(&buf, "{s}  [{d:0>3}/{d:0>3} t={s}]", .{ label, cur, total, t_str }) catch label;
         } else label;
 
         var trunc_buf: [192]u8 = undefined;
@@ -5962,12 +6998,17 @@ pub const StudioOverlay = struct {
     /// `emitModalFrame` with the footer ［閉じる］ at `close_r` (the export
     /// settings modal's compact form has its own).
     fn emitModalFrameWithClose(self: *StudioOverlay, layout: Layout, card: Rect, title: []const u8, close_r: Rect) !void {
+        try self.emitModalFrameLabeled(layout, card, title, close_r, "閉じる");
+    }
+
+    /// `emitModalFrameWithClose` with `close_label` on the footer button.
+    fn emitModalFrameLabeled(self: *StudioOverlay, layout: Layout, card: Rect, title: []const u8, close_r: Rect, close_label: []const u8) !void {
         const t = self.tok;
         try self.emitSolidRect(.{ .x = 0.0, .y = 0.0, .w = layout.screen_w, .h = layout.screen_h }, t.scrim);
         try self.emitCardStyled(card, t.radius_lg, t.surface_modal, t.shadow_modal);
         try self.emitTextVCenteredLeft(.{ .x = card.x, .y = card.y + 12.0, .w = card.w - 60.0, .h = 28.0 }, 16.0, title, 16, t.text_primary, false);
         try self.emitControl(modalCloseXRect(card), .{ .kind = .modal_close_x }, .icon_button, .{}, "", .close, 12);
-        try self.emitControl(close_r, .{ .kind = .modal_close_btn }, .control, .{}, "閉じる", null, 13);
+        try self.emitControl(close_r, .{ .kind = .modal_close_btn }, .control, .{}, close_label, null, 13);
     }
 
     /// Export settings modal (`contracts/screen-layout.md` 7, FR-031): the
@@ -5992,27 +7033,21 @@ pub const StudioOverlay = struct {
         // 「出力タイプ＆形式」: the tabs in one box, then the formats of the tab.
         try self.emitExportHeading(exportHeadingRect(c, 0), "出力タイプ＆形式", .export_output_type);
         const tab = ExportTab.ofFormat(s.format);
-        const tabs_box = exportInnerRect(c, m.tabs_y, m.ctrl_h);
-        try self.emitRoundedRect(tabs_box, 6.0, t.surface_control);
+        // A segmented control, the chosen tab filled gray (`013` FR-022).
+        var tab_seg: [export_tab_labels.len]SegmentChoice = undefined;
         for (export_tab_labels, 0..) |label, k| {
-            const r = exportTabRect(c, k);
-            const id = WidgetId.at(.export_tab, k);
-            if (@intFromEnum(tab) == k) {
-                // The chosen tab: the accent face, no hover layer.
-                try self.recordPart(r, id, false);
-                try self.emitRoundedRect(r, 6.0, t.accent_primary);
-                try self.emitTextCentered(r, label, 13, t.text_on_accent, false);
-            } else {
-                try self.emitControl(r, id, .row, .{}, label, null, 13);
-            }
-            if (k > 0) try self.emitThinRect(.{ .x = r.x, .y = r.y + 6.0, .w = 1.0, .h = r.h - 12.0 }, t.border_hairline);
+            tab_seg[k] = .{ .rect = exportTabRect(c, k), .id = WidgetId.at(.export_tab, k), .label = label, .selected = @intFromEnum(tab) == k };
         }
-        try self.emitHairline(tabs_box, 6.0, t.border_hairline);
+        try self.emitSegmented(&tab_seg, 13);
         try self.emitExportRowLabel(c, exportRowCtrlRect(c, m.format_y), "形式");
+        var format_seg: [export_formats.len]SegmentChoice = undefined;
+        var n_format: usize = 0;
         for (export_formats, 0..) |f, i| {
             if (ExportTab.ofFormat(f) != tab) continue;
-            try self.emitPillButton(exportFormatRect(c, i), WidgetId.at(.export_format, i), export_format_labels[i], s.format == f, 12);
+            format_seg[n_format] = .{ .rect = exportFormatRect(c, i), .id = WidgetId.at(.export_format, i), .label = export_format_labels[i], .selected = s.format == f };
+            n_format += 1;
         }
+        try self.emitSegmented(format_seg[0..n_format], 12);
 
         // 「動き」: the effective choice only; a note for still images.
         const anim_row = exportAnimRowRect(c);
@@ -6021,20 +7056,26 @@ pub const StudioOverlay = struct {
             try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画は、今のステップを 1 枚書き出します", 12, t.text_secondary, false);
         } else {
             const shown = effectiveAnimMode(s.anim_choice, state.total_steps);
+            var anim_seg: [gui_anim_labels.len]SegmentChoice = undefined;
             for (gui_anim_labels, 0..) |label, k| {
                 const mode: GuiAnimMode = @enumFromInt(k);
-                const flags = design_tokens.StateFlags{ .active = mode == shown, .disabled = !mode.selectable(state.total_steps) };
-                try self.emitControl(exportAnimRect(c, k), WidgetId.at(.export_anim_mode, k), .control, flags, label, null, 12);
+                anim_seg[k] = .{ .rect = exportAnimRect(c, k), .id = WidgetId.at(.export_anim_mode, k), .label = label, .selected = mode == shown, .disabled = !mode.selectable(state.total_steps) };
             }
+            try self.emitSegmented(&anim_seg, 12);
         }
 
         // 「大きさ」 in two lines: the chosen one only.
         try self.emitExportRowLabelHelp(c, exportSizeRect(c, 0), "大きさ", .export_size);
-        var size_buf: [64]u8 = undefined;
-        for (std.enums.values(ExportSizeChoice), 0..) |choice, k| {
-            const label = self.exportSizeChoiceText(&size_buf, choice, state);
-            try self.emitPillButton(exportSizeRect(c, k), WidgetId.at(.export_size_choice, k), label, s.size_choice == choice, 12);
+        // One segmented control a line.
+        const size_choices = std.enums.values(ExportSizeChoice);
+        var size_bufs: [size_choices.len][64]u8 = undefined;
+        var size_seg: [size_choices.len]SegmentChoice = undefined;
+        for (size_choices, 0..) |choice, k| {
+            const label = self.exportSizeChoiceText(&size_bufs[k], choice, state);
+            size_seg[k] = .{ .rect = exportSizeRect(c, k), .id = WidgetId.at(.export_size_choice, k), .label = label, .selected = s.size_choice == choice };
         }
+        try self.emitSegmented(size_seg[0 .. export_size_line1_presets + 1], 12);
+        try self.emitSegmented(size_seg[export_size_line1_presets + 1 ..], 12);
         if (s.size_choice == .custom) try self.emitExportCustomSize(c);
 
         // Settings rows of the chosen format.
@@ -6338,8 +7379,66 @@ pub const StudioOverlay = struct {
                 try self.emitModalFrame(layout, c, "書き出し失敗");
                 try self.emitWrappedLines(text_box, self.export_result_text.items, t.status_error);
             },
+            .confirm_fallback => try self.emitExportFallbackPrompt(layout, c),
             .closed, .configuring => {},
         }
+    }
+
+    /// Lines of the `confirm_fallback` modal in `card` (`012` contracts/gui-behavior.md 1).
+    const FallbackPromptLines = struct {
+        /// 「探した場所」 line `k`.
+        fn tried(card: Rect, k: usize) Rect {
+            return .{ .x = card.x + 20.0, .y = card.y + 94.0 + @as(f32, @floatFromInt(k)) * 18.0, .w = card.w - 40.0, .h = 18.0 };
+        }
+        /// The PNG-sequence line, right below the last of `tried_count`
+        /// 「探した場所」 lines (at `max_tried` lines it sits where it always did).
+        fn frames(card: Rect, tried_count: usize) Rect {
+            return .{ .x = card.x + 20.0, .y = card.y + 100.0 + @as(f32, @floatFromInt(tried_count)) * 18.0, .w = card.w - 40.0, .h = 18.0 };
+        }
+    };
+
+    /// Reason lines box (up to 2 wrapped lines of 13px from y + 52).
+    fn exportFallbackReasonRect(card: Rect) Rect {
+        return .{ .x = card.x + 20.0, .y = card.y + 52.0, .w = card.w - 40.0, .h = banner_line_h };
+    }
+
+    /// 「動画を書き出せません」: the reason, where ffmpeg was looked for, the
+    /// PNG-sequence name, and ［連番PNG で書き出す］ / ［やめる］.
+    fn emitExportFallbackPrompt(self: *StudioOverlay, layout: Layout, c: Rect) !void {
+        const t = self.tok;
+        const p = self.export_fallback orelse FallbackPrompt{ .reason = .ffmpeg_not_found, .codec = self.export_settings.video_codec };
+        try self.emitModalFrameLabeled(layout, c, ui_state.fallback_prompt_title, pickerCloseRect(c), ui_state.fallback_prompt_cancel_label);
+
+        var reason_buf: [256]u8 = undefined;
+        const reason = ui_state.fallbackPromptReasonText(&reason_buf, p);
+        const reason_box = exportFallbackReasonRect(c);
+        var lines: [2][]const u8 = undefined;
+        const n = wrapByEstimate(reason, banner_path_px, reason_box.w, &lines);
+        for (lines[0..n], 0..) |line, li| {
+            const r = Rect{ .x = reason_box.x, .y = reason_box.y + @as(f32, @floatFromInt(li)) * banner_line_h, .w = reason_box.w, .h = banner_line_h };
+            try self.emitTextVCenteredLeft(r, 0.0, line, banner_path_px, t.status_warning, false);
+        }
+
+        for (p.triedSlice(), 0..) |cand, k| {
+            var prefix_buf: [64]u8 = undefined;
+            var path_buf: [640]u8 = undefined;
+            const prefix = ui_state.fallbackPromptTriedPrefix(&prefix_buf, cand.source);
+            const r = FallbackPromptLines.tried(c, k);
+            const prefix_w = (try self.measureText(prefix, 12, false)).width;
+            try self.emitTextVCenteredLeft(r, 0.0, prefix, 12, t.text_secondary, false);
+            // A long path keeps its end (the file name), like the ffmpeg line.
+            const path_box = Rect{ .x = r.x + prefix_w, .y = r.y, .w = @max(r.w - prefix_w, 1.0), .h = r.h };
+            const shown = try truncateLeftUtf8(self, cand.path, path_box.w, 12, false, &path_buf);
+            try self.emitTextVCenteredLeft(path_box, 0.0, shown, 12, t.text_secondary, false);
+        }
+
+        var frames_buf: [640]u8 = undefined;
+        var frames_shown: [640]u8 = undefined;
+        const frames = ui_state.fallbackPromptFramesLine(&frames_buf, self.export_file_name.items);
+        const fr = FallbackPromptLines.frames(c, p.triedSlice().len);
+        try self.emitTextVCenteredLeft(fr, 0.0, try truncateRightUtf8(self, frames, fr.w, banner_path_px, false, &frames_shown), banner_path_px, t.text_primary, false);
+
+        try self.emitControl(exportFallbackAcceptRect(c), .{ .kind = .export_fallback_accept }, .accent, .{}, ui_state.fallbackPromptAcceptLabel(p.reason), null, 13);
     }
 
     /// Up to `banner_max_lines` lines of `text` from `first` downward (full path / reason).
@@ -6376,6 +7475,18 @@ pub const StudioOverlay = struct {
         return state.has_dataset and state.comparison.show_compare_hud and visibleLayerRowCount(state) >= 2;
     }
 
+    /// Id of the `ordinal`-th visible layer in list order (a row of the
+    /// comparison summary card, a pane), or `null`.
+    fn visibleLayerIdAt(state: UiSnapshotState, ordinal: usize) ?u32 {
+        var n: usize = 0;
+        for (state.layers) |lv| {
+            if (!lv.visible) continue;
+            if (n == ordinal) return lv.id;
+            n += 1;
+        }
+        return null;
+    }
+
     /// Visible layer rows in list order (the panes' order), at most the pane count.
     fn visiblePaneRows(state: UiSnapshotState, out: *[layer_manager.ComparisonPaneGrid.max_panes]LayerRowView) usize {
         var n: usize = 0;
@@ -6398,11 +7509,53 @@ pub const StudioOverlay = struct {
     /// Settings card. A label is the visible part's width − 24 wide (at most
     /// 220); a pane whose label would be narrower than 48 gets none (`null`).
     /// Returns the pane count (0 unless side by side with 2+ panes).
-    fn paneLabelRects(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, out: *[layer_manager.ComparisonPaneGrid.max_panes]?Rect) usize {
-        if (!state.has_dataset or state.comparison.layout != .side_by_side) return 0;
+    /// Half width (logical) of the band around a pane divider that takes the pointer.
+    const pane_divider_grab: f32 = 4.0;
+    /// Narrowest pane a divider drag leaves (logical, `013` FR-030).
+    pub const pane_min_w: f32 = 120.0;
+
+    /// Side-by-side panes of the 3D view of `state` (logical, `layout.shell.scene`)
+    /// with the column widths of `state.comparison.pane_split`; `null` without
+    /// two or more visible layers side by side.
+    fn scenePaneGrid(layout: Layout, state: UiSnapshotState) ?layer_manager.ComparisonPaneGrid {
+        if (!state.has_dataset or state.comparison.layout != .side_by_side) return null;
         var rows: [layer_manager.ComparisonPaneGrid.max_panes]LayerRowView = undefined;
         const n = visiblePaneRows(state, &rows);
-        if (n < 2) return 0;
+        if (n < 2) return null;
+        const scene = layout.shell.scene;
+        return layer_manager.computeComparisonPanesSplit(scene.w, scene.h, n, state.comparison.pane_split);
+    }
+
+    /// The pane divider under `(x, y)`: the column left of it (`013` FR-030).
+    fn paneDividerAt(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, x: f32, y: f32) ?u8 {
+        _ = self;
+        const grid = scenePaneGrid(layout, state) orelse return null;
+        const scene = layout.shell.scene;
+        if (y < scene.y or y >= scene.y + scene.h) return null;
+        for (1..grid.cols) |ci| {
+            const dx = scene.x + grid.panes[ci].rect.x;
+            if (@abs(x - dx) <= pane_divider_grab) return @intCast(ci - 1);
+        }
+        return null;
+    }
+
+    /// `UiAction.set_pane_split` for the divider `divider` dragged to `x` (logical).
+    fn paneDividerDragAction(layout: Layout, state: UiSnapshotState, divider: u8, x: f32) UiAction {
+        const grid = scenePaneGrid(layout, state) orelse return .none;
+        const scene = layout.shell.scene;
+        if (scene.w <= 0.0) return .none;
+        return .{ .set_pane_split = layer_manager.paneSplitDragged(
+            state.comparison.pane_split,
+            grid.count,
+            divider,
+            (x - scene.x) / scene.w,
+            pane_min_w / scene.w,
+        ) };
+    }
+
+    fn paneLabelRects(self: *const StudioOverlay, layout: Layout, state: UiSnapshotState, out: *[layer_manager.ComparisonPaneGrid.max_panes]?Rect) usize {
+        // The same grid as the pane dividers.
+        const grid = scenePaneGrid(layout, state) orelse return 0;
         var avoid_buf: [4]Rect = undefined;
         var avoid_len: usize = 0;
         if (self.shell_view.show_gizmo) {
@@ -6417,13 +7570,8 @@ pub const StudioOverlay = struct {
             avoid_buf[avoid_len] = lg;
             avoid_len += 1;
         }
-        if (layout.leftShown() and self.display_panel_open) {
-            avoid_buf[avoid_len] = layout.display_section;
-            avoid_len += 1;
-        }
         const scene = layout.shell.scene;
         const vis = layout.shell.scene_visible;
-        const grid = layer_manager.computeComparisonPanes(scene.w, scene.h, n);
         var count: usize = 0;
         for (grid.slice()) |pane| {
             const pane_r = Rect{ .x = scene.x + pane.rect.x, .y = scene.y + pane.rect.y, .w = pane.rect.w, .h = pane.rect.h };
@@ -6457,7 +7605,7 @@ pub const StudioOverlay = struct {
         const sy: f32 = @floatFromInt(scene_px.y);
         const sw: f32 = @floatFromInt(scene_px.w);
         const sh: f32 = @floatFromInt(scene_px.h);
-        const phys = layer_manager.computeComparisonPanes(sw, sh, vis_len);
+        const phys = layer_manager.computeComparisonPanesSplit(sw, sh, vis_len, state.comparison.pane_split);
         const line = ui_scale.hairlinePx(self.frame_scale);
         for (1..phys.cols) |ci| {
             const x = sx + phys.panes[ci].rect.x;
@@ -6476,8 +7624,11 @@ pub const StudioOverlay = struct {
         for (labels[0..n], 0..) |maybe_badge, k| {
             const badge = maybe_badge orelse continue;
             const lv = rows[k];
+            const label_id = WidgetId.at(.pane_label, k);
+            try self.recordPart(badge, label_id, false);
             try self.emitRoundedRect(badge, t.radius_sm, design_tokens.withOpacity(t.surface_card, 0.88));
-            try self.emitHairline(badge, t.radius_sm, if (lv.active) t.accent_primary else t.border_hairline);
+            const border = if (lv.active) t.accent_primary else if (self.hover_id.eql(label_id)) t.border_strong else t.border_hairline;
+            try self.emitHairline(badge, t.radius_sm, border);
 
             const dot = Rect{ .x = badge.x + 8.0, .y = badge.y + 8.0, .w = 10.0, .h = 10.0 };
             try self.emitRoundedRect(dot, 5.0, .{ lv.tint_rgb[0], lv.tint_rgb[1], lv.tint_rgb[2], 1.0 });
@@ -6518,17 +7669,33 @@ pub const StudioOverlay = struct {
         const c = layout.compare_card;
         try self.emitCard(c, t.radius_lg);
 
+        // The heading folds the card (`012` FR-011): hover color as a row, and
+        // the open / closed triangle at its right end.
+        const head = compareHudHeaderRect(c);
+        const head_id = WidgetId{ .kind = .compare_hud_header };
+        try self.recordPart(head, head_id, false);
+        if (self.hover_id.eql(head_id) or self.pressed_id.eql(head_id)) {
+            const style = design_tokens.widgetStyleFlags(t, .row, self.widgetFlags(head_id, .{}));
+            try self.emitRoundedRect(head, t.radius_lg, style.container);
+        }
         const mode_tag = if (state.comparison.color_scale == .global_unified) "比較サマリ（共通レンジ）" else "比較サマリ（個別レンジ）";
         try self.emitTextVCenteredLeft(.{ .x = c.x, .y = c.y + 6.0, .w = c.w, .h = 22.0 }, 12.0, mode_tag, 12, t.text_primary, false);
+        const fold_icon: vector_icons.Icon = if (self.compare_hud_collapsed) .disclosure_closed else .disclosure_open;
+        try self.emitIconAA(fold_icon, head.x + head.w - 16.0, head.y + head.h * 0.5, 12.0, t.text_secondary);
 
         var row_idx: usize = 0;
         for (state.layers) |lv| {
             if (!lv.visible) continue;
             if (row_idx >= layout.compare_rows) break;
-            const ry = c.y + 32.0 + @as(f32, @floatFromInt(row_idx)) * compare_hud_row_h;
-            const row_r = Rect{ .x = c.x + 8.0, .y = ry, .w = c.w - 16.0, .h = compare_hud_row_h - 2.0 };
+            const row_r = compareHudRowRect(c, row_idx);
+            // Pressing a row makes its layer active (`012` FR-010).
+            const row_id = WidgetId.at(.compare_hud_row, row_idx);
+            try self.recordPart(row_r, row_id, false);
             if (lv.active) {
                 try self.emitRoundedRect(row_r, t.radius_sm, t.accent_container);
+            } else if (self.hover_id.eql(row_id) or self.pressed_id.eql(row_id)) {
+                const style = design_tokens.widgetStyleFlags(t, .row, self.widgetFlags(row_id, .{}));
+                try self.emitRoundedRect(row_r, t.radius_sm, style.container);
             }
 
             const dot = Rect{ .x = row_r.x + 6.0, .y = row_r.y + 5.0, .w = 8.0, .h = 8.0 };
@@ -6546,6 +7713,7 @@ pub const StudioOverlay = struct {
             try self.emitTextVCenteredLeft(.{ .x = dot.x + 12.0, .y = row_r.y + 1.0, .w = head_w, .h = 16.0 }, 0.0, head_shown, 11, t.text_primary, true);
 
             var stat_buf: [128]u8 = undefined;
+            var stat_t_buf: [40]u8 = undefined;
             const stat_str = if (lv.stats.has_scalar)
                 (std.fmt.bufPrint(
                     &stat_buf,
@@ -6553,7 +7721,7 @@ pub const StudioOverlay = struct {
                     .{ lv.stats.scalar_min, lv.stats.scalar_max, lv.stats.scalar_mean },
                 ) catch "-")
             else
-                (std.fmt.bufPrint(&stat_buf, "頂点 {d}  t={d:.2}", .{ lv.stats.vertex_count, lv.stats.step_time }) catch "-");
+                (std.fmt.bufPrint(&stat_buf, "頂点 {d}  t={s}", .{ lv.stats.vertex_count, stepTimeShown(&stat_t_buf, lv.stats.step_time, lv.stats.step_time_float32, lv.stats.step_time_missing) }) catch "-");
             try self.emitTextVCenteredLeft(.{ .x = dot.x + 12.0, .y = row_r.y + 17.0, .w = head_w, .h = 15.0 }, 0.0, stat_str, 11, t.text_secondary, true);
             row_idx += 1;
         }
@@ -6567,9 +7735,11 @@ pub const StudioOverlay = struct {
         switch (sec) {
             .png_compression => {
                 try self.emitExportRowLabelHelp(c, ctrl, "PNG 圧縮", .export_png_compression);
+                var seg: [png_levels.len]SegmentChoice = undefined;
                 for (png_levels, 0..) |lv, k| {
-                    try self.emitPillButton(rowSlot(ctrl, png_levels.len, k, export_choice_max_w), WidgetId.at(.export_png_level, k), png_level_labels[k], s.png_compression == lv, 12);
+                    seg[k] = .{ .rect = rowSlot(ctrl, png_levels.len, k, export_choice_max_w), .id = WidgetId.at(.export_png_level, k), .label = png_level_labels[k], .selected = s.png_compression == lv };
                 }
+                try self.emitSegmented(&seg, 12);
             },
             .jpeg_quality => {
                 try self.emitExportRowLabelHelp(c, ctrl, "JPG 品質", .export_jpg_quality);
@@ -6579,9 +7749,11 @@ pub const StudioOverlay = struct {
             },
             .svg_mode => {
                 try self.emitExportRowLabelHelp(c, ctrl, "SVG モード", .export_svg_mode);
+                var seg: [svg_modes.len]SegmentChoice = undefined;
                 for (svg_modes, 0..) |m, k| {
-                    try self.emitPillButton(rowSlot(ctrl, svg_modes.len, k, export_choice_max_w), WidgetId.at(.export_svg_mode, k), svg_mode_labels[k], s.svg_mode == m, 12);
+                    seg[k] = .{ .rect = rowSlot(ctrl, svg_modes.len, k, export_choice_max_w), .id = WidgetId.at(.export_svg_mode, k), .label = svg_mode_labels[k], .selected = s.svg_mode == m };
                 }
+                try self.emitSegmented(&seg, 12);
             },
             .loop_count => {
                 try self.emitExportRowLabelHelp(c, ctrl, "ループ回数", .export_loop_count);
@@ -6595,23 +7767,23 @@ pub const StudioOverlay = struct {
             },
             .codec => {
                 try self.emitExportRowLabelHelp(c, ctrl, "コーデック", .export_codec);
+                var seg: [video_codecs.len]SegmentChoice = undefined;
                 for (video_codecs, 0..) |codec, k| {
-                    try self.emitControl(
-                        rowSlot(ctrl, video_codecs.len, k, export_choice_max_w),
-                        WidgetId.at(.export_codec, k),
-                        .control,
-                        .{ .active = s.video_codec == codec, .disabled = !s.codecSelectable(codec) },
-                        codec.label(),
-                        null,
-                        12,
-                    );
+                    seg[k] = .{
+                        .rect = rowSlot(ctrl, video_codecs.len, k, export_choice_max_w),
+                        .id = WidgetId.at(.export_codec, k),
+                        .label = codec.label(),
+                        .selected = s.video_codec == codec,
+                        .disabled = !s.codecSelectable(codec),
+                    };
                 }
+                try self.emitSegmented(&seg, 12);
             },
             .crf => {
                 try self.emitExportRowLabelHelp(c, ctrl, "品質 CRF", .export_crf);
                 for (crf_preset_labels, 0..) |label, k| {
                     const active = s.crf == export_config.crf_quality_presets[k];
-                    try self.emitPillButton(exportCrfPresetRect(c, i, k), WidgetId.at(.export_crf_preset, k), label, active, 12);
+                    try self.emitChoiceButton(exportCrfPresetRect(c, i, k), WidgetId.at(.export_crf_preset, k), label, active, false, 12);
                 }
                 try self.emitSlider(exportCrfSliderRect(c, i), .{ .kind = .export_crf_slider }, crfFraction(s.crf, s.video_codec.maxCrf()), false);
                 const text = std.fmt.bufPrint(&buf, "{d}（0〜{d}）", .{ s.crf, s.video_codec.maxCrf() }) catch "";
@@ -6619,9 +7791,11 @@ pub const StudioOverlay = struct {
             },
             .encoder_preset => {
                 try self.emitExportRowLabelHelp(c, ctrl, "速度プリセット", .export_speed_preset);
+                var seg: [encoder_presets.len]SegmentChoice = undefined;
                 for (encoder_presets, 0..) |p, k| {
-                    try self.emitPillButton(rowSlot(ctrl, encoder_presets.len, k, export_choice_max_w), WidgetId.at(.export_preset, k), encoder_preset_labels[k], s.encoder_preset == p, 12);
+                    seg[k] = .{ .rect = rowSlot(ctrl, encoder_presets.len, k, export_choice_max_w), .id = WidgetId.at(.export_preset, k), .label = encoder_preset_labels[k], .selected = s.encoder_preset == p };
                 }
+                try self.emitSegmented(&seg, 12);
             },
         }
     }
@@ -6708,9 +7882,11 @@ pub const StudioOverlay = struct {
         );
         const sort_labels = [_][]const u8{ "更新日時", "名前" };
         const sort_orders = [_]FilePickerSortOrder{ .modified_desc, .name_asc };
+        var sort_seg: [sort_labels.len]SegmentChoice = undefined;
         for (sort_labels, 0..) |lbl, k| {
-            try self.emitPillButton(pickerSortChoiceRect(c, items, k), WidgetId.at(.picker_sort, k), lbl, self.picker_sort == sort_orders[k], 12);
+            sort_seg[k] = .{ .rect = pickerSortChoiceRect(c, items, k), .id = WidgetId.at(.picker_sort, k), .label = lbl, .selected = self.picker_sort == sort_orders[k] };
         }
+        try self.emitSegmented(&sort_seg, 12);
 
         const list_r = pickerListRect(c, items);
         try self.emitRoundedRect(list_r, t.radius_md, t.surface_canvas);
@@ -7168,8 +8344,8 @@ test "StudioOverlay hit-testing toolbar buttons, slice slider, timeline, and giz
         // ダーク (`UI-024`: sets the value, no flip)
         .{ .control = .{ .theme = .dark }, .action = .{ .set_theme = .dark } },
         .{ .control = .{ .theme = .light }, .action = .{ .set_theme = .light } }, // ライト
-        // 設定・ヘルプ: open their cards locally (T073 draws them)
-        .{ .control = .{ .command = .open_settings }, .action = .none },
+        // 設定: the preferences at 一般 (013 T023); ヘルプ: its card (T073 draws it)
+        .{ .control = .{ .command = .open_settings }, .action = .{ .open_preferences = .general } },
         .{ .control = .{ .command = .show_shortcuts }, .action = .none },
     };
     try std.testing.expectEqual(toolbar_buttons.len, presses.len);
@@ -7197,8 +8373,12 @@ test "StudioOverlay hit-testing toolbar buttons, slice slider, timeline, and giz
             try std.testing.expect(overlay.isExportModalOpen());
             overlay.closeExportModal();
         }
+        if (std.meta.eql(press.control, UiControl{ .command = .open_settings })) {
+            try std.testing.expect(overlay.isPreferencesOpen());
+            overlay.closePreferences();
+        }
     }
-    // ［設定］ then ［ヘルプ］: the help card is the one open (T073 draws it).
+    // ［ヘルプ］ last: the help card is the one open (T073 draws it).
     try std.testing.expect(overlay.transient == .help_card);
     overlay.transient = .none;
 
@@ -7460,10 +8640,12 @@ test "StudioOverlay tracks hover without dragging and reports visual_changed" {
     try std.testing.expect(r1.visual_changed);
     try std.testing.expect(r1.consumed);
 
-    const hover_color = design_tokens.widgetStyle(&design_tokens.dark, .control, .hover).container;
+    // 013 T039: a choice of a segmented control shows the hover layer inside the box.
+    const t = &design_tokens.dark;
+    const hover_color = design_tokens.withOpacity(t.text_primary, t.state_hover_alpha);
     const hovered = try overlay.buildVertices(state);
-    try std.testing.expect(hasFillColor(hovered, btn, hover_color));
-    try std.testing.expect(!hasFillColor(plain, btn, hover_color));
+    try std.testing.expect(hasFillColor(hovered, StudioOverlay.segmentInnerRect(btn), hover_color));
+    try std.testing.expect(!hasFillColor(plain, StudioOverlay.segmentInnerRect(btn), hover_color));
 
     // Same widget: no redraw needed.
     try std.testing.expect(!overlay.handlePointerMove(btn.x + 9.0, btn.y + 7.0, state).visual_changed);
@@ -7519,77 +8701,6 @@ test "StudioOverlay pressed State Layer is set on press and cleared on release" 
     try std.testing.expect(!up2.consumed);
 }
 
-test "StudioOverlay Display Settings card: theme toggle, representation, background, sliders" {
-    const gpa = std.testing.allocator;
-    const MappedFile = @import("io").mmap_file.MappedFile;
-    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
-    defer mf.close();
-
-    var overlay = try StudioOverlay.init(std.testing.io, gpa, mf.data, 1024);
-    defer overlay.deinit();
-
-    var state = testState(true, false, 10);
-    const layout = overlay.computeLayout(state);
-
-    // T068: ［表示設定］ is gone (its choices are the right panel's sections);
-    // today's card stays for the background until T073's settings card.
-    overlay.display_panel_open = true;
-
-    const card = layout.display_section;
-    try std.testing.expect(overlay.isPointerOverUi(card.x + 4.0, card.y + 4.0, state));
-
-    // Theme choices (`UI-024`): ダーク and ライト each set their own value,
-    // so pressing the current one again changes nothing.
-    const dark_p = centerOf(StudioOverlay.displayThemeRect(card, 0));
-    const dark_res = overlay.handlePointerDown(dark_p[0], dark_p[1], state);
-    try std.testing.expect(dark_res.consumed);
-    try std.testing.expectEqual(UiAction{ .set_theme = .dark }, dark_res.action);
-    _ = overlay.handlePointerUp(dark_p[0], dark_p[1], state);
-    const theme_p = centerOf(StudioOverlay.displayThemeRect(card, 1));
-    try std.testing.expect(overlay.handlePointerMove(theme_p[0], theme_p[1], state).visual_changed);
-    const theme_res = overlay.handlePointerDown(theme_p[0], theme_p[1], state);
-    try std.testing.expect(theme_res.visual_changed and theme_res.consumed);
-    try std.testing.expectEqual(UiAction{ .set_theme = .light }, theme_res.action);
-    _ = overlay.handlePointerUp(theme_p[0], theme_p[1], state);
-
-    // The host applies it; the next frame is drawn with Light tokens.
-    const dark_verts = try gpa.dupe(UiVertex, try overlay.buildVertices(state));
-    defer gpa.free(dark_verts);
-    try std.testing.expect(hasFillColor(dark_verts, null, design_tokens.dark.surface_card));
-    state.display.setTheme(.light);
-    const light_verts = try overlay.buildVertices(state);
-    try std.testing.expect(hasFillColor(light_verts, null, design_tokens.light.surface_card));
-    try std.testing.expect(!hasFillColor(light_verts, null, design_tokens.dark.surface_card));
-
-    // Representation and background presets.
-    const wire_p = centerOf(StudioOverlay.displayReprRect(card, 2));
-    try std.testing.expectEqual(UiAction{ .set_representation = .wireframe }, overlay.handlePointerDown(wire_p[0], wire_p[1], state).action);
-    _ = overlay.handlePointerUp(wire_p[0], wire_p[1], state);
-    const black_p = centerOf(StudioOverlay.displayBgRect(card, 3));
-    try std.testing.expectEqual(UiAction{ .set_background_preset = .pure_black }, overlay.handlePointerDown(black_p[0], black_p[1], state).action);
-    _ = overlay.handlePointerUp(black_p[0], black_p[1], state);
-
-    // Point size slider: press at the right end, drag to the left end.
-    const ps = StudioOverlay.displayPointSliderRect(card);
-    const ps_y = ps.y + ps.h * 0.5;
-    try std.testing.expectEqual(UiAction{ .set_point_size = 32.0 }, overlay.handlePointerDown(ps.x + ps.w, ps_y, state).action);
-    const drag = overlay.handlePointerMove(ps.x - 50.0, ps_y + 40.0, state);
-    try std.testing.expect(drag.visual_changed);
-    try std.testing.expectEqual(UiAction{ .set_point_size = 1.0 }, drag.action);
-    _ = overlay.handlePointerUp(ps.x, ps_y, state);
-
-    // Line width slider is Disabled without wideLines, enabled with it.
-    const ls = StudioOverlay.displayLineSliderRect(card);
-    const ls_mid = [2]f32{ ls.x + ls.w * 0.5, ls.y + ls.h * 0.5 };
-    const disabled_res = overlay.handlePointerDown(ls_mid[0], ls_mid[1], state);
-    try std.testing.expectEqual(UiAction.none, disabled_res.action);
-    try std.testing.expect(disabled_res.consumed);
-    _ = overlay.handlePointerUp(ls_mid[0], ls_mid[1], state);
-    state.wide_lines_supported = true;
-    try std.testing.expectEqual(UiAction{ .set_line_width = 4.5 }, overlay.handlePointerDown(ls_mid[0], ls_mid[1], state).action);
-    _ = overlay.handlePointerUp(ls_mid[0], ls_mid[1], state);
-}
-
 test "StudioOverlay variable card selects point/cell scalars and time variables" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
@@ -7611,21 +8722,27 @@ test "StudioOverlay variable card selects point/cell scalars and time variables"
     state.scalar_choices = &scalars;
     state.active_scalar_idx = 1;
     state.time_axis_choices = &axes;
-    // T069: the 「変数」 section of the left panel has a row for every choice.
-    const geo = overlay.leftGeo(state).?;
-    try std.testing.expect(StudioOverlay.leftPartRect(geo, state, WidgetId.at(.scalar_row, 2)) != null);
-    try std.testing.expect(StudioOverlay.leftPartRect(geo, state, WidgetId.at(.scalar_row, 3)) == null);
-    try std.testing.expect(StudioOverlay.leftPartRect(geo, state, WidgetId.at(.time_row, 1)) != null);
-    try std.testing.expect(StudioOverlay.leftPartRect(geo, state, WidgetId.at(.time_row, 2)) == null);
-
-    // T068: the 「変数」 section is shown with no press (［変数］ is gone).
+    // 013 T019: 変数 is the right panel's dropdown and the time variable the
+    // playback bar's (T028); each has a row for every choice.
+    overlay.record_parts = true;
+    try std.testing.expectEqual(@as(usize, 3), StudioOverlay.dropdownRowCount(state, .scalar));
+    try std.testing.expectEqual(@as(usize, 3), StudioOverlay.dropdownRowCount(state, .time_axis));
     try std.testing.expect((try overlay.buildVertices(state)).len > 0);
 
-    try std.testing.expectEqual(UiAction{ .set_active_scalar = null }, try t069PressLeft(&overlay, state, WidgetId.at(.scalar_row, 0)));
-    try std.testing.expectEqual(UiAction{ .set_active_scalar = 0 }, try t069PressLeft(&overlay, state, WidgetId.at(.scalar_row, 1)));
-    try std.testing.expectEqual(UiAction{ .set_active_scalar = 1 }, try t069PressLeft(&overlay, state, WidgetId.at(.scalar_row, 2)));
-    try std.testing.expectEqual(UiAction{ .set_time_axis = 1 }, try t069PressLeft(&overlay, state, WidgetId.at(.time_row, 1)));
-    try std.testing.expectEqual(UiAction.scan_time_sources, try t069PressLeft(&overlay, state, .{ .kind = .scan_btn }));
+    const Pick = struct {
+        fn run(o: *StudioOverlay, st: UiSnapshotState, kind: DropdownKind, row: u16) !UiAction {
+            const drop = o.uiControlRect(st, .{ .dropdown = kind }) orelse return error.TestUnexpectedResult;
+            _ = try o.buildVertices(st);
+            _ = t062PressAt(o, st, centerOf(drop));
+            _ = try o.buildVertices(st);
+            return t062PressAt(o, st, try t008ItemCenter(o, row));
+        }
+    };
+    try std.testing.expectEqual(UiAction{ .set_active_scalar = null }, try Pick.run(&overlay, state, .scalar, 0));
+    try std.testing.expectEqual(UiAction{ .set_active_scalar = 0 }, try Pick.run(&overlay, state, .scalar, 1));
+    try std.testing.expectEqual(UiAction{ .set_active_scalar = 1 }, try Pick.run(&overlay, state, .scalar, 2));
+    try std.testing.expectEqual(UiAction{ .set_time_axis = 1 }, try Pick.run(&overlay, state, .time_axis, 1));
+    try std.testing.expectEqual(UiAction.scan_time_sources, try Pick.run(&overlay, state, .time_axis, 2));
 
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("cell:pressure", scalarChoiceLabel(&buf, state, 1));
@@ -7738,39 +8855,6 @@ test "StudioOverlay modal closes in the same event via ×, ［閉じる］, and 
 
         // The very next frame no longer contains the modal scrim.
         try std.testing.expect(!hasColor(try overlay.buildVertices(state), design_tokens.dark.scrim));
-    }
-}
-
-test "StudioOverlay left-column panels do not overlap other cards" {
-    const scalars = [_]ScalarChoice{
-        .{ .domain = .point, .name = "a" }, .{ .domain = .point, .name = "b" },
-        .{ .domain = .point, .name = "c" }, .{ .domain = .cell, .name = "d" },
-        .{ .domain = .cell, .name = "e" },  .{ .domain = .cell, .name = "f" },
-        .{ .domain = .cell, .name = "g" },  .{ .domain = .cell, .name = "h" },
-    };
-    const axes = [_]TimeAxisChoice{
-        .{ .kind = .field_time_value, .name = "TimeValue" },
-        .{ .kind = .csv_column, .name = "t" },
-        .{ .kind = .sequence_index, .name = "sequence_index" },
-    };
-    const sizes = [_][2]u32{ .{ 1280, 720 }, .{ 1024, 768 }, .{ 1920, 1080 } };
-    for (sizes) |size| {
-        for ([_]bool{ false, true }) |slice_on| {
-            var state = testState(true, slice_on, 10);
-            state.width = size[0];
-            state.height = size[1];
-            state.scalar_choices = &scalars;
-            state.time_axis_choices = &axes;
-            const layout = StudioOverlay.layoutFor(.{}, state);
-            // T069: the variable card is the left panel's 「変数」 section now.
-            // T070: the slice card and the right HUD card are the right panel's sections now.
-            for ([_]Rect{layout.display_section}) |panel| {
-                try std.testing.expect(!rectsIntersect(panel, layout.shell.right_panel.?));
-                try std.testing.expect(!rectsIntersect(panel, layout.timeline_bar));
-                try std.testing.expect(!rectsIntersect(panel, layout.toolbar));
-                try std.testing.expect(!rectsIntersect(panel, layout.gizmo_box));
-            }
-        }
     }
 }
 
@@ -7917,10 +9001,10 @@ test "StudioOverlay export modal: format switch changes the settings rows, WebM 
     try std.testing.expectEqual(WidgetKind.none, overlay.pressed_id.kind);
     try std.testing.expectEqual(export_config.VideoCodec.vp9, overlay.export_settings.video_codec);
     _ = overlay.handlePointerUp(h264_p[0], h264_p[1], state);
-    const dis_style = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{ .disabled = true });
-    if (dis_style.container[3] > 0.0) {
-        try std.testing.expect(hasFillColor(try overlay.buildVertices(state), h264_r, dis_style.container));
-    }
+    // 013 T039: a Disabled choice of the segmented control has its label faint.
+    const dark = &design_tokens.dark;
+    const dis_text = design_tokens.withOpacity(dark.text_secondary, dark.disabled_opacity);
+    try std.testing.expect(hasGlyphColorIn(try overlay.buildVertices(state), h264_r, dis_text));
 
     // The settings reach `ExportConfig` and pass `validateConfig`.
     const cfg = overlay.export_settings.applyTo(.{ .mode = .timeseries });
@@ -8970,12 +10054,21 @@ test "effectiveAnimMode and resolveGuiExport over every combination (data-model 
 
 /// Number of motion choices drawn with the selected (`active`) fill.
 fn countActiveExportChoices(verts: []const UiVertex, card: Rect, comptime rectFn: fn (Rect, usize) Rect, count: usize) usize {
-    const active = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{ .active = true }).container;
+    // 013 T039: the selected choice of a segmented control is filled gray.
+    const active = design_tokens.segmentSelectedFill(&design_tokens.dark);
     var n: usize = 0;
     for (0..count) |k| {
         if (hasFillColor(verts, rectFn(card, k), active)) n += 1;
     }
     return n;
+}
+
+/// A glyph of `color` inside `r` (`013` T039).
+fn hasGlyphColorIn(verts: []const UiVertex, r: Rect, color: [4]f32) bool {
+    for (verts) |v| {
+        if (v.params[3] == 1.0 and colorNear(v.color, color) and r.contains(v.pos_px[0], v.pos_px[1])) return true;
+    }
+    return false;
 }
 
 fn glyphsInside(verts: []const UiVertex, r: Rect) usize {
@@ -8994,7 +10087,8 @@ test "export modal motion row: three choices for moving formats, one selected; a
     var overlay = try StudioOverlay.init(std.testing.io, gpa, mf.data, 1024);
     defer overlay.deinit();
 
-    const active = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{ .active = true }).container;
+    // 013 T039: the selected choice of a segmented control is filled gray.
+    const active = design_tokens.segmentSelectedFill(&design_tokens.dark);
     const idle = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{}).container;
     try std.testing.expect(!colorNear(active, idle));
 
@@ -9026,8 +10120,10 @@ test "export modal motion row: three choices for moving formats, one selected; a
                 try std.testing.expect(hasFillColor(verts, StudioOverlay.exportAnimRect(card, @intFromEnum(want)), active));
                 // 時系列 is Disabled with one step.
                 const ts = StudioOverlay.exportAnimRect(card, 0);
-                const dis = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{ .disabled = true });
-                if (steps <= 1 and dis.container[3] > 0.0) try std.testing.expect(hasFillColor(verts, ts, dis.container));
+                // 013 T039: a Disabled choice has its label faint (no fill of its own).
+                const dark = &design_tokens.dark;
+                const dis_text = design_tokens.withOpacity(dark.text_secondary, dark.disabled_opacity);
+                if (steps <= 1) try std.testing.expect(hasGlyphColorIn(verts, ts, dis_text));
                 for (0..3) |k| try std.testing.expect(glyphsInside(verts, StudioOverlay.exportAnimRect(card, k)) > 0);
             }
         }
@@ -9082,7 +10178,8 @@ test "export modal motion choice lasts for the session only; a remembered 時系
     const one = testState(true, false, 1);
     const verts = try overlay.buildVertices(one);
     const one_card = overlay.computeLayout(one).export_card;
-    const active = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{ .active = true }).container;
+    // 013 T039: the selected choice of a segmented control is filled gray.
+    const active = design_tokens.segmentSelectedFill(&design_tokens.dark);
     try std.testing.expect(hasFillColor(verts, StudioOverlay.exportAnimRect(one_card, @intFromEnum(GuiAnimMode.turntable)), active));
     try std.testing.expectEqual(@as(usize, 1), countActiveExportChoices(verts, one_card, StudioOverlay.exportAnimRect, 3));
     const plan = resolveGuiExport(overlay.export_settings, 1, 1280, 720);
@@ -9114,7 +10211,8 @@ test "export modal size row: 3D 表示の大きさ first, one selected, labels f
     defer mf.close();
     var overlay = try loadTestOverlay(gpa, mf.data);
     defer overlay.deinit();
-    const active = design_tokens.widgetStyleFlags(&design_tokens.dark, .control, .{ .active = true }).container;
+    // 013 T039: the selected choice of a segmented control is filled gray.
+    const active = design_tokens.segmentSelectedFill(&design_tokens.dark);
 
     // 「3D 表示の大きさ（W × H）」 (011 renamed 「窓の大きさ」): the physical size
     // of `sceneRectPx` clamped to the range, read on the drawn modal (T081).
@@ -9504,6 +10602,185 @@ test "export failure modal wraps a long write-failure sentence over at most 4 li
     }
 }
 
+test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at logical 800x600 at UI scale 1.0 and 2.0, and the 011 ui_shell.qnt rows (012 T012, FR-002, FR-003, data-model 1.3)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    try overlay.setExportFileName("clip.mp4");
+
+    // Texts (`contracts/gui-behavior.md` 1).
+    const tried = [_]ffmpeg_locator.Candidate{
+        .{ .path = "/opt/p3/ffmpeg", .source = .bundled },
+        .{ .path = "/usr/bin/ffmpeg", .source = .path },
+    };
+    const not_found = FallbackPrompt.init(.ffmpeg_not_found, .av1, &tried);
+    const no_encoder = FallbackPrompt.init(.encoder_unavailable, .h265, &tried);
+    const failed = FallbackPrompt.init(.ffmpeg_failed, .vp9, tried[0..1]);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("動画を書き出せません", ui_state.fallback_prompt_title);
+    try std.testing.expectEqualStrings("ffmpeg が見つかりません。", ui_state.fallbackPromptReasonText(&buf, not_found));
+    try std.testing.expectEqualStrings("ffmpeg に H.265 のエンコーダがありません。", ui_state.fallbackPromptReasonText(&buf, no_encoder));
+    try std.testing.expectEqualStrings("ffmpeg が書き出しの途中で失敗しました。書きかけのファイルは消しました。", ui_state.fallbackPromptReasonText(&buf, failed));
+    try std.testing.expectEqualStrings("探した場所: 同梱 ", ui_state.fallbackPromptTriedPrefix(&buf, .bundled));
+    try std.testing.expectEqualStrings("探した場所: PATH ", ui_state.fallbackPromptTriedPrefix(&buf, .path));
+    try std.testing.expectEqualStrings("探した場所: 指定（--ffmpeg） ", ui_state.fallbackPromptTriedPrefix(&buf, .option));
+    try std.testing.expectEqualStrings("探した場所: 指定（P3_FFMPEG） ", ui_state.fallbackPromptTriedPrefix(&buf, .env));
+    for ([_][]const u8{ "clip.mp4", "clip", "clip_frames" }) |name| {
+        try std.testing.expectEqualStrings("連番PNG（clip_frames）でなら書き出せます。", ui_state.fallbackPromptFramesLine(&buf, name));
+    }
+    try std.testing.expectEqualStrings("連番PNG で書き出す", ui_state.fallbackPromptAcceptLabel(.ffmpeg_not_found));
+    try std.testing.expectEqualStrings("連番PNG で書き出す", ui_state.fallbackPromptAcceptLabel(.encoder_unavailable));
+    try std.testing.expectEqualStrings("連番PNG で書き直す", ui_state.fallbackPromptAcceptLabel(.ffmpeg_failed));
+    try std.testing.expectEqualStrings("やめる", ui_state.fallback_prompt_cancel_label);
+    try std.testing.expectEqual(@as(u8, 2), not_found.tried_count);
+    try std.testing.expectEqualStrings("/usr/bin/ffmpeg", not_found.triedSlice()[1].path);
+    // At most 4 places are kept.
+    const many = [_]ffmpeg_locator.Candidate{ tried[0], tried[1], tried[0], tried[1], tried[0], tried[1] };
+    try std.testing.expectEqual(@as(u8, FallbackPrompt.max_tried), FallbackPrompt.init(.ffmpeg_not_found, .av1, &many).tried_count);
+
+    // Fits at logical 800x600 at UI scale 1.0 and 2.0 (011 FR-025): the card
+    // on the screen, the lines and the labels inside their boxes, the glyphs
+    // inside the card, the buttons under the text.
+    const four = [_]ffmpeg_locator.Candidate{
+        .{ .path = "/home/user/very/long/folder/name/for/a/bundled/build/of/p3/bin/ffmpeg", .source = .option },
+        .{ .path = "/usr/bin/ffmpeg", .source = .env },
+        .{ .path = "/opt/p3/ffmpeg", .source = .bundled },
+        .{ .path = "/usr/local/bin/ffmpeg", .source = .path },
+    };
+    for ([_]f32{ 1.0, 2.0 }) |sc| {
+        for ([_]FallbackPrompt{ FallbackPrompt.init(.ffmpeg_not_found, .av1, &four), FallbackPrompt.init(.encoder_unavailable, .h265, &four), FallbackPrompt.init(.ffmpeg_failed, .vp9, &four) }) |prompt| {
+            var st = testState(true, false, 10);
+            st.width = @intFromFloat(800.0 * sc);
+            st.height = @intFromFloat(600.0 * sc);
+            st.ui_scale = sc;
+            overlay.showExportFallbackPrompt(prompt);
+            const layout = overlay.computeLayout(st);
+            const c = overlay.exportResultCard(layout);
+            errdefer std.debug.print("scale {d} {t}: card {any}\n", .{ sc, prompt.reason, c });
+            try std.testing.expectEqual(export_fallback_card_h, c.h);
+            try std.testing.expect(c.x >= 0.0 and c.x + c.w <= 800.0 and c.y >= 12.0 and c.y + c.h <= 600.0);
+            overlay.frame_scale = sc;
+            const text_w = c.w - 40.0;
+            var lines: [3][]const u8 = undefined;
+            const reason = ui_state.fallbackPromptReasonText(&buf, prompt);
+            const n = wrapByEstimate(reason, banner_path_px, text_w, &lines);
+            try std.testing.expect(n >= 1 and n <= 2);
+            for (lines[0..n]) |line| try std.testing.expect((try overlay.measureText(line, banner_path_px, false)).width <= text_w);
+            for (prompt.triedSlice()) |cand| {
+                var pre_buf: [64]u8 = undefined;
+                // The prefix leaves at least half of the line for the path.
+                try std.testing.expect((try overlay.measureText(ui_state.fallbackPromptTriedPrefix(&pre_buf, cand.source), 12, false)).width <= text_w * 0.5);
+            }
+            var frames_buf: [128]u8 = undefined;
+            try std.testing.expect((try overlay.measureText(ui_state.fallbackPromptFramesLine(&frames_buf, "p3_export"), banner_path_px, false)).width <= text_w);
+            const accept = StudioOverlay.exportFallbackAcceptRect(c);
+            const cancel = StudioOverlay.pickerCloseRect(c);
+            try std.testing.expect((try overlay.measureText(ui_state.fallbackPromptAcceptLabel(prompt.reason), 13, false)).width <= accept.w - 16.0);
+            try std.testing.expect((try overlay.measureText(ui_state.fallback_prompt_cancel_label, 13, false)).width <= cancel.w - 16.0);
+            try std.testing.expect(accept.x >= c.x + 16.0 and accept.x + accept.w < cancel.x);
+            const frames_r = StudioOverlay.FallbackPromptLines.frames(c, FallbackPrompt.max_tried);
+            try std.testing.expect(StudioOverlay.FallbackPromptLines.tried(c, FallbackPrompt.max_tried - 1).y + 18.0 <= frames_r.y);
+            // With fewer places, the line follows the last one (no gap of the unused lines).
+            for (1..FallbackPrompt.max_tried + 1) |count| {
+                const last = StudioOverlay.FallbackPromptLines.tried(c, count - 1);
+                try std.testing.expectEqual(last.y + last.h + 6.0, StudioOverlay.FallbackPromptLines.frames(c, count).y);
+            }
+            try std.testing.expect(StudioOverlay.exportFallbackReasonRect(c).y + 2.0 * banner_line_h <= StudioOverlay.FallbackPromptLines.tried(c, 0).y);
+            try std.testing.expect(frames_r.y + frames_r.h <= accept.y);
+
+            // Every glyph drawn over the scrim is inside the card.
+            const verts = try overlay.buildVertices(st);
+            var modal_first: usize = 0;
+            for (verts, 0..) |v, i| {
+                if (v.params[3] == 3.0 and std.meta.eql(v.color, overlay.tok.scrim)) modal_first = i;
+            }
+            try std.testing.expect(modal_first > 0);
+            const phys = Rect{ .x = c.x * sc, .y = c.y * sc, .w = c.w * sc, .h = c.h * sc };
+            var glyphs: usize = 0;
+            for (verts[modal_first..]) |v| {
+                if (v.params[3] != 1.0) continue;
+                glyphs += 1;
+                errdefer std.debug.print("glyph at {d},{d} card {any}\n", .{ v.pos_px[0], v.pos_px[1], phys });
+                try std.testing.expect(phys.contains(v.pos_px[0], v.pos_px[1]));
+            }
+            try std.testing.expect(glyphs > 0);
+            overlay.dismissExportResult();
+            overlay.closeExportModal();
+        }
+    }
+    overlay.frame_scale = 1.0;
+
+    // The two buttons, `×`, inside, and outside (1280x720, scale 1).
+    const state = testState(true, false, 10);
+    const layout = overlay.computeLayout(state);
+    overlay.openExportModal(.video);
+    overlay.showExportFallbackPrompt(not_found);
+    const card = overlay.exportResultCard(layout);
+    for ([_]struct { WidgetKind, Rect }{
+        .{ .export_fallback_accept, StudioOverlay.exportFallbackAcceptRect(card) },
+        .{ .modal_close_btn, StudioOverlay.pickerCloseRect(card) },
+        .{ .modal_close_x, StudioOverlay.modalCloseXRect(card) },
+    }) |want| {
+        const p = centerOf(want[1]);
+        try std.testing.expectEqual(WidgetId{ .kind = want[0] }, overlay.hitTest(layout, state, p[0], p[1]));
+    }
+    try std.testing.expectEqual(WidgetId{ .kind = .modal_body }, overlay.hitTest(layout, state, card.x + 30.0, card.y + 60.0));
+    try std.testing.expectEqual(WidgetId{}, overlay.hitTest(layout, state, 4.0, 4.0));
+    // ［連番PNG で書き出す］: the action, with 「書き出し中...」 already up.
+    const acc = clickAt(&overlay, StudioOverlay.exportFallbackAcceptRect(card), state);
+    try std.testing.expect(acc.action == .export_fallback_accept);
+    try std.testing.expectEqual(ExportModalPhase.exporting_progress, overlay.exportModalPhase());
+    // ［やめる］ and `×`: back to the settings.
+    for ([_]Rect{ StudioOverlay.pickerCloseRect(card), StudioOverlay.modalCloseXRect(card) }) |r| {
+        overlay.showExportFallbackPrompt(not_found);
+        const res = clickAt(&overlay, r, state);
+        try std.testing.expect(res.action == .none and res.visual_changed);
+        try std.testing.expectEqual(ExportModalPhase.configuring, overlay.exportModalPhase());
+        try std.testing.expect(overlay.isExportModalOpen());
+    }
+    // A press inside the card does nothing.
+    overlay.showExportFallbackPrompt(not_found);
+    _ = clickAt(&overlay, .{ .x = card.x + 30.0, .y = card.y + 60.0, .w = 4.0, .h = 4.0 }, state);
+    try std.testing.expectEqual(ExportModalPhase.confirm_fallback, overlay.exportModalPhase());
+    overlay.dismissExportResult();
+
+    // `data-model.md` 1.3: the 011 `ui_shell.qnt` invariants hold for
+    // `confirm_fallback` like for the other modal phases.
+    // 1. A menu open, then the prompt: the menu is closed (no transient under a modal).
+    overlay.openMenu(.file);
+    try std.testing.expect(overlay.menu_state.open != null);
+    // 5. Right after the move a redraw is due (the visual state changed).
+    const before = overlay.visualState();
+    overlay.showExportFallbackPrompt(not_found);
+    try std.testing.expect(!before.eql(overlay.visualState()));
+    try std.testing.expectEqual(@as(?menu_model.MenuId, null), overlay.menu_state.open);
+    try std.testing.expectEqual(Transient.none, overlay.transient);
+    try t063Invariants(&overlay);
+    // 2. Esc: back to `configuring`, one layer only (the settings stay open;
+    //    `handleEscape` never quits, `escNeverQuitsInv`).
+    try std.testing.expect(overlay.handleEscape());
+    try std.testing.expectEqual(ExportModalPhase.configuring, overlay.exportModalPhase());
+    try std.testing.expect(overlay.isExportModalOpen());
+    try t063Invariants(&overlay);
+    // 3. A new command does not start: the menu bar under the scrim does not
+    //    open (the host's shortcut keys are checked in the T011 test).
+    overlay.showExportFallbackPrompt(not_found);
+    const menu_press = clickAt(&overlay, StudioOverlay.menuNameRect(layout, 0), state);
+    try std.testing.expect(menu_press.action == .none);
+    try std.testing.expectEqual(@as(?menu_model.MenuId, null), overlay.menu_state.open);
+    try std.testing.expectEqual(ExportModalPhase.configuring, overlay.exportModalPhase());
+    try t063Invariants(&overlay);
+    // 4. The scrim: back to `configuring` (a press outside the card).
+    overlay.showExportFallbackPrompt(not_found);
+    const scrim = clickAt(&overlay, .{ .x = 2.0, .y = layout.screen_h - 6.0, .w = 4.0, .h = 4.0 }, state);
+    try std.testing.expect(scrim.action == .none and scrim.visual_changed);
+    try std.testing.expectEqual(ExportModalPhase.configuring, overlay.exportModalPhase());
+    try t063Invariants(&overlay);
+}
+
 test "export completion modal shows the vector SVG warning in 3 lines on a 248 card; none keeps the 008 modal (T033)" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
@@ -9712,11 +10989,12 @@ test "StudioOverlay snaps glyph quads to whole pixels and groups the toolbar wit
     // The redundant ［表現］ button is gone (`FR-007`).
     for (toolbar_buttons) |b| try std.testing.expect(!std.mem.eql(u8, b.label, "表現"));
 
-    // T068: ［書き出し］ is the primary (accent) button next to ［開く］; ［ヘルプ］
-    // ends the bar 10 from its right end.
+    // T068: ［書き出し］ is next to ［開く］; ［ヘルプ］ ends the bar 10 from its
+    // right end. 013 T039: ［書き出し］ is a button with a border like ［開く］, not blue.
     const exp_r = overlay.uiControlRect(state, .{ .command = .export_media }).?;
     const accent = design_tokens.widgetStyleFlags(&design_tokens.dark, .accent, .{}).container;
-    try std.testing.expect(hasFillColor(verts, exp_r, accent));
+    try std.testing.expect(!hasFillColor(verts, exp_r, accent));
+    try std.testing.expect(hasFillColor(verts, exp_r, design_tokens.dark.surface_control));
     const last = overlay.uiControlRect(state, .{ .command = .show_shortcuts }).?;
     try std.testing.expectApproxEqAbs(layout.toolbar.x + layout.toolbar.w - toolbar_pad_x, last.x + last.w, 1e-3);
 
@@ -9840,14 +11118,15 @@ test "StudioOverlay right HUD shows the active layer's step line only with two o
     state.layers = &rows;
     state.layer_count = 2;
     state.comparison.show_compare_hud = true;
-    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=0.20", activeLayerStepLine(&buf, state).?);
+    // 013 T042: the time is the data's own, not rounded to 2 digits (FR-025).
+    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=0.2", activeLayerStepLine(&buf, state).?);
     // Focusing layer 2 switches the line to its own local step and time.
     rows[0].active = false;
     rows[1].active = true;
-    try std.testing.expectEqualStrings("ステップ: 4 / 4  t=1.50", activeLayerStepLine(&buf, state).?);
+    try std.testing.expectEqualStrings("ステップ: 4 / 4  t=1.5", activeLayerStepLine(&buf, state).?);
     // A stale local step never exceeds the layer's step count.
     rows[1].stats.local_step = 9;
-    try std.testing.expectEqualStrings("ステップ: 4 / 4  t=1.50", activeLayerStepLine(&buf, state).?);
+    try std.testing.expectEqualStrings("ステップ: 4 / 4  t=1.5", activeLayerStepLine(&buf, state).?);
     rows[1].stats.local_step = 3;
 
     // T070: the step line is in the left panel's 「データ」 section (T069) and
@@ -9861,7 +11140,7 @@ test "StudioOverlay right HUD shows the active layer's step line only with two o
         _ = try overlay.buildVertices(state);
         try std.testing.expect(overlay.uiRegionRect(state, .data_step_line) != null);
         const geo = overlay.rightGeo(state) orelse continue;
-        try std.testing.expect(t061Inside(StudioOverlay.rightColormapBarRect(geo), geo.sections[3]));
+        try std.testing.expect(t061Inside(StudioOverlay.rightColormapBarRect(geo), geo.sections[0]));
         try std.testing.expect(!rectsIntersect(geo.panel, l.compare_card));
     }
 
@@ -10646,11 +11925,9 @@ test "StudioOverlay export progress card: heading, bar, count and moving mark (E
     var other = testState(false, true, 1);
     other.toast_text = null;
     other.comparison.layout = .side_by_side;
-    overlay.display_panel_open = true;
     overlay.openExportModal(.video);
     try std.testing.expectEqualSlices(UiVertex, base_card, try t085FromScrim(try overlay.buildExportProgressVertices(other, view), design_tokens.dark.scrim));
     overlay.closeExportModal();
-    overlay.display_panel_open = false;
 
     // The theme comes from `display`.
     var light = state;
@@ -10796,19 +12073,21 @@ test "StudioOverlay layer row shows every color mode, tint and opacity choice an
 
     // Layer 1 has an opacity that is not one of the choices (CLI `--layer-opacity 1:0.85`).
     // T069: the choices are the active layer's details, so layer 1 is the active one.
+    // 013 T019: they are in the right panel's 「選択中のレイヤー設定」.
     const rows = [_]LayerRowView{
         .{ .id = 7, .name = "model_a.vtu", .visible = true, .representation = .auto, .step_count = 1, .active = false },
         .{ .id = 42, .name = "model_b.vtu", .visible = true, .representation = .auto, .step_count = 1, .active = true, .opacity = 0.85, .tint_rgb = layer_manager.studio_tint_palette[1] },
     };
     var state = testState(true, false, 1);
     state.layers = &rows;
-    const geo = overlay.leftGeo(state).?;
-    const body = geo.bodies[1].?;
+    const geo = overlay.rightGeo(state).?;
+    const body = geo.sections[0];
 
     // Every choice fits inside the section column and no two choices overlap.
-    const nt = layer_manager.studio_tint_palette.len;
+    // 013 T042: the swatches are the 10 of `studio_swatch_palette`.
+    const nt = layer_manager.studio_swatch_palette.len;
     const no = layer_opacity_choices.len;
-    var ids: [2 + nt + no + 2]WidgetId = undefined;
+    var ids: [2 + nt + no]WidgetId = undefined;
     var n: usize = 0;
     for (0..2) |k| {
         ids[n] = WidgetId.at(.layer_color_mode, 1 * 2 + k);
@@ -10822,41 +12101,38 @@ test "StudioOverlay layer row shows every color mode, tint and opacity choice an
         ids[n] = WidgetId.at(.layer_opacity, 1 * no + k);
         n += 1;
     }
-    for (0..2) |k| {
-        ids[n] = WidgetId.at(.layer_offset_nudge, 1 * 2 + k);
-        n += 1;
-    }
     var rects: [ids.len]Rect = undefined;
-    for (ids, 0..) |id, i| rects[i] = StudioOverlay.leftPartRect(geo, state, id).?;
+    for (ids, 0..) |id, i| rects[i] = StudioOverlay.rightPartRect(geo, state, id).?;
     for (rects, 0..) |a, i| {
         try std.testing.expect(a.x >= body.x and a.x + a.w <= body.x + body.w and a.y >= body.y and a.y + a.h <= body.y + body.h);
         for (rects[i + 1 ..]) |b| try std.testing.expect(!rectsIntersect(a, b));
     }
     // The other layer's row has no choices (only the active one's details).
-    try std.testing.expect(StudioOverlay.leftPartRect(geo, state, WidgetId.at(.layer_opacity, 0)) == null);
-    // The current value, which is none of the choices, is shown next to 「不透明度」.
-    const v = try overlay.buildVertices(state);
-    try std.testing.expect(try t061TextIn(&overlay, v, StudioOverlay.layerDetailHeadRect(body, state, 3), "（今 85%）", 11, false));
+    try std.testing.expect(StudioOverlay.rightPartRect(geo, state, WidgetId.at(.layer_opacity, 0)) == null);
+    // The current value, which is none of the choices, is shown on the 「不透明度」 row.
+    _ = try overlay.buildVertices(state);
+    try std.testing.expectEqual(@as(?usize, null), layerOpacityChoiceIndex(rows[1].opacity));
 
     // Each press sets that value; the same press again gives the same value (no cycling).
     for (0..2) |_| {
-        const cm = try t069PressLeft(&overlay, state, WidgetId.at(.layer_color_mode, 1 * 2 + 1));
+        const cm = try t019PressRight(&overlay, state, WidgetId.at(.layer_color_mode, 1 * 2 + 1));
         try std.testing.expectEqual(@as(u32, 42), cm.layer_set_color_mode.id);
         try std.testing.expectEqual(layer_manager.LayerColorMode.solid_tint, cm.layer_set_color_mode.mode);
-        const tint = try t069PressLeft(&overlay, state, WidgetId.at(.layer_tint_swatch, 1 * nt + 2));
+        const tint = try t019PressRight(&overlay, state, WidgetId.at(.layer_tint_swatch, 1 * nt + 2));
         try std.testing.expectEqual(@as(u32, 42), tint.layer_set_tint.id);
         try std.testing.expectEqual(@as(u8, 2), tint.layer_set_tint.palette_index);
-        const op = try t069PressLeft(&overlay, state, WidgetId.at(.layer_opacity, 1 * no + 2));
+        const op = try t019PressRight(&overlay, state, WidgetId.at(.layer_opacity, 1 * no + 2));
         try std.testing.expectEqual(@as(u32, 42), op.layer_set_opacity.id);
         try std.testing.expectEqual(@as(f32, 0.45), op.layer_set_opacity.opacity);
     }
-    const scalar = try t069PressLeft(&overlay, state, WidgetId.at(.layer_color_mode, 1 * 2 + 0));
+    const scalar = try t019PressRight(&overlay, state, WidgetId.at(.layer_color_mode, 1 * 2 + 0));
     try std.testing.expectEqual(layer_manager.LayerColorMode.scalar_colormap, scalar.layer_set_color_mode.mode);
 
     // Selection follows the value: 0.85 matches no choice, 0.45 matches 45%.
     try std.testing.expectEqual(@as(?usize, null), layerOpacityChoiceIndex(0.85));
     try std.testing.expectEqual(@as(?usize, 2), layerOpacityChoiceIndex(0.45));
-    try std.testing.expectEqual(@as(?usize, 1), layerTintChoiceIndex(layer_manager.studio_tint_palette[1]));
+    // 013 T042: the auto tint 1 (amber) is swatch 2, after blue and black.
+    try std.testing.expectEqual(@as(?usize, 2), layerTintChoiceIndex(layer_manager.studio_tint_palette[1]));
     try std.testing.expectEqual(@as(?usize, null), layerTintChoiceIndex(.{ 0.5, 0.5, 0.5 }));
     try std.testing.expect((try overlay.buildVertices(state)).len > 0);
 }
@@ -10933,7 +12209,6 @@ test "StudioOverlay layer panel: rows emit id-based actions" {
     const ids = [_]WidgetId{
         WidgetId.at(.layer_eye, 1),
         WidgetId.at(.layer_row, 1),
-        WidgetId.at(.layer_repr, 0 * representation_modes.len + 2),
         WidgetId.at(.layer_remove, 1),
         .{ .kind = .layer_add_files },
         .{ .kind = .layer_add_folder },
@@ -10952,11 +12227,10 @@ test "StudioOverlay layer panel: rows emit id-based actions" {
     }
     try std.testing.expectEqual(@as(u32, 42), acts[0].layer_toggle_visible);
     try std.testing.expectEqual(@as(u32, 42), acts[1].layer_set_active);
-    try std.testing.expectEqual(@as(u32, 7), acts[2].layer_set_representation.id);
-    try std.testing.expectEqual(playback_controller.RepresentationMode.wireframe, acts[2].layer_set_representation.mode);
-    try std.testing.expectEqual(@as(u32, 42), acts[3].layer_remove);
-    try std.testing.expectEqual(UiAction.layer_add_files, acts[4]);
-    try std.testing.expectEqual(UiAction.layer_add_folder, acts[5]);
+    // 013 T014: 表現 of a layer is in the right panel (013 T011's tests).
+    try std.testing.expectEqual(@as(u32, 42), acts[2].layer_remove);
+    try std.testing.expectEqual(UiAction.layer_add_files, acts[3]);
+    try std.testing.expectEqual(UiAction.layer_add_folder, acts[4]);
 
     // A modal on top: the panel underneath gets no clicks (outside = close the modal).
     overlay.openExportModal(null);
@@ -11070,18 +12344,25 @@ test "StudioOverlay side-by-side pane badge moves clear of open cards" {
 // rows and shortcuts are fixed so the values do not depend on the working
 // folder, HOME, USER or the file system.
 
-const sc0085_hash_welcome: u64 = 0x182a2e1d99a3c67b;
-const sc0085_hash_main_variables: u64 = 0xf138f1de27f89764;
-const sc0085_hash_display_fps_banner: u64 = 0x353d9d260b3d0cb6;
-const sc0085_hash_layers_side_by_side: u64 = 0xe6493daa8701b53b;
-const sc0085_hash_export_modal: u64 = 0x84b92ced042d79d7;
-const sc0085_hash_picker: u64 = 0xef30c09f4ae23b88;
-const sc0085_hash_exporting: u64 = 0xec2226fc8ffffb79;
-const sc0085_hash_completed: u64 = 0xddc6a8e810e903e8;
-const sc0085_hash_failed: u64 = 0xc4ddd2598d9bc1f3;
+// 013 (T031) took all the values below again: the side panels, the
+// preferences and the playback bar changed on purpose (US2〜US6 and the
+// preferences, checked on screenshots). The values before 013 are in the
+// record of `specs/013-panel-and-preferences/tasks.md`.
+const sc0085_hash_welcome: u64 = 0xa3bceb45f08f5b44;
+const sc0085_hash_main_variables: u64 = 0xacc1b6de2feee57e;
+const sc0085_hash_display_fps_banner: u64 = 0x6a226dfa008caff0;
+/// 012 (T022・T026) changed this screen on purpose: the left panel button reads
+/// 「比較サマリ」, the summary heading has its fold triangle and each layer row
+/// its tint dot (the name 14 px right). Value before 012: 0xe6493daa8701b53b.
+const sc0085_hash_layers_side_by_side: u64 = 0x242cf2c0bcf30b45;
+const sc0085_hash_export_modal: u64 = 0xa59544e591db3d14;
+const sc0085_hash_picker: u64 = 0x6d8861619a883f1a;
+const sc0085_hash_exporting: u64 = 0x439eba557bf16fb5;
+const sc0085_hash_completed: u64 = 0x5686a6661a452920;
+const sc0085_hash_failed: u64 = 0x17386e0121f47431;
 /// 009 (T033 / T038): the completion modal with the vector SVG warning, a new
 /// screen (not one of the nine above). Taken by T038.
-const sc0085_hash_completed_warning: u64 = 0x2ac878936e0264e3;
+const sc0085_hash_completed_warning: u64 = 0x6002073e75b8ea1c;
 
 /// Folds the vertices field by field (no padding bytes) into a Wyhash.
 fn sc0085VertexHash(verts: []const UiVertex) u64 {
@@ -11164,16 +12445,15 @@ test "SC-008-5 baseline: UI scale 1.0 vertices of the representative screens are
         state.active_scalar_idx = 1;
         state.time_axis_choices = &axes;
         state.time_sources_scanned = true;
-        overlay.variables_panel_open = true;
         try sc0085Check(try overlay.buildVertices(state), sc0085_hash_main_variables);
     }
 
-    // 表示設定＋FPS＋バナー: Display Settings card, FPS popup, completion banner.
+    // 表示設定＋FPS＋バナー: FPS popup, completion banner (013 T025: the
+    // Display Settings card is gone).
     {
         var overlay = try sc0085Overlay(gpa, mf.data);
         defer overlay.deinit();
         const state = testState(true, false, 10);
-        overlay.display_panel_open = true;
         overlay.fps_popup_open = true;
         try overlay.showExportBanner("/data/exports/p3_export_frames", .ffmpeg_not_found);
         try std.testing.expect(overlay.fpsPopupShown(state));
@@ -11318,9 +12598,22 @@ fn drawnRectNear(verts: []const UiVertex, want: Rect, tol: f32) ?Rect {
     return null;
 }
 
+/// 013 T039: a choice of a segmented control has no box of its own: the
+/// hairline box around the choices, at its top and bottom, spans it.
+fn segmentFrameAround(verts: []const UiVertex, want: Rect, tol: f32) ?Rect {
+    var i: usize = 0;
+    while (i + 6 <= verts.len) : (i += 1) {
+        if (verts[i].params[3] != mode_hairline) continue;
+        const r = quadAt(verts, i) orelse continue;
+        if (@abs(r.y - want.y) <= tol and @abs(r.y + r.h - (want.y + want.h)) <= tol and
+            r.x <= want.x + tol and r.x + r.w >= want.x + want.w - tol) return want;
+    }
+    return null;
+}
+
 fn expectDrawnScaled(verts: []const UiVertex, logical_1x: Rect, s: f32) !Rect {
     const want = scaleRect(logical_1x, s);
-    return drawnRectNear(verts, want, 1.0) orelse {
+    return drawnRectNear(verts, want, 1.0) orelse segmentFrameAround(verts, want, 1.0) orelse {
         std.debug.print("no part drawn near {any} at scale {d}\n", .{ want, s });
         return error.TestUnexpectedResult;
     };
@@ -11347,8 +12640,7 @@ test "UI scale: parts are drawn at the 1.0 rects times the scale within 1 physic
         try overlay.setShortcutInputs(.{});
         const st = scaledState(base, s);
 
-        // Main screen with the Display Settings card.
-        overlay.display_panel_open = true;
+        // Main screen (013 T025: the Display Settings card is gone).
         var v = try overlay.buildVertices(st);
         _ = try expectDrawnScaled(v, l1.toolbar, s);
         for (toolbar_test_order) |b| _ = try expectDrawnScaled(v, overlay.uiControlRect(base, b.control).?, s);
@@ -11357,10 +12649,6 @@ test "UI scale: parts are drawn at the 1.0 rects times the scale within 1 physic
         _ = try expectDrawnScaled(v, StudioOverlay.rightReprRect(rgeo1, 0), s);
         _ = try expectDrawnScaled(v, StudioOverlay.rightSliceAxisRect(rgeo1, 0), s);
         _ = try expectDrawnScaled(v, l1.timeline_bar, s);
-        _ = try expectDrawnScaled(v, l1.display_section, s);
-        const ps = StudioOverlay.displayPointSliderRect(l1.display_section);
-        _ = try expectDrawnScaled(v, .{ .x = ps.x, .y = ps.y + (ps.h - 6.0) * 0.5, .w = ps.w, .h = 6.0 }, s);
-        overlay.display_panel_open = false;
 
         // Left panel (T069): a layer row.
         v = try overlay.buildVertices(st);
@@ -11419,7 +12707,9 @@ test "UI scale: thin rects (separators, carets) are whole physical pixels" {
             try std.testing.expectEqual(@round(r.x), r.x);
             try std.testing.expectEqual(@round(r.y), r.y);
         }
-        try std.testing.expectEqual(@as(usize, 2), seps);
+        // 013 T039: and the 4 lines between the 5 views (the themes have one
+        // selected of two: no line).
+        try std.testing.expectEqual(@as(usize, 2 + 4), seps);
 
         // Carets of the picker search field and the export file-name field.
         const caret_w = @max(1.0, @round(1.5 * s));
@@ -11535,13 +12825,13 @@ test "UI scale: clicks, hover, drag and wheel at drawn physical positions hit th
 
     const base = testState(true, false, 10);
     const l1 = StudioOverlay.layoutFor(.{}, base);
-    const ps = StudioOverlay.displayPointSliderRect(l1.display_section);
-    const ps_y = ps.y + ps.h * 0.5;
 
-    // Reference: the 1.0 value of a press in the middle of the point size slider.
+    // Reference: the 1.0 value of a press in the middle of the point size
+    // slider (013 T025: the right panel's, the Display Settings card is gone).
     var ref = try StudioOverlay.init(std.testing.io, gpa, mf.data, 1024);
     defer ref.deinit();
-    ref.display_panel_open = true;
+    const ps = ref.revealRightPart(base, .{ .kind = .point_slider }) orelse return error.TestUnexpectedResult;
+    const ps_y = ps.y + ps.h * 0.5;
     const ref_mid = ref.handlePointerDown(ps.x + ps.w * 0.5, ps_y, base).action;
     _ = ref.handlePointerUp(ps.x + ps.w * 0.5, ps_y, base);
 
@@ -11561,7 +12851,7 @@ test "UI scale: clicks, hover, drag and wheel at drawn physical positions hit th
         try std.testing.expect(res.consumed);
         try std.testing.expectEqual(UiAction.fit_camera, res.action);
         _ = overlay.handlePointerUp(fit[0], fit[1], st);
-        overlay.display_panel_open = true;
+        _ = overlay.revealRightPart(base, .{ .kind = .point_slider });
 
         // Hover the drawn ［書き出し］.
         const exp_r = overlay.uiControlRect(base, .{ .command = .export_media }).?;
@@ -11575,7 +12865,6 @@ test "UI scale: clicks, hover, drag and wheel at drawn physical positions hit th
         _ = overlay.handlePointerUp(ps.x * s, ps_y * s, st);
         try std.testing.expectEqual(ref_mid, overlay.handlePointerDown((ps.x + ps.w * 0.5) * s, ps_y * s, st).action);
         _ = overlay.handlePointerUp((ps.x + ps.w * 0.5) * s, ps_y * s, st);
-        overlay.display_panel_open = false;
 
         // Wheel over the drawn picker list scrolls it.
         overlay.openFilePicker();
@@ -11674,7 +12963,8 @@ test "UI scale: atlas 2048 at scale 4.0 builds without a rebuild; a rebuild mid-
         try std.testing.expectEqual(@as(u32, 2048), ui_scale.atlasDim(4.0));
         var overlay = try StudioOverlay.init(std.testing.io, gpa, mf.data, ui_scale.atlasDim(4.0));
         defer overlay.deinit();
-        overlay.display_panel_open = true;
+        // 013 T025: the preferences at 表示 instead of the Display Settings card.
+        overlay.openPreferences(.display);
         const gen = overlay.atlas.generation;
         const v = try overlay.buildVertices(scaledState(testState(true, true, 10), 4.0));
         try std.testing.expectEqual(gen, overlay.atlas.generation);
@@ -11800,35 +13090,40 @@ test "UI scale: a picker of 255-kanji names does not rebuild the atlas inside a 
 // share k = 0 (no vertices) and k = 2 (the gizmo alone does not read the
 // layers); within one scene the 8 values differ.
 
+// 013 (T031) took the values with the info line (k odd) and the colorbar
+// card with two layers or more (k = 4, 6) again: the 「t=…」 of the caption,
+// the comparison rows and the card's step line is written as the data has
+// it (FR-025, `stepTimeText`). The values before 013 are in the record of
+// `specs/013-panel-and-preferences/tasks.md`.
 const sc011_3_hud_one_layer = [8]u64{
     0xe6b7875d0487a132,
-    0x28fad1db564cd421,
+    0x20a89871217db97c,
     0xbdf8b71fa0749c24,
-    0xb8e633c2f5bef7f3,
+    0xbdcd35d680faf760,
     0x912472eb448ab9ec,
-    0xd7d8c6570aaeb8e7,
+    0x00ff0a177be01c9e,
     0x13ff1bb18c1b5752,
-    0xcd0e47de653e6e18,
+    0xb452108227599d76,
 };
 const sc011_3_hud_three_layers = [8]u64{
     0xe6b7875d0487a132,
-    0xda9e3d1d330de6a1,
+    0xea096e9826e1dac3,
     0xbdf8b71fa0749c24,
-    0xe8e386f9de3bba66,
-    0x16f9ec00128cbd3a,
-    0x223ec2bdd191cd12,
-    0x82e5e71b629d3df0,
-    0x760dcca3b327bcb0,
+    0x46dd6f818e9b5e9e,
+    0xc87e333533852ca3,
+    0xd12d2a9c89b78d48,
+    0x7c2dd17e41539a80,
+    0xc68e4d93a5440509,
 };
 const sc011_3_hud_side_by_side = [8]u64{
     0x9e94ae87cb2abd4e,
-    0xa57c241909862b91,
+    0x80cf6fcb42cf7311,
     0xbe5f740ea229da64,
-    0xbae1f5e5813a7473,
-    0x5b468b3cc143aea9,
-    0xf3ad8e86be80ad7a,
-    0x3ed10e87cc9914f1,
-    0x0ad58afa454ea3ad,
+    0x53f9f551367284e5,
+    0xac944632267932cd,
+    0x70477725144de9fd,
+    0x4ec36c3786ec2678,
+    0xc305b105d95e5a33,
 };
 
 const Sc0113HudScene = enum { one_layer, three_layers, side_by_side };
@@ -12349,7 +13644,6 @@ const Sc0111Op = union(enum) {
     fps_option: f32,
     scrub_press: f32,
     scrub_drag: [2]f32,
-    repr: playback_controller.RepresentationMode,
     background: vk_context.BackgroundPreset,
     point_size: f32,
     line_width: f32,
@@ -12386,6 +13680,8 @@ const Sc0111Op = union(enum) {
     /// The picker's ［閉じる］.
     picker_close,
     export_submit,
+    /// The heading of the comparison summary card (`012` US3).
+    compare_hud_header,
 };
 
 /// What a press shows besides its action (checked for the `.none` ones).
@@ -12444,10 +13740,6 @@ const sc011_1_ops = [_]Sc0111Row{
     .{ .name = "再生の帯のスクラブを押す", .op = .{ .scrub_press = 5.0 / 9.0 }, .want = .{ .set_step = 5 } },
     .{ .name = "再生の帯のスクラブをドラッグ", .op = .{ .scrub_drag = .{ 0.0, 1.0 } }, .want = .{ .set_step = 9 } },
     // 表示設定のカード
-    .{ .name = "表現 自動", .op = .{ .repr = .auto }, .want = .{ .set_representation = .auto } },
-    .{ .name = "表現 面", .op = .{ .repr = .surface }, .want = .{ .set_representation = .surface } },
-    .{ .name = "表現 線", .op = .{ .repr = .wireframe }, .want = .{ .set_representation = .wireframe } },
-    .{ .name = "表現 点", .op = .{ .repr = .points }, .want = .{ .set_representation = .points } },
     .{ .name = "背景 テーマ", .op = .{ .background = .theme_linked }, .want = .{ .set_background_preset = .theme_linked } },
     .{ .name = "背景 ダーク", .op = .{ .background = .dark_studio }, .want = .{ .set_background_preset = .dark_studio } },
     .{ .name = "背景 ライト", .op = .{ .background = .light_studio }, .want = .{ .set_background_preset = .light_studio } },
@@ -12470,7 +13762,9 @@ const sc011_1_ops = [_]Sc0111Row{
     .{ .name = "時間の変数 sequence_index", .op = .{ .time_row = 1 }, .want = .{ .set_time_axis = 1 } },
     .{ .name = "時間の変数を探す", .op = .scan, .want = .scan_time_sources },
     // レイヤーパネル（比較の操作を含む）
-    .{ .name = "比較表の表示", .op = .compare_hud, .want = .toggle_compare_hud },
+    .{ .name = "比較サマリの表示", .op = .compare_hud, .want = .toggle_compare_hud },
+    // 012 US3: the heading of the comparison summary card folds it.
+    .{ .name = "比較サマリの見出し", .op = .compare_hud_header, .want = .toggle_compare_hud_collapsed },
     .{ .name = "比較 重ね合わせ", .op = .{ .compare_layout = .overlay }, .want = .{ .set_comparison_layout = .overlay } },
     .{ .name = "比較 並べて比較", .op = .{ .compare_layout = .side_by_side }, .want = .{ .set_comparison_layout = .side_by_side } },
     .{ .name = "色の範囲 共通", .op = .{ .compare_scale = .global_unified }, .want = .{ .set_color_scale_mode = .global_unified } },
@@ -12551,8 +13845,9 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         else => {},
     }
     switch (op) {
-        .repr, .background, .point_size, .line_width, .line_width_disabled, .theme => overlay.display_panel_open = true,
-        .scalar_row, .time_row, .scan => overlay.variables_panel_open = true,
+        // 013 T025: 背景 and テーマ are the preferences' (the Display Settings card is gone).
+        .background => overlay.openPreferences(.display),
+        .theme => overlay.openPreferences(.general),
         .compare_hud, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_row, .layer_eye, .layer_remove, .layer_repr, .layer_color_mode, .layer_tint, .layer_opacity, .layer_nudge => overlay.layer_panel_open = true,
         .fps_option => overlay.fps_popup_open = true,
         .banner_close => try overlay.showExportBanner("/data/exports/p3_export_frames", .ffmpeg_not_found),
@@ -12587,15 +13882,42 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         }
         state.layers = rows_buf[0..state.layers.len];
     }
+    // 013 T019: 変数 is the right panel's dropdown (013 T014); its rows are
+    // the parser default, then the choices, as the rows of 「変数」 were.
+    if (op == .scalar_row) {
+        overlay.record_parts = true;
+        _ = try t011Press(overlay, state, WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar)));
+        return t062PressAt(overlay, state, try t008ItemCenter(overlay, @intCast(op.scalar_row)));
+    }
+    // 013 T019 (T028): the time variables and 「時間の候補を探す」 (its last row)
+    // are the playback bar's dropdown.
+    if (op == .time_row or op == .scan) {
+        overlay.record_parts = true;
+        const row: usize = if (op == .time_row) op.time_row else @max(state.time_axis_choices.len, 1);
+        const drop = overlay.uiControlRect(state, .{ .dropdown = .time_axis }) orelse return error.TestUnexpectedResult;
+        _ = try overlay.buildVertices(state);
+        _ = try t063PressAt(overlay, state, centerOf(drop));
+        return t062PressAt(overlay, state, try t008ItemCenter(overlay, @intCast(row)));
+    }
     // T069: the left panel's sections are always shown; scroll to the part.
     const left_rect: ?Rect = if (sc0111LeftPart(op)) |id|
         (overlay.revealLeftPart(state, id) orelse return error.TestUnexpectedResult)
     else
         null;
     // T070: the slice controls are in the right panel's 「断面」 section.
+    // 013 T014: 表現 of the active layer is in its 「選択中のレイヤー設定」;
+    // 013 T019: so are its color and opacity, and 比較サマリ is in 「解析・集計」.
     const right_id: ?WidgetId = switch (op) {
+        .compare_hud => .{ .kind = .compare_hud_toggle },
+        .layer_color_mode => |r| WidgetId.at(.layer_color_mode, r.pos * layer_color_modes.len + std.mem.indexOfScalar(layer_manager.LayerColorMode, &layer_color_modes, r.mode).?),
+        .layer_tint => |r| WidgetId.at(.layer_tint_swatch, r.pos * layer_manager.studio_swatch_palette.len + r.palette),
+        .layer_opacity => |r| WidgetId.at(.layer_opacity, r.pos * layer_opacity_choices.len + r.k),
         .slice_axis => |a| WidgetId.at(.slice_axis, @intFromEnum(a)),
+        .layer_repr => |r| WidgetId.at(.layer_repr, r.pos * representation_modes.len + std.mem.indexOfScalar(playback_controller.RepresentationMode, &representation_modes, r.mode).?),
         .slice_press, .slice_drag => .{ .kind = .slice_track },
+        // 013 T025: the right panel's 「点と線」 sliders.
+        .point_size => .{ .kind = .point_slider },
+        .line_width, .line_width_disabled => .{ .kind = .line_slider },
         else => null,
     };
     const right_rect: ?Rect = if (right_id) |id|
@@ -12642,24 +13964,22 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
             }
             unreachable;
         },
-        .slice_axis => centerOf(right_rect.?),
+        .slice_axis, .layer_repr, .compare_hud, .layer_color_mode, .layer_tint, .layer_opacity => centerOf(right_rect.?),
         .slice_press => |t| sc0111Point(right_rect.?, t),
         .slice_drag => |t| sc0111Point(right_rect.?, t[0]),
         .timeline => |b| centerOf(StudioOverlay.timelineBtnRect(layout.timeline_bar, @intFromEnum(b))),
         .fps_option => |v| centerOf(StudioOverlay.fpsOptionRect(StudioOverlay.fpsPopupRect(layout), std.mem.indexOfScalar(f32, &fps_popup_presets, v).?)),
         .scrub_press => |t| sc0111Point(StudioOverlay.timelineScrubRect(layout.timeline_bar), t),
         .scrub_drag => |t| sc0111Point(StudioOverlay.timelineScrubRect(layout.timeline_bar), t[0]),
-        .repr => |m| centerOf(StudioOverlay.displayReprRect(layout.display_section, std.mem.indexOfScalar(playback_controller.RepresentationMode, &representation_modes, m).?)),
-        .background => |b| centerOf(StudioOverlay.displayBgRect(layout.display_section, std.mem.indexOfScalar(vk_context.BackgroundPreset, &background_presets, b).?)),
-        .point_size => |t| sc0111Point(StudioOverlay.displayPointSliderRect(layout.display_section), t),
-        .line_width, .line_width_disabled => |t| sc0111Point(StudioOverlay.displayLineSliderRect(layout.display_section), t),
-        .theme => |m| centerOf(StudioOverlay.displayThemeRect(layout.display_section, @intFromBool(m == .light))),
+        .background => |b| centerOf(overlay.uiControlRect(state, .{ .prefs = .{ .background = std.mem.indexOfScalar(vk_context.BackgroundPreset, &background_presets, b).? } }) orelse return error.TestUnexpectedResult),
+        .point_size, .line_width, .line_width_disabled => |t| sc0111Point(right_rect.?, t),
+        .theme => |m| centerOf(overlay.uiControlRect(state, .{ .prefs = .{ .theme = @intFromBool(m == .light) } }) orelse return error.TestUnexpectedResult),
         .layer_row => blk: {
             // The row body right of the eye (the name).
             const eye = StudioOverlay.layerEyeRect(left_rect.?);
             break :blk .{ eye.x + eye.w + 24.0, eye.y + eye.h * 0.5 };
         },
-        .scalar_row, .time_row, .scan, .compare_hud, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_eye, .layer_remove, .layer_repr, .layer_color_mode, .layer_tint, .layer_opacity, .layer_nudge => centerOf(left_rect.?),
+        .scalar_row, .time_row, .scan, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_eye, .layer_remove, .layer_nudge => centerOf(left_rect.?),
         .toast_undo => centerOf(layout.toast_box),
         .banner_close => centerOf(StudioOverlay.bannerCloseRect(overlay.bannerBox(layout))),
         .picker_open_folder, .picker_select_folder => centerOf(StudioOverlay.pickerSelectFolderRect(layout.picker_card)),
@@ -12669,6 +13989,7 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         },
         .picker_close => centerOf(StudioOverlay.pickerCloseRect(layout.picker_card)),
         .export_submit => centerOf(StudioOverlay.exportSubmitRect(layout.export_card)),
+        .compare_hud_header => centerOf(compareHudHeaderRect(layout.compare_card)),
     };
     const down = overlay.handlePointerDown(p[0], p[1], state);
     var act = down.action;
@@ -12691,10 +14012,6 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
 /// The left panel part `op` presses (T069), if any.
 fn sc0111LeftPart(op: Sc0111Op) ?WidgetId {
     return switch (op) {
-        .scalar_row => |k| WidgetId.at(.scalar_row, k),
-        .time_row => |k| WidgetId.at(.time_row, k),
-        .scan => .{ .kind = .scan_btn },
-        .compare_hud => .{ .kind = .compare_hud_toggle },
         .compare_layout => |m| WidgetId.at(.compare_layout, @intFromBool(m == .side_by_side)),
         .compare_scale => |m| WidgetId.at(.compare_color_scale, @intFromBool(m == .per_layer)),
         .common_scalar => .{ .kind = .compare_common_scalar },
@@ -12705,10 +14022,6 @@ fn sc0111LeftPart(op: Sc0111Op) ?WidgetId {
         .layer_row => |pos| WidgetId.at(.layer_row, pos),
         .layer_eye => |pos| WidgetId.at(.layer_eye, pos),
         .layer_remove => |pos| WidgetId.at(.layer_remove, pos),
-        .layer_repr => |r| WidgetId.at(.layer_repr, r.pos * representation_modes.len + std.mem.indexOfScalar(playback_controller.RepresentationMode, &representation_modes, r.mode).?),
-        .layer_color_mode => |r| WidgetId.at(.layer_color_mode, r.pos * layer_color_modes.len + std.mem.indexOfScalar(layer_manager.LayerColorMode, &layer_color_modes, r.mode).?),
-        .layer_tint => |r| WidgetId.at(.layer_tint_swatch, r.pos * layer_manager.studio_tint_palette.len + r.palette),
-        .layer_opacity => |r| WidgetId.at(.layer_opacity, r.pos * layer_opacity_choices.len + r.k),
         .layer_nudge => |r| WidgetId.at(.layer_offset_nudge, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
         else => null,
     };
@@ -12721,8 +14034,10 @@ fn sc0111After(overlay: *const StudioOverlay, after: Sc0111After) bool {
         .picker_open => overlay.isFilePickerOpen(),
         .picker_closed => !overlay.isFilePickerOpen(),
         // T068: drawn by the last build with no press.
-        .variables_shown => t061CountKind(overlay, .scalar_row) > 0,
-        .display_shown => t061CountKind(overlay, .repr) > 0,
+        // 013 T019: 変数 is the right panel's dropdown.
+        .variables_shown => t061CountKind(overlay, .dropdown_button) > 0,
+        // 013 (T014): the right panel's 表示モード is the selected layer's.
+        .display_shown => t061CountKind(overlay, .layer_repr) > 0,
         .layers_shown => t061CountKind(overlay, .layer_row) > 0,
         .export_modal_open => overlay.isExportModalOpen(),
         .fps_popup_open => overlay.isFpsPopupOpen(),
@@ -12774,6 +14089,17 @@ test "SC-011-1 baseline (T006): every overlay operation of table 1 returns the s
     missing.remove(.command);
     // T068: ［レイヤー (N)］ is gone; no part returns `toggle_layer_panel`.
     missing.remove(.toggle_layer_panel);
+    // 012: ［連番PNG で書き出す］ needs the `confirm_fallback` modal (its own
+    // test, T012).
+    missing.remove(.export_fallback_accept);
+    // 013 (T005): the preferences modal and the dropdowns have their own
+    // tests (T008, T021); their parts come with T014, T023 and T028.
+    missing.remove(.open_preferences);
+    missing.remove(.prefs_select_category);
+    missing.remove(.open_dropdown);
+    // 013 (T047): the pane divider needs side-by-side panes; its own tests
+    // drag it and double-click it.
+    missing.remove(.set_pane_split);
     missing.setIntersection(seen.complement());
     var it = missing.iterator();
     while (it.next()) |tag| std.debug.print("SC-011-1: no row returns {s}\n", .{@tagName(tag)});
@@ -12981,7 +14307,15 @@ const Sc0112Scene = enum {
     export_video_h264,
     /// 「その他」 size.
     export_custom_size,
-    settings_card,
+    /// The preferences at 表示 (013 T025: was the settings card).
+    preferences,
+    /// The preferences at the other three categories (013 T032).
+    prefs_general,
+    prefs_playback,
+    prefs_shortcuts,
+    /// The open 「変数」 and time variable lists, opened by their buttons (013 T032).
+    dropdown_scalar,
+    dropdown_time_axis,
     help_card,
     /// The tip of the bottom-right-most 「?」, pressed to stay.
     tooltip,
@@ -13019,6 +14353,58 @@ const Sc0112Scene = enum {
             else => false,
         };
     }
+
+    fn prefsCategory(scene: Sc0112Scene) ?PrefsCategory {
+        return switch (scene) {
+            .prefs_general => .general,
+            .preferences => .display,
+            .prefs_playback => .playback,
+            .prefs_shortcuts => .shortcuts,
+            else => null,
+        };
+    }
+
+    fn dropdown(scene: Sc0112Scene) ?DropdownKind {
+        return switch (scene) {
+            .dropdown_scalar => .scalar,
+            .dropdown_time_axis => .time_axis,
+            else => null,
+        };
+    }
+
+    /// Whether the scene is also checked scrolled to the end: the panels,
+    /// the items of the preferences or the list (013 T032, FR-019).
+    fn scrolls(scene: Sc0112Scene) bool {
+        return switch (scene) {
+            .one_layer, .three_layers, .left_closed, .right_closed => true,
+            else => scene.prefsCategory() != null or scene.dropdown() != null,
+        };
+    }
+
+    /// The layer of what `scrolls` moves.
+    fn scrollLayer(scene: Sc0112Scene) PartLayer {
+        if (scene.prefsCategory() != null) return .modal;
+        if (scene.dropdown() != null) return .transient;
+        return .shell;
+    }
+};
+
+/// Where the scrolling parts of a scene are (013 T032).
+const Sc0112Scroll = enum { start, end };
+
+/// The choices of the two lists: more than the 8 rows shown, one name too long
+/// for its button (013 T032).
+const sc0112_scalars = [_]ScalarChoice{
+    .{ .domain = .point, .name = "pressure_coefficient_time_averaged_over_last_cycle" },
+    .{ .domain = .point, .name = "s01" }, .{ .domain = .point, .name = "s02" }, .{ .domain = .point, .name = "s03" },
+    .{ .domain = .point, .name = "s04" }, .{ .domain = .cell, .name = "s05" },  .{ .domain = .cell, .name = "s06" },
+    .{ .domain = .cell, .name = "s07" },  .{ .domain = .cell, .name = "s08" },  .{ .domain = .cell, .name = "s09" },
+};
+const sc0112_times = [_]TimeAxisChoice{
+    .{ .kind = .csv_column, .name = "physical_time_in_seconds_since_the_start_of_run" },
+    .{ .kind = .csv_column, .name = "t01" }, .{ .kind = .csv_column, .name = "t02" }, .{ .kind = .csv_column, .name = "t03" },
+    .{ .kind = .csv_column, .name = "t04" }, .{ .kind = .csv_column, .name = "t05" }, .{ .kind = .csv_column, .name = "t06" },
+    .{ .kind = .csv_column, .name = "t07" }, .{ .kind = .csv_column, .name = "t08" }, .{ .kind = .field_time_value, .name = "TimeValue" },
 };
 
 const sc0112_sizes = [_][2]u32{ .{ 1280, 720 }, .{ 800, 600 }, .{ 960, 540 } };
@@ -13029,7 +14415,8 @@ const Sc0112Green = enum { t073, t077, t081, t092 };
 
 /// Phase 8 draws the shell (T067–T073), Phase 9 the tips (T077), Phase 10 the
 /// export modal (T081), Phase 12 the compact forms (T092): the playback bar
-/// is compact when the visible part is narrower than 470 (800x600 and 960x540
+/// is compact when the visible part is narrower than one row (702 from 013
+/// T028, 470 before; 800x600 and 960x540
 /// with both panels open).
 fn sc0112GreenIn(scene: Sc0112Scene, size: [2]u32) Sc0112Green {
     const shell = shell_layout.computeShell(.{
@@ -13061,6 +14448,10 @@ fn sc0112State(scene: Sc0112Scene, size: [2]u32, scale: f32) UiSnapshotState {
         state.layers = rows;
         state.layer_count = rows.len;
     }
+    if (scene.dropdown() != null) {
+        state.scalar_choices = &sc0112_scalars;
+        state.time_axis_choices = &sc0112_times;
+    }
     return state;
 }
 
@@ -13088,10 +14479,57 @@ fn sc0112Open(overlay: *StudioOverlay, scene: Sc0112Scene) !void {
             overlay.openExportModal(.still);
             overlay.export_settings.size_choice = .custom;
         },
-        .settings_card => overlay.transient = .settings_card,
         .help_card => overlay.transient = .{ .help_card = .shortcuts },
-        else => {},
+        else => if (scene.prefsCategory()) |cat| overlay.openPreferences(cat),
     }
+}
+
+/// Opens the list of `scene` by a press at its button's center and scrolls
+/// what scrolls to `scroll` (013 T032); returns the failures.
+fn sc0112Prepare(overlay: *StudioOverlay, scene: Sc0112Scene, state: UiSnapshotState, scroll: Sc0112Scroll) !usize {
+    if (!scene.scrolls()) return 0;
+    const fit: StudioOverlay.FitScene = switch (scene) {
+        .prefs_general => .prefs_general,
+        .preferences => .prefs_display,
+        .prefs_playback => .prefs_playback,
+        .prefs_shortcuts => .prefs_shortcuts,
+        .dropdown_scalar => .dropdown_scalar,
+        .dropdown_time_axis => .dropdown_time_axis,
+        else => .panels,
+    };
+    if (try overlay.openFitScene(fit, state, scroll == .end)) return 0;
+    sc0112Note("SC-011-2 {s} {d}x{d}@{d}: {s} does not open\n", .{ @tagName(scene), state.width, state.height, state.ui_scale, @tagName(fit) });
+    return 1;
+}
+
+/// Logical rect of `text` left visible by its clip, or `null` when clipped out.
+fn sc0112VisibleText(text: DrawnText, scale: f32) ?Rect {
+    const c = text.clip orelse return text.rect;
+    const cx: f32 = @as(f32, @floatFromInt(c.x)) / scale;
+    const cy: f32 = @as(f32, @floatFromInt(c.y)) / scale;
+    const x0 = @max(text.rect.x, cx);
+    const y0 = @max(text.rect.y, cy);
+    const x1 = @min(text.rect.x + text.rect.w, cx + @as(f32, @floatFromInt(c.w)) / scale);
+    const y1 = @min(text.rect.y + text.rect.h, cy + @as(f32, @floatFromInt(c.h)) / scale);
+    if (x1 <= x0 or y1 <= y0) return null;
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// Whether `r` is cut by `clip` at the top (`.start`) or the bottom (`.end`):
+/// what scrolls reaches its first and last rows (013 T032, FR-019).
+fn sc0112CutAt(r: Rect, clip: ?shell_layout.PixelRect, scale: f32, scroll: Sc0112Scroll) bool {
+    const c = clip orelse return false;
+    const top: f32 = @as(f32, @floatFromInt(c.y)) / scale;
+    const bottom = top + @as(f32, @floatFromInt(c.h)) / scale;
+    // Out of the clip side to side (a pane label) or entirely: not a row cut.
+    const left: f32 = @as(f32, @floatFromInt(c.x)) / scale;
+    if (r.x + r.w <= left or r.x >= left + @as(f32, @floatFromInt(c.w)) / scale) return false;
+    if (r.y + r.h <= top or r.y >= bottom) return false;
+    const tol = 1.0 / scale;
+    return switch (scroll) {
+        .start => r.y < top - tol,
+        .end => r.y + r.h > bottom + tol,
+    };
 }
 
 /// Logical rect of `part` left visible by its clip, or `null` when clipped out.
@@ -13142,7 +14580,7 @@ fn sc0112ExpectedControls(scene: Sc0112Scene, buf: []UiControl) []const UiContro
         n += 1;
     }
     if (scene.hasData() and scene.leftOpen()) {
-        for ([_]UiControl{ .{ .section = .data }, .{ .section = .layers }, .{ .section = .variables } }) |c| {
+        for ([_]UiControl{ .{ .layer_add = .files }, .{ .layer_add = .folder } }) |c| {
             buf[n] = c;
             n += 1;
         }
@@ -13152,6 +14590,18 @@ fn sc0112ExpectedControls(scene: Sc0112Scene, buf: []UiControl) []const UiContro
             buf[n] = .{ .command = item.command };
             n += 1;
         }
+    }
+    if (scene.prefsCategory() != null) {
+        for (std.enums.values(PrefsCategory)) |cat| {
+            buf[n] = .{ .prefs = .{ .category = cat } };
+            n += 1;
+        }
+        buf[n] = .{ .prefs = .close };
+        n += 1;
+    }
+    if (scene.dropdown()) |kind| {
+        buf[n] = .{ .dropdown = kind };
+        n += 1;
     }
     return buf[0..n];
 }
@@ -13172,12 +14622,12 @@ fn sc0112LastHelp(overlay: *const StudioOverlay, state: UiSnapshotState) ?help_t
 }
 
 /// Checks one scene at one size and scale; prints and counts each failure.
-fn sc0112Check(gpa: std.mem.Allocator, font: []const u8, scene: Sc0112Scene, size: [2]u32, scale: f32) !usize {
+fn sc0112Check(gpa: std.mem.Allocator, font: []const u8, scene: Sc0112Scene, size: [2]u32, scale: f32, scroll: Sc0112Scroll) !usize {
     var overlay = try sc0085Overlay(gpa, font);
     defer overlay.deinit();
     try sc0112Open(&overlay, scene);
     const state = sc0112State(scene, size, scale);
-    var fails: usize = 0;
+    var fails: usize = try sc0112Prepare(&overlay, scene, state, scroll);
     const tag = "SC-011-2";
 
     if (scene == .tooltip) {
@@ -13237,6 +14687,58 @@ fn sc0112Check(gpa: std.mem.Allocator, font: []const u8, scene: Sc0112Scene, siz
         fails += 1;
     }
 
+    if (scene.dropdown() != null) {
+        var lists: usize = 0;
+        for (parts) |p| {
+            if (p.id.kind == .dropdown_list) lists += 1;
+        }
+        if (lists != 1) {
+            sc0112Note("{s} {s} {d}x{d}@{d}: {d} lists drawn\n", .{ tag, @tagName(scene), size[0], size[1], scale, lists });
+            fails += 1;
+        }
+    }
+
+    // 013 T032 (FR-019): no text crosses the edge of a part of its layer or
+    // leaves the window, and what scrolls is not cut at its start or end.
+    const sc0112_texts = overlay.drawn_texts.items;
+    if (sc0112_texts.len == 0) {
+        sc0112Note("{s} {s} {d}x{d}@{d}: no text drawn\n", .{ tag, @tagName(scene), size[0], size[1], scale });
+        fails += 1;
+    }
+    const tol = 1.0 / scale;
+    for (sc0112_texts) |t| {
+        const tv = sc0112VisibleText(t, scale) orelse continue;
+        const inner = Rect{ .x = tv.x + tol, .y = tv.y + tol, .w = @max(0.0, tv.w - 2.0 * tol), .h = @max(0.0, tv.h - 2.0 * tol) };
+        if (inner.x < -1e-3 or inner.y < -1e-3 or inner.x + inner.w > sw + 1e-3 or inner.y + inner.h > sh + 1e-3) {
+            sc0112Note("{s} {s} {d}x{d}@{d} {s}: text at {any} outside the window\n", .{ tag, @tagName(scene), size[0], size[1], scale, @tagName(scroll), tv });
+            fails += 1;
+        }
+        for (parts) |p| {
+            if (p.layer != t.layer) continue;
+            const pv = sc0112Visible(p, scale) orelse continue;
+            if (sc0112Overlap(inner, pv) and !t061Inside(inner, pv)) {
+                sc0112Note("{s} {s} {d}x{d}@{d} {s}: text at {any} crosses {s}[{d}] {any}\n", .{ tag, @tagName(scene), size[0], size[1], scale, @tagName(scroll), tv, @tagName(p.id.kind), p.id.index, pv });
+                fails += 1;
+            }
+        }
+    }
+    if (scene.scrolls()) {
+        for (parts) |p| {
+            if (p.layer != scene.scrollLayer()) continue;
+            if (sc0112CutAt(p.rect, p.clip, scale, scroll)) {
+                sc0112Note("{s} {s} {d}x{d}@{d} {s}: {s}[{d}] cut by its clip\n", .{ tag, @tagName(scene), size[0], size[1], scale, @tagName(scroll), @tagName(p.id.kind), p.id.index });
+                fails += 1;
+            }
+        }
+        for (sc0112_texts) |t| {
+            if (t.layer != scene.scrollLayer()) continue;
+            if (sc0112CutAt(t.rect, t.clip, scale, scroll)) {
+                sc0112Note("{s} {s} {d}x{d}@{d} {s}: text at {any} cut by its clip\n", .{ tag, @tagName(scene), size[0], size[1], scale, @tagName(scroll), t.rect });
+                fails += 1;
+            }
+        }
+    }
+
     var top: PartLayer = .shell;
     for (parts) |p| {
         if (@intFromEnum(p.layer) > @intFromEnum(top)) top = p.layer;
@@ -13248,9 +14750,10 @@ fn sc0112Check(gpa: std.mem.Allocator, font: []const u8, scene: Sc0112Scene, siz
             sc0112Note("{s} {s} {d}x{d}@{d}: {s}[{d}] outside the window\n", .{ tag, @tagName(scene), size[0], size[1], scale, @tagName(p.id.kind), p.id.index });
             fails += 1;
         }
-        // No overlap inside a layer.
+        // No overlap inside a layer; the rows of an open list are inside it (013 T032).
+        if (p.id.kind == .dropdown_list) continue;
         for (parts[i + 1 ..]) |q| {
-            if (q.layer != p.layer) continue;
+            if (q.layer != p.layer or q.id.kind == .dropdown_list) continue;
             const qv = sc0112Visible(q, scale) orelse continue;
             if (sc0112Overlap(vis, qv)) {
                 sc0112Note("{s} {s} {d}x{d}@{d}: {s}[{d}] overlaps {s}[{d}]\n", .{ tag, @tagName(scene), size[0], size[1], scale, @tagName(p.id.kind), p.id.index, @tagName(q.id.kind), q.id.index });
@@ -13260,7 +14763,7 @@ fn sc0112Check(gpa: std.mem.Allocator, font: []const u8, scene: Sc0112Scene, siz
     }
     // The center of each pressable part of the top layer hits it.
     for (parts) |p| {
-        if (p.layer != top or p.disabled) continue;
+        if (p.layer != top or p.disabled or p.id.kind == .dropdown_list) continue;
         const vis = sc0112Visible(p, scale) orelse continue;
         const c = centerOf(vis);
         _ = overlay.handlePointerMove(c[0] * scale, c[1] * scale, state);
@@ -13284,8 +14787,11 @@ fn sc0112Run(green: Sc0112Green) !void {
         for (sc0112_sizes) |size| {
             if (sc0112GreenIn(scene, size) != green) continue;
             for (sc0112_scales) |scale| {
-                fails += try sc0112Check(gpa, mf.data, scene, size, scale);
-                runs += 1;
+                for (std.enums.values(Sc0112Scroll)) |scroll| {
+                    if (scroll == .end and !scene.scrolls()) continue;
+                    fails += try sc0112Check(gpa, mf.data, scene, size, scale, scroll);
+                    runs += 1;
+                }
             }
         }
     }
@@ -13420,6 +14926,15 @@ fn t061Bottom(r: Rect) f32 {
 }
 
 /// Drawn parts of `kind` in the last build.
+/// Parts of `kind` drawn inside `box` (013 T014: both panels have layer parts).
+fn t014CountKindIn(overlay: *const StudioOverlay, kind: WidgetKind, box: Rect) usize {
+    var n: usize = 0;
+    for (overlay.drawn_parts.items) |p| {
+        if (p.id.kind == kind and t061Inside(p.rect, box)) n += 1;
+    }
+    return n;
+}
+
 fn t061CountKind(overlay: *const StudioOverlay, kind: WidgetKind) usize {
     var n: usize = 0;
     for (overlay.drawn_parts.items) |p| {
@@ -13477,15 +14992,15 @@ test "shellLayout builds ShellInput from the state and the overlay's panels (gui
     state.ui_scale = 1.5;
     overlay.setLeftOpen(false);
     try std.testing.expectEqual(shell_layout.computeShell(.{ .width_px = 1920, .height_px = 1080, .ui_scale = 1.5, .left_open = false, .right_open = true, .timeline_shown = true }), overlay.shellLayout(state));
-    // One step or no data: no playback bar.
+    // 013 T028: one step, the thin bar; no data, no playback bar.
     state.total_steps = 1;
-    try std.testing.expect(overlay.shellLayout(state).timeline == null);
+    try std.testing.expectEqual(shell_layout.timeline_thin_h, overlay.shellLayout(state).timeline.?.h);
     state.total_steps = 10;
     state.has_dataset = false;
     try std.testing.expect(overlay.shellLayout(state).timeline == null);
 }
 
-test "T061 (green in T066): regions from the top, menu bar 28, toolbar 44, status bar 24; only the left panel moves the scene" {
+test "T061 (green in T066): regions from the top, menu bar 28, toolbar 44, status bar 24; each open panel narrows the scene (013 FR-024)" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
@@ -13534,11 +15049,11 @@ test "T061 (green in T066): regions from the top, menu bar 28, toolbar 44, statu
                 if (overlay.uiRegionRect(state, .left_panel)) |left| {
                     try std.testing.expectEqual(shell.left_panel.?, left);
                     try t061Near(left.x + left.w, scene.x);
-                } else try t061Near(0.0, scene.x);
+                } else try t061Near(shell_layout.panel_band_w, scene.x); // 013 FR-029: the band.
                 if (overlay.uiRegionRect(state, .right_panel)) |right| {
-                    // Over the right end of the scene, which keeps its size.
+                    // Right of the scene, not over it (013 FR-024).
                     try std.testing.expectEqual(shell.right_panel.?, right);
-                    try t061Near(scene.x + scene.w, right.x + right.w);
+                    try t061Near(right.x, scene.x + scene.w);
                     try t061Near(right.x, visible.x + visible.w);
                     try t061Near(scene.y, right.y);
                     try t061Near(scene.h, right.h);
@@ -13551,13 +15066,14 @@ test "T061 (green in T066): regions from the top, menu bar 28, toolbar 44, statu
     overlay.setRightOpen(true);
     const state = testState(true, false, 10);
     _ = try overlay.buildVertices(state);
-    try std.testing.expectEqual(Rect{ .x = 260, .y = 72, .w = 1020, .h = 624 }, try t061Region(&overlay, state, .scene));
+    try std.testing.expectEqual(Rect{ .x = 260, .y = 72, .w = 760, .h = 624 }, try t061Region(&overlay, state, .scene));
     try std.testing.expectEqual(Rect{ .x = 260, .y = 72, .w = 760, .h = 624 }, try t061Region(&overlay, state, .scene_visible));
-    // Closing the right panel widens only the visible part.
+    // Closing the right panel widens the scene (013 FR-024) up to the band
+    // the panel leaves (013 FR-029, 28 wide).
     overlay.setRightOpen(false);
-    try std.testing.expectEqual(Rect{ .x = 260, .y = 72, .w = 1020, .h = 624 }, try t061Region(&overlay, state, .scene));
+    try std.testing.expectEqual(Rect{ .x = 260, .y = 72, .w = 992, .h = 624 }, try t061Region(&overlay, state, .scene));
     overlay.setLeftOpen(false);
-    try std.testing.expectEqual(Rect{ .x = 0, .y = 72, .w = 1280, .h = 624 }, try t061Region(&overlay, state, .scene));
+    try std.testing.expectEqual(Rect{ .x = 28, .y = 72, .w = 1224, .h = 624 }, try t061Region(&overlay, state, .scene));
 }
 
 test "runKeyCommand: a key runs its menu item, nothing while the item is Disabled (T074 helper)" {
@@ -13589,7 +15105,7 @@ test "runKeyCommand: a key runs its menu item, nothing while the item is Disable
     try std.testing.expect(overlay.menu_state.open == null);
 }
 
-test "T061 (green in T069): the left panel, three sections open by default with all their contents, closed by the triangles" {
+test "T061 (green in T069, 013 T019): the left panel, every item with its contents in the column, clipped to the inside of the panel" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
@@ -13598,61 +15114,40 @@ test "T061 (green in T069): the left panel, three sections open by default with 
     defer overlay.deinit();
 
     const state = t061FullState(1280, 720);
-    try std.testing.expectEqual([3]bool{ true, true, true }, overlay.panel_scroll.left_sections);
     const verts = try overlay.buildVertices(state);
     const left = try t061Region(&overlay, state, .left_panel);
+    // 013 (T014): the right panel has layer parts too; count the left
+    // panel's column (scrolled out of the panel too).
+    const left_column = Rect{ .x = left.x, .y = left.y, .w = left.w, .h = 1.0e5 };
 
-    // Headings top to bottom, 28 high, each with its triangle.
-    var prev_bottom: f32 = left.y;
-    for (0..3) |i| {
-        const head = try t061Region(&overlay, state, .{ .left_section_header = @intCast(i) });
-        try t061Near(28.0, head.h);
-        try std.testing.expect(head.y >= prev_bottom - 1e-3);
-        // The headings are in the scrolled column; they reach the panel by
-        // scrolling (contracts/screen-layout.md 3.1).
-        try std.testing.expect(t061Inside(head, try t061Region(&overlay, state, .left_content)));
-        const body = try t061Region(&overlay, state, .{ .left_section_body = @intCast(i) });
-        try std.testing.expect(body.y >= head.y + head.h - 1e-3);
-        prev_bottom = t061Bottom(body);
-    }
-    const controls = [_]UiControl{ .{ .section = .data }, .{ .section = .layers }, .{ .section = .variables } };
-    for (controls, 0..) |c, i| {
-        const tri = overlay.uiControlRect(state, c) orelse return error.TestUnexpectedResult;
-        try std.testing.expect(t061Inside(tri, try t061Region(&overlay, state, .{ .left_section_header = @intCast(i) })));
-    }
-    try std.testing.expect(try t061TextIn(&overlay, verts, try t061Region(&overlay, state, .{ .left_section_header = 1 }), "レイヤー (3)", 13, false) or
-        try t061TextIn(&overlay, verts, try t061Region(&overlay, state, .{ .left_section_header = 1 }), "レイヤー (3)", 12, false));
-
-    // 「データ」: name, vertices, cells, and with two layers or more the step and time.
-    const data = try t061Region(&overlay, state, .{ .left_section_body = 0 });
-    try std.testing.expect(try t061TextIn(&overlay, verts, data, state.dataset_label, 12, false) or try t061TextIn(&overlay, verts, data, state.dataset_label, 14, false));
-    try std.testing.expect(try t061TextIn(&overlay, verts, data, "頂点: 12450", 12, true));
-    try std.testing.expect(try t061TextIn(&overlay, verts, data, "セル: 8300", 12, true));
+    // 013 T019: no sections and no triangles; the rows and the step line of
+    // the active layer (two layers or more) are in the scrolled column.
+    const list = try t061Region(&overlay, state, .left_layer_list);
+    try std.testing.expect(t061Inside(list, try t061Region(&overlay, state, .left_content)) or list.y < left.y + left.h);
     var step_buf: [96]u8 = undefined;
-    try std.testing.expect(try t061TextIn(&overlay, verts, data, activeLayerStepLine(&step_buf, state).?, 12, true));
+    try std.testing.expect(try t061TextIn(&overlay, verts, try t061Region(&overlay, state, .data_step_line), activeLayerStepLine(&step_buf, state).?, 12, true));
 
-    // 「レイヤー (N)」: add buttons, rows, the active row's details, comparison.
+    // Add buttons, rows, 位置調整 and 比較設定; a layer's settings are in the right panel.
     const content = try t061Region(&overlay, state, .left_content);
     try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .layer_add_files));
     try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .layer_add_folder));
     try std.testing.expectEqual(@as(usize, 3), t061CountKind(&overlay, .layer_row));
     try std.testing.expectEqual(@as(usize, 3), t061CountKind(&overlay, .layer_eye));
     try std.testing.expectEqual(@as(usize, 3), t061CountKind(&overlay, .layer_remove));
-    try std.testing.expectEqual(@as(usize, 4), t061CountKind(&overlay, .layer_repr));
-    try std.testing.expectEqual(@as(usize, 2), t061CountKind(&overlay, .layer_color_mode));
-    try std.testing.expectEqual(layer_manager.studio_tint_palette.len, t061CountKind(&overlay, .layer_tint_swatch));
-    try std.testing.expectEqual(@as(usize, 4), t061CountKind(&overlay, .layer_opacity));
+    // 013 T014: 表現 is in the right panel only (SC-002).
+    try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&overlay, .layer_repr, left_column));
+    try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&overlay, .layer_color_mode, left_column));
+    try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&overlay, .layer_tint_swatch, left_column));
+    try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&overlay, .layer_opacity, left_column));
     try std.testing.expectEqual(@as(usize, 2), t061CountKind(&overlay, .layer_offset_nudge));
     try std.testing.expectEqual(@as(usize, 2), t061CountKind(&overlay, .compare_layout));
     try std.testing.expectEqual(@as(usize, 2), t061CountKind(&overlay, .compare_color_scale));
-    try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .compare_hud_toggle));
+    try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&overlay, .compare_hud_toggle, left_column));
     try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .compare_common_scalar));
     try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .compare_auto_space));
     try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .compare_reset_offset));
-    // 「変数」: every scalar (no 6-row cut) and time variable, and the scan button.
-    try std.testing.expectEqual(1 + t061_scalars.len, t061CountKind(&overlay, .scalar_row));
-    try std.testing.expectEqual(t061_axes.len, t061CountKind(&overlay, .time_row));
-    try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .scan_btn));
+    // 013 T019: 「変数」 is gone (the right panel's and the playback bar's dropdowns).
+    try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&overlay, .dropdown_button, left_column));
     // Every part of the panel in its column, clipped to the inside of the panel.
     const viewport = try t061Region(&overlay, state, .left_viewport);
     const clip = shell_layout.rectPx(shell_layout.computeShell(.{ .width_px = state.width, .height_px = state.height, .ui_scale = 1.0, .timeline_shown = true }), viewport, 1.0);
@@ -13661,24 +15156,15 @@ test "T061 (green in T069): the left panel, three sections open by default with 
         // T073 (the team's answer, 2026-12-14): parts below the panel (the
         // status bar) are not the panel's, so they are left out too.
         if (p.rect.x + p.rect.w <= left.x or p.rect.x >= left.x + left.w or p.rect.y < left.y or p.rect.y >= left.y + left.h) continue;
+        // 013 T019: the heading's 「?」 is outside the part that scrolls; so is
+        // the fold button of the panel (013 FR-029).
+        if (p.id.kind == .help and p.id.index == @intFromEnum(help_texts.HelpTopic.left_panel)) continue;
+        if (p.id.kind == .panel_fold) continue;
         in_panel += 1;
         try std.testing.expect(p.rect.x >= content.x - 1e-3 and p.rect.x + p.rect.w <= content.x + content.w + 1e-3);
         try std.testing.expectEqual(@as(?shell_layout.PixelRect, clip), p.clip);
     }
-    try std.testing.expect(in_panel > 30);
-
-    // The triangle closes its section and opens it again.
-    const tri = overlay.uiControlRect(state, .{ .section = .layers }).?;
-    const c = centerOf(tri);
-    _ = overlay.handlePointerDown(c[0], c[1], state);
-    _ = overlay.handlePointerUp(c[0], c[1], state);
-    try std.testing.expectEqual([3]bool{ true, false, true }, overlay.panel_scroll.left_sections);
-    _ = try overlay.buildVertices(state);
-    try std.testing.expect(overlay.uiRegionRect(state, .{ .left_section_body = 1 }) == null);
-    try std.testing.expectEqual(@as(usize, 0), t061CountKind(&overlay, .layer_row));
-    _ = overlay.handlePointerDown(c[0], c[1], state);
-    _ = overlay.handlePointerUp(c[0], c[1], state);
-    try std.testing.expectEqual([3]bool{ true, true, true }, overlay.panel_scroll.left_sections);
+    try std.testing.expect(in_panel > 15);
 }
 
 test "T061 (green in T069): without data the left panel shows one sentence and no section" {
@@ -13694,10 +15180,11 @@ test "T061 (green in T069): without data the left panel shows one sentence and n
     const note = try t061Region(&overlay, state, .left_no_data);
     try std.testing.expect(t061Inside(note, try t061Region(&overlay, state, .left_panel)));
     try std.testing.expect(try t061TextIn(&overlay, verts, note, "3D データを読み込むと、ここにデータの中身が表示されます。", 12, false));
-    for (0..3) |i| try std.testing.expect(overlay.uiRegionRect(state, .{ .left_section_header = @intCast(i) }) == null);
+    // 013 T019: no rows (the add buttons are below the sentence: 013 T017).
+    try std.testing.expect(overlay.uiRegionRect(state, .left_layer_list) == null);
 }
 
-test "T061 (green in T070): the right panel, four sections over the 3D view with the card shadow, Disabled without data" {
+test "T061 (green in T070, 013 T014): the right panel, three sections over the 3D view with the card shadow, Disabled without data" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
@@ -13709,35 +15196,38 @@ test "T061 (green in T070): the right panel, four sections over the 3D view with
     const verts = try overlay.buildVertices(state);
     const right = try t061Region(&overlay, state, .right_panel);
     var prev_bottom: f32 = right.y;
-    var sections: [4]Rect = undefined;
-    for (0..4) |i| {
+    // 013: 選択中のレイヤー設定, 断面, 解析・集計 (the layer parts are T011's).
+    var sections: [3]Rect = undefined;
+    for (0..3) |i| {
         sections[i] = try t061Region(&overlay, state, .{ .right_section = @intCast(i) });
         try std.testing.expect(sections[i].y >= prev_bottom - 1e-3);
         try std.testing.expect(sections[i].x >= right.x and sections[i].x + sections[i].w <= right.x + right.w + 1e-3);
         prev_bottom = t061Bottom(sections[i]);
     }
-    // 表示モード 4, 点と線 2 sliders, 断面 3 axes and the position slider.
+    // 表示モード 4 and 点と線 2 sliders in 選択中のレイヤー設定, 断面 3 axes and
+    // the position slider (the left panel's layer rows are not counted).
     var repr: usize = 0;
     var sliders: usize = 0;
     var axes: usize = 0;
     var track: usize = 0;
     for (overlay.drawn_parts.items) |p| {
+        if (!t061Inside(p.rect, right)) continue;
         switch (p.id.kind) {
-            .repr => {
+            .layer_repr => {
                 repr += 1;
                 try std.testing.expect(t061Inside(p.rect, sections[0]));
             },
             .point_slider, .line_slider => {
                 sliders += 1;
-                try std.testing.expect(t061Inside(p.rect, sections[1]));
+                try std.testing.expect(t061Inside(p.rect, sections[0]));
             },
             .slice_axis => {
                 axes += 1;
-                try std.testing.expect(t061Inside(p.rect, sections[2]));
+                try std.testing.expect(t061Inside(p.rect, sections[1]));
             },
             .slice_track => {
                 track += 1;
-                try std.testing.expect(t061Inside(p.rect, sections[2]));
+                try std.testing.expect(t061Inside(p.rect, sections[1]));
             },
             else => {},
         }
@@ -13747,7 +15237,7 @@ test "T061 (green in T070): the right panel, four sections over the 3D view with
     try std.testing.expectEqual(@as(usize, 3), axes);
     try std.testing.expectEqual(@as(usize, 1), track);
     // カラーマップ: the scalar name.
-    try std.testing.expect(try t061TextIn(&overlay, verts, sections[3], "pressure", 12, false) or try t061TextIn(&overlay, verts, sections[3], "pressure", 13, false));
+    try std.testing.expect(try t061TextIn(&overlay, verts, sections[0], "pressure", 12, false) or try t061TextIn(&overlay, verts, sections[0], "pressure", 13, false));
     // The card shadow (UI-005) along the panel.
     var shadow = false;
     for (verts) |v| {
@@ -13762,6 +15252,10 @@ test "T061 (green in T070): the right panel, four sections over the 3D view with
     var n: usize = 0;
     for (overlay.drawn_parts.items) |p| {
         if (!t061Inside(p.rect, right0)) continue;
+        // 013: the heading's 「?」 explains the panel with or without data, and
+        // its fold button folds it with or without data (FR-029).
+        if (p.id.kind == .help and p.id.index == @intFromEnum(help_texts.HelpTopic.right_panel)) continue;
+        if (p.id.kind == .panel_fold) continue;
         n += 1;
         try std.testing.expect(p.disabled);
     }
@@ -14015,8 +15509,8 @@ test "T061 (green in T073): the new parts take the hover State Layer and the lig
     defer gpa.free(plain);
     const parts = [_]UiControl{
         .{ .menu = .file },         .{ .menu = .edit },              .{ .menu = .view },        .{ .menu = .help },
-        .{ .command = .open_settings }, .{ .command = .show_shortcuts }, .status_shortcuts, .{ .section = .data },
-        .{ .section = .layers },    .{ .section = .variables },
+        .{ .command = .open_settings }, .{ .command = .show_shortcuts }, .status_shortcuts, .{ .layer_add = .files },
+        .{ .layer_add = .folder },
     };
     for (parts) |c| {
         const r = overlay.uiControlRect(state, c) orelse return error.TestUnexpectedResult;
@@ -14070,6 +15564,15 @@ fn t062Press(overlay: *StudioOverlay, state: UiSnapshotState, control: UiControl
 
 /// Scrolls the left panel to its part `id`, presses its center (logical,
 /// UI scale 1) and returns the action (T069).
+/// 013 T019: as `t069PressLeft` for a part of the right panel.
+fn t019PressRight(overlay: *StudioOverlay, state: UiSnapshotState, id: WidgetId) !UiAction {
+    const r = overlay.revealRightPart(state, id) orelse {
+        std.debug.print("T019: no right panel part {any}\n", .{id});
+        return error.TestUnexpectedResult;
+    };
+    return t062PressAt(overlay, state, centerOf(r));
+}
+
 fn t069PressLeft(overlay: *StudioOverlay, state: UiSnapshotState, id: WidgetId) !UiAction {
     const r = overlay.revealLeftPart(state, id) orelse {
         std.debug.print("T069: no left panel part {any}\n", .{id});
@@ -14219,6 +15722,11 @@ test "T062 (green in T067): each menu item does what its command does, and a Dis
             defer overlay.deinit();
             var st = state;
             if (item.command == .undo_layer_removal) st.toast_undo = true;
+            // 013 T027: 「比較サマリを表示」 takes input with two layers.
+            if (item.command == .toggle_compare_hud) {
+                st.layers = sc011_1_layer_rows[0..2];
+                st.layer_count = 2;
+            }
             _ = try overlay.buildVertices(st);
             _ = try t062Press(&overlay, st, .{ .menu = m });
             _ = try overlay.buildVertices(st);
@@ -14232,9 +15740,12 @@ test "T062 (green in T067): each menu item does what its command does, and a Dis
                     try std.testing.expectEqual(UiAction.none, act);
                     try std.testing.expect(overlay.isExportModalOpen());
                 },
+                // 013 T023: the preferences at 一般, 「背景色…」 at 表示.
                 .open_settings, .open_background => {
-                    try std.testing.expectEqual(UiAction.none, act);
-                    try std.testing.expectEqual(Transient.settings_card, overlay.transient);
+                    const cat: PrefsCategory = if (item.command == .open_background) .display else .general;
+                    try std.testing.expect(std.meta.eql(UiAction{ .open_preferences = cat }, act));
+                    try std.testing.expect(overlay.isPreferencesOpen());
+                    try std.testing.expectEqual(Transient.none, overlay.transient);
                 },
                 .show_shortcuts, .show_about => {
                     try std.testing.expectEqual(UiAction.none, act);
@@ -14242,6 +15753,7 @@ test "T062 (green in T067): each menu item does what its command does, and a Dis
                     try std.testing.expectEqual(Transient{ .help_card = card }, overlay.transient);
                 },
                 .toggle_left_panel, .toggle_right_panel, .toggle_gizmo, .toggle_colorbar => try std.testing.expectEqual(UiAction.none, act),
+                .toggle_compare_hud => try std.testing.expectEqual(UiAction.toggle_compare_hud, act),
                 else => try std.testing.expectEqual(hostCommandAction(item.command) orelse return error.TestUnexpectedResult, act),
             }
         }
@@ -14260,6 +15772,8 @@ test "T062 (green in T067): each menu item does what its command does, and a Dis
         .{ .st = empty, .m = .file, .c = .export_media },
         .{ .st = empty, .m = .edit, .c = .reset_view },
         .{ .st = no_undo, .m = .edit, .c = .undo_layer_removal },
+        // 013 T027: one layer, nothing to compare.
+        .{ .st = state, .m = .view, .c = .toggle_compare_hud },
     }) |d| {
         _ = try overlay.buildVertices(d.st);
         _ = try t062Press(&overlay, d.st, .{ .menu = d.m });
@@ -14333,8 +15847,10 @@ test "T062 (green in T068): the toolbar's three groups split by 1px lines; today
         .{ .name = "上面", .path = &.{.{ .view = .top }}, .want = .{ .apply_preset = .top } },
         .{ .name = "側面", .path = &.{.{ .view = .side }}, .want = .{ .apply_preset = .side } },
         .{ .name = "等角", .path = &.{.{ .view = .iso }}, .want = .{ .apply_preset = .isometric } },
-        .{ .name = "変数", .path = &.{}, .want = null, .shown = .scalar_row },
-        .{ .name = "表示設定", .path = &.{}, .want = null, .shown = .repr },
+        // 013 T019: 変数 is the right panel's dropdown.
+        .{ .name = "変数", .path = &.{}, .want = null, .shown = .dropdown_button },
+        // 013 (T014): the right panel's 表示モード is the selected layer's.
+        .{ .name = "表示設定", .path = &.{}, .want = null, .shown = .layer_repr },
         .{ .name = "断面", .path = &.{.{ .panel = .slice }}, .want = .toggle_slice },
         .{ .name = "レイヤー", .path = &.{}, .want = null, .shown = .layer_row },
         .{ .name = "ダーク", .path = &.{.{ .theme = .dark }}, .want = .{ .set_theme = .dark } },
@@ -14361,50 +15877,6 @@ test "T062 (green in T068): the toolbar's three groups split by 1px lines; today
             _ = try overlay.buildVertices(state);
             try std.testing.expect(t061CountKind(&overlay, kind) > 0);
         }
-    }
-}
-
-test "T062 (green in T073): ［設定］, 「環境設定…」 and 「背景色…」 open the one settings card; ×, outside and Esc close it" {
-    const gpa = std.testing.allocator;
-    const MappedFile = @import("io").mmap_file.MappedFile;
-    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
-    defer mf.close();
-    var overlay = try t061Overlay(gpa, mf.data);
-    defer overlay.deinit();
-    const state = t062OpenState();
-    _ = try overlay.buildVertices(state);
-
-    const Open = struct { menu: ?menu_model.MenuId, control: UiControl };
-    const opens = [_]Open{
-        .{ .menu = null, .control = .{ .command = .open_settings } },
-        .{ .menu = .file, .control = .{ .command = .open_settings } },
-        .{ .menu = .view, .control = .{ .command = .open_background } },
-    };
-    const outside = centerOf(try t061Region(&overlay, state, .scene_visible));
-    for (opens, 0..) |o, way| {
-        if (o.menu) |m| {
-            _ = try t062Press(&overlay, state, .{ .menu = m });
-            _ = try overlay.buildVertices(state);
-        }
-        try std.testing.expectEqual(UiAction.none, try t062Press(&overlay, state, o.control));
-        try std.testing.expectEqual(Transient.settings_card, overlay.transient);
-        _ = try overlay.buildVertices(state);
-        const card = try t061Region(&overlay, state, .settings_card);
-        var themes: usize = 0;
-        var backgrounds: usize = 0;
-        for (overlay.drawn_parts.items) |p| {
-            if (!t061Inside(p.rect, card)) continue;
-            if (p.id.kind == .theme_choice) themes += 1;
-            if (p.id.kind == .bg_preset) backgrounds += 1;
-        }
-        try std.testing.expectEqual(@as(usize, 2), themes);
-        try std.testing.expectEqual(background_presets.len, backgrounds);
-        switch (way) {
-            0 => _ = try t062Press(&overlay, state, .card_close),
-            1 => try std.testing.expectEqual(UiAction.none, t062PressAt(&overlay, state, outside)),
-            else => try std.testing.expect(overlay.handleEscape()),
-        }
-        try std.testing.expectEqual(Transient.none, overlay.transient);
     }
 }
 
@@ -14476,7 +15948,8 @@ test "T062 (green in T070): SC-011-7 opening data, turning it and checking the s
     // The slice is one press in the right panel.
     try std.testing.expectEqual(UiAction.toggle_slice, try t062Press(&overlay, state, .{ .panel = .slice }));
     presses += 1;
-    const slice = try t061Region(&overlay, state, .{ .right_section = 2 });
+    // 013 (T014): 「断面」 is the second of the three sections.
+    const slice = try t061Region(&overlay, state, .{ .right_section = 1 });
     try std.testing.expect(t061Inside(overlay.uiControlRect(state, .{ .panel = .slice }).?, slice));
     try std.testing.expect(presses <= 3);
 }
@@ -14507,6 +15980,9 @@ const T063Snap = struct {
     export_modal: bool,
     phase: ExportModalPhase,
     text: bool,
+    prefs: bool = false,
+    prefs_category: PrefsCategory = .general,
+    prefs_scroll: f32 = 0.0,
 
     fn take(o: *const StudioOverlay) T063Snap {
         return .{
@@ -14518,6 +15994,9 @@ const T063Snap = struct {
             .export_modal = o.export_modal_open,
             .phase = o.export_phase,
             .text = t063Typing(o),
+            .prefs = o.preferences_open,
+            .prefs_category = o.prefs_category,
+            .prefs_scroll = o.prefs_scroll,
         };
     }
 };
@@ -14527,7 +16006,7 @@ fn t063Typing(o: *const StudioOverlay) bool {
 }
 
 fn t063Modal(o: *const StudioOverlay) bool {
-    return o.file_picker_open or o.export_modal_open or o.exportResultShown() or o.export_phase == .exporting_progress;
+    return o.file_picker_open or o.export_modal_open or o.preferences_open or o.exportResultShown() or o.export_phase == .exporting_progress;
 }
 
 fn t063Invariants(o: *const StudioOverlay) !void {
@@ -14540,9 +16019,9 @@ fn t063Invariants(o: *const StudioOverlay) !void {
     if (t063Modal(o)) try std.testing.expectEqual(Transient.none, o.transient);
     // childTipParentInv
     if (o.tooltip.child_tip != null) {
-        const card = o.transient == .settings_card and !t063Modal(o);
-        const modal = o.file_picker_open or (o.export_modal_open and o.export_phase == .configuring);
-        try std.testing.expect(card or modal);
+        // 013 T025: no card has a tip of its own now (the settings card went).
+        const modal = o.file_picker_open or (o.export_modal_open and o.export_phase == .configuring) or o.preferences_open;
+        try std.testing.expect(modal);
     }
     // exportingCleanInv
     if (o.export_phase == .exporting_progress) {
@@ -14611,8 +16090,7 @@ test "T063 (green in T073): the rows of data-model 6.2 and the invariants of ui_
         _ = try t063Press(&o, state, .{ .menu = .file });
         try std.testing.expectEqual(Transient{ .menu = .file }, o.transient);
         // To-be-confirmed against FR-002 (see the report): a part outside an open menu works.
-        _ = try t063Press(&o, state, .{ .command = .open_settings });
-        try std.testing.expectEqual(Transient.settings_card, o.transient);
+        // 013 T025: ［設定］ opens the preferences, a modal (Row 2), no longer a card.
         _ = try t063PressAt(&o, state, try t063PartCenter(&o, .timeline_btn, 4));
         try std.testing.expectEqual(Transient.fps_popup, o.transient);
         _ = try t063Press(&o, state, .{ .command = .show_shortcuts });
@@ -14627,28 +16105,34 @@ test "T063 (green in T073): the rows of data-model 6.2 and the invariants of ui_
 
     // Row 2 「モーダルを開く」 (clickToolbar(CmdOpen / CmdExport), openModalUi):
     // the transient, the tips and the hover go at once.
-    for ([_]bool{ false, true }) |picker| {
+    // 013 T023: the preferences too (`CmdSettings`, `openModalUi(Preferences)`).
+    for ([_]u8{ 0, 1, 2 }) |modal| {
         var o = try t063Fresh(gpa, mf.data, state);
         defer o.deinit();
         _ = try t063Press(&o, state, .{ .menu = .view });
         o.tooltip.hover = .representation;
-        if (picker) o.openFilePicker() else o.openExportModal(null);
+        switch (modal) {
+            0 => o.openExportModal(null),
+            1 => o.openFilePicker(),
+            else => _ = o.runKeyCommand(.open_settings, state),
+        }
         try t063Invariants(&o);
         try std.testing.expectEqual(Transient.none, o.transient);
         try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
         try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
     }
 
-    // Row 4 「設定カードの中の、説明書きの外を押す」 (clickCardInside): only
-    // the tip goes; the pressed part works as today.
+    // Row 4 (clickCardInside) went with the settings card (013 T025); the
+    // preferences are a modal, Row 5: only the tip goes, the part works.
     {
         var o = try t063Fresh(gpa, mf.data, state);
         defer o.deinit();
-        _ = try t063Press(&o, state, .{ .command = .open_settings });
+        _ = o.runKeyCommand(.open_background, state);
+        _ = try o.buildVertices(state);
         o.tooltip.child_tip = .background_theme;
-        const act = try t063PressAt(&o, state, try t063PartCenter(&o, .theme_choice, 1));
-        try std.testing.expectEqual(UiAction{ .set_theme = .light }, act);
-        try std.testing.expectEqual(Transient.settings_card, o.transient);
+        const act = try t063PressAt(&o, state, try t063PartCenter(&o, .bg_preset, 1));
+        try std.testing.expectEqual(UiAction{ .set_background_preset = background_presets[1] }, act);
+        try std.testing.expect(o.isPreferencesOpen());
         try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
     }
 
@@ -14719,29 +16203,26 @@ test "T063 (green in T073): the rows of data-model 6.2 and the invariants of ui_
     {
         var o = try t063Fresh(gpa, mf.data, state);
         defer o.deinit();
-        const empty = centerOf(try t061Region(&o, state, .scene_visible));
-        _ = try t063Press(&o, state, .{ .command = .open_settings });
-        o.tooltip.child_tip = .background_theme;
-        o.tooltip.hover = .background_theme;
+        // 013 T025: the help card, the card left (the settings card went). It
+        // sits in the middle, so the empty 3D view is pressed near its corner.
+        const visible = try t061Region(&o, state, .scene_visible);
+        const empty = [2]f32{ visible.x + 12.0, visible.y + 12.0 };
+        _ = try t063Press(&o, state, .{ .command = .show_shortcuts });
         try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, empty));
         try std.testing.expectEqual(Transient.none, o.transient);
-        try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
-        // hoverOwnerInv: closing the parent takes its hover at once.
-        try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
         _ = try t063PressAt(&o, state, try t063PartCenter(&o, .timeline_btn, 4));
         try std.testing.expectEqual(Transient.fps_popup, o.transient);
         try std.testing.expectEqual(UiAction{ .apply_preset = .front }, try t063Press(&o, state, .{ .view = .front }));
         try std.testing.expectEqual(Transient.none, o.transient);
     }
 
-    // Row 10 for the transients: the card's tip first, then the card; a menu at once.
+    // Row 10 for the transients: a card or a menu at once (013 T025: the
+    // card with a tip, the settings card, went; the preferences' tip is
+    // the modal's, 「013 T021 the 「?」 of 背景 …」).
     {
         var o = try t063Fresh(gpa, mf.data, state);
         defer o.deinit();
-        _ = try t063Press(&o, state, .{ .command = .open_settings });
-        o.tooltip.child_tip = .background_theme;
-        try std.testing.expect(try t063Esc(&o));
-        try std.testing.expectEqual(Transient.settings_card, o.transient);
+        _ = try t063Press(&o, state, .{ .command = .show_shortcuts });
         try std.testing.expect(try t063Esc(&o));
         try std.testing.expectEqual(Transient.none, o.transient);
         _ = try t063Press(&o, state, .{ .menu = .edit });
@@ -14794,7 +16275,7 @@ test "T063 (green in T073): the rows of data-model 6.2 and the invariants of ui_
     }
 }
 
-test "T063 (green in T077): the 「?」 of the settings card shows its tip and the card stays open (clickChildHelp)" {
+test "T063 (green in T077; 013 T025): the 「?」 of the preferences shows its tip and the modal stays open (clickChildHelp)" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
@@ -14802,13 +16283,14 @@ test "T063 (green in T077): the 「?」 of the settings card shows its tip and t
     const state = t062OpenState();
     var o = try t063Fresh(gpa, mf.data, state);
     defer o.deinit();
-    _ = try t063Press(&o, state, .{ .command = .open_settings });
-    // Row 3 「設定カード・モーダルの中の「?」を押す」: shown, then gone on a second press.
+    _ = o.runKeyCommand(.open_background, state);
+    _ = try o.buildVertices(state);
+    // Row 3 「モーダルの中の「?」を押す」: shown, then gone on a second press.
     _ = try t063Press(&o, state, .{ .help = .background_theme });
-    try std.testing.expectEqual(Transient.settings_card, o.transient);
+    try std.testing.expect(o.isPreferencesOpen());
     try std.testing.expectEqual(@as(?help_texts.HelpTopic, .background_theme), o.tooltip.child_tip);
     _ = try t063Press(&o, state, .{ .help = .background_theme });
-    try std.testing.expectEqual(Transient.settings_card, o.transient);
+    try std.testing.expect(o.isPreferencesOpen());
     try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
 }
 
@@ -14838,18 +16320,24 @@ test "T063 (green in T082): the 「?」 of the export modal shows its tip and th
 // ---------------------------------------------------------------------------
 
 /// The 17 「?」 of T077: right panel 5, left panel 9, the others 3.
+/// 013 T029 (FR-017): the 「?」 of the panels' items are gone too; only the
+/// two headings' (`t076_headings`) stay, the items explain themselves on hover.
 const t076_right = [_]help_texts.HelpTopic{ .representation, .point_size, .line_width, .slice, .colormap };
-const t076_left = [_]help_texts.HelpTopic{ .color_mode, .opacity, .x_offset, .layer_mode, .color_scale, .apply_common_variable, .comparison_table, .time_variable, .find_time_candidates };
+const t076_left = [_]help_texts.HelpTopic{ .x_offset, .layer_mode, .color_scale, .apply_common_variable };
+const t076_headings = [_]help_texts.HelpTopic{ .left_panel, .right_panel };
+/// 013 T019: the 「?」 of the parts that left the left panel are gone (the
+/// parts' own tips, 013 T010; the time variable is T028's).
+const t076_left_gone = [_]help_texts.HelpTopic{ .color_mode, .opacity, .comparison_table, .time_variable, .find_time_candidates };
 const t076_others = [_]help_texts.HelpTopic{ .background_theme, .picker_open_folder, .playback_fps };
 const t076_export = [_]help_texts.HelpTopic{ .export_output_type, .export_motion, .export_size, .export_png_compression, .export_jpg_quality, .export_svg_mode, .export_loop_count, .export_codec, .export_crf, .export_speed_preset, .export_overlays };
 
-/// Opens what holds the 「?」 of `topic` (the settings card, the picker,
+/// Opens what holds the 「?」 of `topic` (the preferences at 表示, the picker,
 /// the export modal with a format that shows the row) and scrolls its panel
 /// to it; returns its rect.
 fn t076Reveal(o: *StudioOverlay, state: UiSnapshotState, topic: help_texts.HelpTopic) !Rect {
     switch (topic) {
-        .background_theme => if (o.transient != .settings_card) {
-            _ = try t062Press(o, state, .{ .command = .open_settings });
+        .background_theme => if (!o.isPreferencesOpen()) {
+            _ = o.runKeyCommand(.open_background, state);
         },
         .picker_open_folder => if (!o.isFilePickerOpen()) o.openFilePicker(),
         .export_png_compression => {
@@ -14895,7 +16383,8 @@ test "T076 (green in T077): hovering a 「?」 shows its tip on the next frame a
     var o = try t061Overlay(gpa, mf.data);
     defer o.deinit();
     const state = t061FullState(1280, 720);
-    const topic: help_texts.HelpTopic = .representation;
+    // 013 T029: a panel heading's 「?」 (the items' are gone).
+    const topic: help_texts.HelpTopic = .right_panel;
     const q = try t076Reveal(&o, state, topic);
     const empty = centerOf(try t061Region(&o, state, .scene_visible));
 
@@ -14941,7 +16430,8 @@ test "T076 (green in T077): the tip is right below its 「?」, at most 280 wide
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
     defer mf.close();
-    const all = t076_right ++ t076_left ++ t076_others;
+    // 013 T029: the headings' 「?」 instead of the items' (gone).
+    const all = t076_headings ++ t076_others;
     for ([_][2]u32{ .{ 1280, 720 }, .{ 800, 600 } }) |size| {
         for (all) |topic| {
             var o = try t061Overlay(gpa, mf.data);
@@ -14975,16 +16465,17 @@ test "T076 (green in T077): one tip at a time, the pinned one before the hover" 
     var o = try t061Overlay(gpa, mf.data);
     defer o.deinit();
     const state = t061FullState(1280, 720);
-    _ = try t076Reveal(&o, state, .representation);
-    _ = try t063Press(&o, state, .{ .help = .representation });
-    const other = o.uiControlRect(state, .{ .help = .point_size }) orelse return error.TestUnexpectedResult;
+    // 013 T029: the two panel headings' 「?」 (the items' are gone).
+    _ = try t076Reveal(&o, state, .right_panel);
+    _ = try t063Press(&o, state, .{ .help = .right_panel });
+    const other = o.uiControlRect(state, .{ .help = .left_panel }) orelse return error.TestUnexpectedResult;
     _ = t076MoveTo(&o, state, centerOf(other));
-    try std.testing.expectEqual(@as(?help_texts.HelpTopic, .point_size), o.tooltip.hover);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, .left_panel), o.tooltip.hover);
     const verts = try o.buildVertices(state);
     const tip = try t061Region(&o, state, .tooltip);
     const window = Rect{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = 720.0 };
-    try std.testing.expect(try t061TextIn(&o, verts, tip, help_texts.body(.representation), 12, false));
-    try std.testing.expect(!try t061TextIn(&o, verts, window, help_texts.body(.point_size), 12, false));
+    try std.testing.expect(try t061TextIn(&o, verts, tip, help_texts.body(.right_panel), 12, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, window, help_texts.body(.left_panel), 12, false));
 }
 
 test "T076 (green in T077): the tip is drawn at UI scale 1.0 to 2.0 and in both themes" {
@@ -14995,8 +16486,9 @@ test "T076 (green in T077): the tip is drawn at UI scale 1.0 to 2.0 and in both 
     var o = try t061Overlay(gpa, mf.data);
     defer o.deinit();
     const base = t061FullState(1280, 720);
-    _ = try t076Reveal(&o, base, .representation);
-    _ = try t063Press(&o, base, .{ .help = .representation });
+    // 013 T029: a panel heading's 「?」 (the items' are gone).
+    _ = try t076Reveal(&o, base, .right_panel);
+    _ = try t063Press(&o, base, .{ .help = .right_panel });
     const tip1 = try t061Region(&o, base, .tooltip);
 
     // The same logical tip at every scale, drawn on its physical rect.
@@ -15045,18 +16537,29 @@ test "T076 (green in T077): the 「?」 of the right panel 5, the left panel 9 a
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
     defer mf.close();
     // 5 + 9 + 3 + the export modal's 11 = the 28 of `help_texts`.
-    try std.testing.expectEqual(help_texts.all_topics.len, t076_right.len + t076_left.len + t076_others.len + t076_export.len);
+    // + the two panel headings of 013 (T006; placed by T014・T019).
+    try std.testing.expectEqual(help_texts.all_topics.len, t076_right.len + t076_left.len + t076_left_gone.len + t076_others.len + t076_export.len + 2);
     const state = t061FullState(1280, 720);
-    for (t076_right ++ t076_left ++ t076_others) |topic| {
+    // 013 T029: the items' 「?」 of both panels are gone.
+    for (t076_left_gone ++ t076_right ++ t076_left) |topic| {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        _ = try o.buildVertices(state);
+        try std.testing.expect(o.uiControlRect(state, .{ .help = topic }) == null);
+    }
+    for ([_]help_texts.HelpTopic{ .left_panel, .right_panel }) |topic| {
         var o = try t061Overlay(gpa, mf.data);
         defer o.deinit();
         const q = try t076Reveal(&o, state, topic);
-        const holder: Rect = if (std.mem.indexOfScalar(help_texts.HelpTopic, &t076_right, topic) != null)
-            try t061Region(&o, state, .right_viewport)
-        else if (std.mem.indexOfScalar(help_texts.HelpTopic, &t076_left, topic) != null)
-            try t061Region(&o, state, .left_viewport)
-        else switch (topic) {
-            .background_theme => try t061Region(&o, state, .settings_card),
+        const panel = try t061Region(&o, state, if (topic == .left_panel) .left_panel else .right_panel);
+        try std.testing.expect(t061Inside(q, .{ .x = panel.x, .y = panel.y, .w = panel.w, .h = left_heading_h }));
+    }
+    for (t076_others) |topic| {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const q = try t076Reveal(&o, state, topic);
+        const holder: Rect = switch (topic) {
+            .background_theme => try t061Region(&o, state, .prefs_items),
             .picker_open_folder => o.computeLayout(state).picker_card,
             else => try t061Region(&o, state, .timeline),
         };
@@ -15118,8 +16621,9 @@ fn t079PressControl(o: *StudioOverlay, state: UiSnapshotState, control: UiContro
 }
 
 /// The tab on the accent face (scale 1): the one tab whose rect holds every
-/// non-glyph vertex of `accent_primary` or `accent_container` in the band of
-/// the tabs; `null` when there is none, or no single tab holds them all.
+/// non-glyph vertex of the selected fill in the band of the tabs; `null`
+/// when there is none, or no single tab holds them all. 013 T039: the
+/// selected tab is filled gray (`segmentSelectedFill`), not blue.
 fn t079AccentTab(o: *const StudioOverlay, verts: []const UiVertex) ?usize {
     var tabs: [3]Rect = undefined;
     for (&tabs, 0..) |*r, k| r.* = (t079Part(o, WidgetId.at(.export_tab, k)) orelse return null).rect;
@@ -15128,7 +16632,7 @@ fn t079AccentTab(o: *const StudioOverlay, verts: []const UiVertex) ?usize {
     var any = false;
     for (verts) |v| {
         if (v.params[3] == 1.0 or !band.contains(v.pos_px[0], v.pos_px[1])) continue;
-        if (!colorNear(v.color, o.tok.accent_primary) and !colorNear(v.color, o.tok.accent_container)) continue;
+        if (!colorNear(v.color, design_tokens.segmentSelectedFill(o.tok))) continue;
         any = true;
         for (tabs, 0..) |r, k| {
             if (!grow(r, 1.5, 1.5).contains(v.pos_px[0], v.pos_px[1])) holds[k] = false;
@@ -15330,7 +16834,7 @@ test "T079 (green in T081): choice labels fit their parts with 16 to spare in th
     try std.testing.expectEqual(@as(usize, 0), fails);
 }
 
-test "T079 (green in T081): 「3D 表示の大きさ（W × H）」 is the physical size of sceneRectPx, the right panel does not change it (FR-001, FR-031, SC-011-11)" {
+test "T079 (green in T081): 「3D 表示の大きさ（W × H）」 is the physical size of sceneRectPx, narrower with the right panel open (FR-001, FR-031, SC-011-11; 013 FR-024)" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
@@ -15359,20 +16863,24 @@ test "T079 (green in T081): 「3D 表示の大きさ（W × H）」 is the physi
                     return error.TestUnexpectedResult;
                 }
                 try std.testing.expect(!try t079TextIn(&o, verts, o.computeLayout(state).export_card, scale, "窓の大きさ", 12));
-                // The same with the right panel open or closed.
+                // Narrower with the right panel open (the first pass), the same height (013 FR-024).
                 const slot = &px_by_left[@intFromBool(left)];
-                if (slot.*) |seen| try std.testing.expectEqual(seen, wh) else slot.* = wh;
+                if (slot.*) |open_wh| {
+                    try std.testing.expect(open_wh[0] < wh[0]);
+                    try std.testing.expectEqual(open_wh[1], wh[1]);
+                } else slot.* = wh;
             }
         }
     }
-    // Clamped to the range: 8000x4500 gives 7680 × 4320.
+    // Clamped to the range: 9000x4500 gives 7680 × 4320 (the scene is 8480 wide
+    // with both panels open, 013 FR-024).
     var o = try t061Overlay(gpa, mf.data);
     defer o.deinit();
-    const big = t079State(8000, 4500, 1.0);
+    const big = t079State(9000, 4500, 1.0);
     o.openExportModal(null);
     const verts = try o.buildVertices(big);
     const p = t079Part(&o, WidgetId.at(.export_size_choice, 0)) orelse {
-        std.debug.print("T079: no 「3D 表示の大きさ」 on the modal layer at 8000x4500\n", .{});
+        std.debug.print("T079: no 「3D 表示の大きさ」 on the modal layer at 9000x4500\n", .{});
         return error.TestUnexpectedResult;
     };
     try std.testing.expect(try t079TextIn(&o, verts, p.rect, 1.0, "3D 表示の大きさ（7680 × 4320）", 12));
@@ -15604,10 +17112,12 @@ test "T085: each 「表示」 switch for the panels, the colorbar, the grid floo
         const verts = try gpa.dupe(UiVertex, try overlay.buildVertices(state));
         defer gpa.free(verts);
         switch (sw.cmd) {
-            // Closing the left panel widens the 3D view area; the right one widens the visible part.
+            // Closing either panel widens the 3D view area (013 FR-024).
             .toggle_left_panel => try std.testing.expect((try t061Region(&overlay, state, .scene)).x < scene0.x),
             .toggle_right_panel => {
-                try std.testing.expectEqual(scene0, try t061Region(&overlay, state, .scene));
+                const scene1 = try t061Region(&overlay, state, .scene);
+                try std.testing.expectEqual(scene0.x, scene1.x);
+                try std.testing.expect(scene1.w > scene0.w);
                 try std.testing.expect((try t061Region(&overlay, state, .scene_visible)).w > vis0.w);
             },
             .toggle_colorbar => {
@@ -15801,7 +17311,7 @@ test "T085 (green in T088): the exporting screen draws the menu bar, the toolbar
     try std.testing.expect(try t061TextIn(&overlay, verts[s0..], StudioOverlay.exportProgressHeadingRect(overlay.computeLayout(state).export_result_card), "書き出し中...", 18, false));
 
     // Pressing them does nothing, opens nothing, and shows no hover or press (EXP-017).
-    const controls = [_]UiControl{ .{ .menu = .view }, .{ .command = .open_file }, .{ .section = .layers }, .status_shortcuts };
+    const controls = [_]UiControl{ .{ .menu = .view }, .{ .command = .open_file }, .{ .layer_add = .files }, .status_shortcuts };
     for (controls) |control| {
         errdefer std.debug.print("T085: pressing {any}\n", .{control});
         const c = centerOf(overlay.uiControlRect(state, control) orelse return error.TestUnexpectedResult);
@@ -15835,7 +17345,8 @@ test "T085 (green in T088): the exporting screen draws the menu bar, the toolbar
 // ---------------------------------------------------------------------------
 // T092: the compact forms (FR-025〜FR-027, `contracts/screen-layout.md` 1・2.3):
 // the icon-only toolbar below a logical width of 800 with the label as a tip
-// on hover, the compact playback bar below a visible width of 470, and the
+// on hover, the compact playback bar below a visible width of 470 (702 from
+// 013 T028), and the
 // panels that a narrow window does not close.
 // ---------------------------------------------------------------------------
 
@@ -15931,7 +17442,7 @@ test "T092: hovering an icon-only toolbar button shows its label as a tip in the
     }
 }
 
-test "T092: the compact playback bar below a visible width of 470: the icon-only play button, the counter in the row under the buttons" {
+test "T092: the compact playback bar below a visible width of 470 (702 from 013 T028): the icon-only play button, the counter in the row under the buttons" {
     const MappedFile = @import("io").mmap_file.MappedFile;
     var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
     defer mf.close();
@@ -16023,16 +17534,16 @@ test "T118 (Phase 20) side-by-side pane labels shrink into the pane's visible pa
     overlay.setRightOpen(true);
 
     const Case = struct { w: u32, h: u32, n: usize };
-    // SC-011-2's small windows with 2 and 3 layers, and 6 layers at 800x600
-    // (the third column is all under the right panel).
+    // SC-011-2's small windows with 2 and 3 layers, 6 layers at 800x600, and
+    // 6 layers at 600x480 (panes 66 wide: no label). Since 013 FR-024 no pane
+    // is under the right panel.
     const cases = [_]Case{
         .{ .w = 800, .h = 600, .n = 2 }, .{ .w = 800, .h = 600, .n = 3 },
         .{ .w = 960, .h = 540, .n = 2 }, .{ .w = 960, .h = 540, .n = 3 },
-        .{ .w = 800, .h = 600, .n = 6 },
+        .{ .w = 800, .h = 600, .n = 6 }, .{ .w = 600, .h = 480, .n = 6 },
     };
     var shrunk: usize = 0;
     var hidden: usize = 0;
-    var hidden_zero: usize = 0;
     for (cases) |c| {
         var state = t061FullState(c.w, c.h);
         state.layers = t118_layer_rows[0..c.n];
@@ -16057,7 +17568,6 @@ test "T118 (Phase 20) side-by-side pane labels shrink into the pane's visible pa
                     return error.TestUnexpectedResult;
                 }
                 hidden += 1;
-                if (part.w <= 0.0) hidden_zero += 1;
                 continue;
             }
             const l = label orelse {
@@ -16072,10 +17582,174 @@ test "T118 (Phase 20) side-by-side pane labels shrink into the pane's visible pa
             if (part.w < 120.0) shrunk += 1;
         }
     }
-    // Every kind of pane was met: shrunk, not shown, and not shown with nothing visible.
+    // Both kinds of pane were met: shrunk, and too narrow for a label.
     try std.testing.expect(shrunk >= 1);
     try std.testing.expect(hidden >= 1);
-    try std.testing.expect(hidden_zero >= 1);
+}
+
+/// 1280 x 720 with both panels open and two layers side by side: the 3D view
+/// is x 260..1020 (760 wide), the divider at x 640 (`013` T047).
+fn t047State(split: layer_manager.PaneSplit) UiSnapshotState {
+    var state = t061FullState(1280, 720);
+    state.layers = t118_layer_rows[0..2];
+    state.layer_count = 2;
+    state.comparison.layout = .side_by_side;
+    state.comparison.pane_split = split;
+    return state;
+}
+
+test "013 T047: dragging the pane divider sends the column widths, none below 120; the labels and the divider follow them (FR-030)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.setLeftOpen(true);
+    overlay.setRightOpen(true);
+
+    var state = t047State(.{});
+    _ = try overlay.buildVertices(state);
+    const y: f32 = 72.0 + 312.0;
+    // The press on the divider is UI (no camera drag) and sends nothing yet.
+    const down = overlay.handlePointerDown(640.0, y, state);
+    try std.testing.expect(down.consumed);
+    try std.testing.expectEqual(UiAction.none, down.action);
+    // To x 450: the left pane is 190 of 760 wide.
+    const moved = overlay.handlePointerMove(450.0, y, state);
+    const split = switch (moved.action) {
+        .set_pane_split => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(split.activeFor(2));
+    try std.testing.expectApproxEqAbs(@as(f32, 190.0 / 760.0), split.col_fracs[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 570.0 / 760.0), split.col_fracs[1], 1e-4);
+    // Past the left end: the pane keeps 120.
+    const far = overlay.handlePointerMove(100.0, y, state);
+    try std.testing.expectApproxEqAbs(@as(f32, 120.0 / 760.0), far.action.set_pane_split.col_fracs[0], 1e-4);
+    _ = overlay.handlePointerUp(100.0, y, state);
+    // After the release a move sends nothing.
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerMove(300.0, y, state).action);
+
+    // With the host's new widths: the second label starts right of x 450, and
+    // the divider is taken at x 450, no longer at x 640.
+    state = t047State(split);
+    _ = try overlay.buildVertices(state);
+    const label1 = overlay.uiRegionRect(state, .{ .pane_label = 1 }) orelse return error.TestUnexpectedNull;
+    try std.testing.expect(label1.x >= 450.0 and label1.x < 640.0);
+    const label0 = overlay.uiRegionRect(state, .{ .pane_label = 0 }) orelse return error.TestUnexpectedNull;
+    try std.testing.expect(label0.x + label0.w <= 450.0);
+    try std.testing.expect(overlay.handlePointerDown(450.0, y, state).consumed);
+    _ = overlay.handlePointerUp(450.0, y, state);
+    try std.testing.expect(!overlay.handlePointerDown(640.0, y, state).consumed);
+    _ = overlay.handlePointerUp(640.0, y, state);
+}
+
+test "013 T047: a double click on the pane divider gives the equal split back; two presses far apart do not (FR-030)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.setLeftOpen(true);
+    overlay.setRightOpen(true);
+    const state = t047State(.{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } });
+    _ = try overlay.buildVertices(state);
+    const x: f32 = 260.0 + 190.0;
+    const y: f32 = 72.0 + 312.0;
+    const ms = std.time.ns_per_ms;
+
+    // 300 ms apart: equal.
+    overlay.setEventTime(1000 * ms);
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerDown(x, y, state).action);
+    _ = overlay.handlePointerUp(x, y, state);
+    overlay.setEventTime(1300 * ms);
+    const second = overlay.handlePointerDown(x, y, state);
+    try std.testing.expectEqual(UiAction{ .set_pane_split = .{} }, second.action);
+    _ = overlay.handlePointerUp(x, y, state);
+    // The release ended it: a move sends nothing.
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerMove(x + 50.0, y, state).action);
+
+    // 900 ms apart: two single presses (each starts a drag).
+    overlay.setEventTime(5000 * ms);
+    _ = overlay.handlePointerDown(x, y, state);
+    _ = overlay.handlePointerUp(x, y, state);
+    overlay.setEventTime(5900 * ms);
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerDown(x, y, state).action);
+    try std.testing.expect(overlay.handlePointerMove(x + 50.0, y, state).action == .set_pane_split);
+    _ = overlay.handlePointerUp(x + 50.0, y, state);
+}
+
+test "013 T047: opening a modal ends the pane divider drag: the picker, the export modal, and every modal through clearForModal (T044)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const y: f32 = 72.0 + 312.0;
+    for (0..3) |which| {
+        errdefer std.debug.print("  ^ 013 T047 modal {d}\n", .{which});
+        var overlay = try t061Overlay(gpa, mf.data);
+        defer overlay.deinit();
+        overlay.setLeftOpen(true);
+        overlay.setRightOpen(true);
+        const state = t047State(.{});
+        _ = try overlay.buildVertices(state);
+        _ = overlay.handlePointerDown(640.0, y, state);
+        try std.testing.expect(overlay.handlePointerMove(600.0, y, state).action == .set_pane_split);
+        switch (which) {
+            0 => overlay.openPicker(.open_file),
+            1 => overlay.openExportModal(null),
+            // The preferences modal opens through `clearForModal` as the others do.
+            else => overlay.clearForModal(),
+        }
+        try std.testing.expect(overlay.dragging_pane_divider == null);
+        if (which == 0) overlay.closeFilePicker();
+        if (which == 1) overlay.closeExportModal();
+        try std.testing.expectEqual(UiAction.none, overlay.handlePointerMove(500.0, y, state).action);
+        // The release after the modal opened is not the end of a drag either.
+        try std.testing.expectEqual(UiAction.none, overlay.handlePointerUp(500.0, y, state).action);
+    }
+}
+
+test "013 T047 (FR-033): releasing the pane divider after a drag or a double click does not fit the camera (no 全体表示); the host follows the aspect instead" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.setLeftOpen(true);
+    overlay.setRightOpen(true);
+    const y: f32 = 72.0 + 312.0;
+    const ms = std.time.ns_per_ms;
+
+    // A drag: the moves send the widths, the release asks for the fit.
+    var state = t047State(.{});
+    _ = try overlay.buildVertices(state);
+    overlay.setEventTime(1000 * ms);
+    _ = overlay.handlePointerDown(640.0, y, state);
+    const moved = overlay.handlePointerMove(450.0, y, state);
+    try std.testing.expect(moved.action == .set_pane_split);
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerUp(450.0, y, state).action);
+
+    // A double click: the second press gives the equal split back, its release fits.
+    state = t047State(moved.action.set_pane_split);
+    _ = try overlay.buildVertices(state);
+    overlay.setEventTime(5000 * ms);
+    _ = overlay.handlePointerDown(450.0, y, state);
+    _ = overlay.handlePointerUp(450.0, y, state);
+    overlay.setEventTime(5200 * ms);
+    const second = overlay.handlePointerDown(450.0, y, state);
+    try std.testing.expectEqual(UiAction{ .set_pane_split = .{} }, second.action);
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerUp(450.0, y, state).action);
+
+    // Off the divider (the 3D view) and after a release: nothing either.
+    state = t047State(.{});
+    _ = try overlay.buildVertices(state);
+    _ = overlay.handlePointerDown(400.0, y, state);
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerUp(400.0, y, state).action);
+    try std.testing.expectEqual(UiAction.none, overlay.handlePointerUp(640.0, y, state).action);
 }
 
 test "T119 (Phase 20) the macOS shortcut list adds Ctrl+Z after ⌘Z; Linux and Windows lists stay" {
@@ -16254,10 +17928,10 @@ test "pin (refactor step 6): StudioOverlay simple setters closeFpsPopup, isLayer
     try std.testing.expectEqual(std.meta.Tag(Transient).none, std.meta.activeTag(overlay.transient));
     // Another transient stays open; only the flag is cleared.
     overlay.fps_popup_open = true;
-    overlay.transient = .settings_card;
+    overlay.transient = .{ .help_card = .shortcuts };
     overlay.closeFpsPopup();
     try std.testing.expect(!overlay.fps_popup_open);
-    try std.testing.expectEqual(std.meta.Tag(Transient).settings_card, std.meta.activeTag(overlay.transient));
+    try std.testing.expectEqual(std.meta.Tag(Transient).help_card, std.meta.activeTag(overlay.transient));
 
     // StudioOverlay.isLayerPanelOpen: false by default, follows the field.
     try std.testing.expect(!overlay.isLayerPanelOpen());
@@ -16592,4 +18266,2778 @@ test "pin (refactor step 6): StudioOverlay.initExportStateFromProcessEnv sets a 
     try overlay.initExportStateFromProcessEnv();
     try std.testing.expectEqualStrings(p1_copy, overlay.exportStatePath().?);
     try std.testing.expectEqualStrings(tmp_path, overlay.exportDir());
+}
+
+// T022 (`012-bugfix-and-reload` US3): FR-009〜FR-013, SC-003・SC-004,
+// `contracts/gui-behavior.md` 3.
+
+/// A hidden layer before the last two, so a row's number (visible order),
+/// its list position and its id all differ.
+const t022_rows = [_]LayerRowView{
+    .{ .id = 21, .name = "a.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = true },
+    .{ .id = 22, .name = "b.vtu", .visible = false, .representation = .auto, .step_count = 10, .active = false },
+    .{ .id = 23, .name = "c.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = false, .color_mode = .solid_tint, .tint_rgb = layer_manager.studio_tint_palette[2] },
+    .{ .id = 24, .name = "d.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = false, .color_mode = .solid_tint, .tint_rgb = layer_manager.studio_tint_palette[3] },
+};
+/// Ids of the visible layers, in row (pane) order.
+const t022_visible_ids = [_]u32{ 21, 23, 24 };
+
+fn t022State(layout: layer_manager.ComparisonLayoutMode) UiSnapshotState {
+    var state = testState(true, false, 10);
+    state.toast_text = null;
+    state.layers = &t022_rows;
+    state.layer_count = t022_rows.len;
+    state.comparison = .{ .layout = layout, .show_compare_hud = true };
+    return state;
+}
+
+test "T022 the left panel button reads 「比較サマリ」" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    const state = t022State(.overlay);
+    // 013 T019: the switch is in the right panel's 「解析・集計」 (013 T014).
+    _ = overlay.revealRightPart(state, .{ .kind = .compare_hud_toggle }) orelse return error.TestUnexpectedResult;
+    const r = StudioOverlay.rightCompareHudRowRect(overlay.rightGeo(state).?);
+    const verts = try overlay.buildVertices(state);
+    try std.testing.expect(try t061TextIn(&overlay, verts, r, "比較サマリ", 12, false));
+    try std.testing.expect(!try t061TextIn(&overlay, verts, r, "比較表", 12, false));
+}
+
+test "T022 pressing the comparison summary heading folds the card to 28 px and opens it again" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    const state = t022State(.overlay);
+
+    _ = try overlay.buildVertices(state);
+    const open_card = try t061Region(&overlay, state, .compare_table);
+    try std.testing.expect(open_card.h > compare_hud_header_h);
+    try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .compare_hud_header));
+    try std.testing.expectEqual(@as(usize, t022_visible_ids.len), t061CountKind(&overlay, .compare_hud_row));
+
+    for (0..2) |_| {
+        // Fold.
+        const head = centerOf(compareHudHeaderRect(try t061Region(&overlay, state, .compare_table)));
+        const down = overlay.handlePointerDown(head[0], head[1], state);
+        _ = overlay.handlePointerUp(head[0], head[1], state);
+        try std.testing.expectEqual(UiAction.toggle_compare_hud_collapsed, down.action);
+        // Taken by the card: no camera drag starts.
+        try std.testing.expect(down.consumed);
+        try std.testing.expect(overlay.compare_hud_collapsed);
+        _ = try overlay.buildVertices(state);
+        const folded = try t061Region(&overlay, state, .compare_table);
+        try t061Near(open_card.x, folded.x);
+        try t061Near(open_card.y, folded.y);
+        try t061Near(open_card.w, folded.w);
+        try t061Near(compare_hud_header_h, folded.h);
+        try std.testing.expectEqual(@as(usize, 1), t061CountKind(&overlay, .compare_hud_header));
+        try std.testing.expectEqual(@as(usize, 0), t061CountKind(&overlay, .compare_hud_row));
+
+        // Open again.
+        const head2 = centerOf(compareHudHeaderRect(folded));
+        const down2 = overlay.handlePointerDown(head2[0], head2[1], state);
+        _ = overlay.handlePointerUp(head2[0], head2[1], state);
+        try std.testing.expectEqual(UiAction.toggle_compare_hud_collapsed, down2.action);
+        try std.testing.expect(down2.consumed);
+        try std.testing.expect(!overlay.compare_hud_collapsed);
+        _ = try overlay.buildVertices(state);
+        try std.testing.expectEqual(open_card, try t061Region(&overlay, state, .compare_table));
+        try std.testing.expectEqual(@as(usize, t022_visible_ids.len), t061CountKind(&overlay, .compare_hud_row));
+    }
+
+    // Folded with one visible layer: no card; with two again, still folded (spec Edge Cases).
+    overlay.compare_hud_collapsed = true;
+    var one = state;
+    const one_rows = [_]LayerRowView{ t022_rows[0], t022_rows[1] };
+    one.layers = &one_rows;
+    one.layer_count = one_rows.len;
+    try std.testing.expectEqual(@as(?Rect, null), overlay.uiRegionRect(one, .compare_table));
+    try t061Near(compare_hud_header_h, (try t061Region(&overlay, state, .compare_table)).h);
+}
+
+test "T022 pressing a comparison summary row or a pane label makes that layer active, the camera stays" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+
+    // Rows of the card: the n-th visible layer, not the n-th of the list.
+    for (t022_visible_ids, 0..) |id, k| {
+        var overlay = try t061Overlay(gpa, mf.data);
+        defer overlay.deinit();
+        const state = t022State(.overlay);
+        _ = try overlay.buildVertices(state);
+        const p = centerOf(compareHudRowRect(try t061Region(&overlay, state, .compare_table), k));
+        const down = overlay.handlePointerDown(p[0], p[1], state);
+        _ = overlay.handlePointerUp(p[0], p[1], state);
+        try std.testing.expectEqual(UiAction{ .layer_set_active = id }, down.action);
+        try std.testing.expect(down.consumed);
+        try std.testing.expect(!overlay.compare_hud_collapsed);
+    }
+
+    // Pane labels, side by side. Without the card: at 1280x720 the label of
+    // pane 1 finds no free spot and the card (drawn above it) covers it.
+    for (t022_visible_ids, 0..) |id, k| {
+        var overlay = try t061Overlay(gpa, mf.data);
+        defer overlay.deinit();
+        var state = t022State(.side_by_side);
+        state.comparison.show_compare_hud = false;
+        _ = try overlay.buildVertices(state);
+        const label = try t061Region(&overlay, state, .{ .pane_label = @intCast(k) });
+        var found = false;
+        for (overlay.drawn_parts.items) |part| {
+            if (part.id.eql(WidgetId.at(.pane_label, k))) {
+                try std.testing.expectEqual(label, part.rect);
+                found = true;
+            }
+        }
+        try std.testing.expect(found);
+        const p = centerOf(label);
+        const down = overlay.handlePointerDown(p[0], p[1], state);
+        // Moving while held is not a drag of the overlay either.
+        const moved = overlay.handlePointerMove(p[0] + 30.0, p[1] + 20.0, state);
+        _ = overlay.handlePointerUp(p[0] + 30.0, p[1] + 20.0, state);
+        try std.testing.expectEqual(UiAction{ .layer_set_active = id }, down.action);
+        try std.testing.expect(down.consumed);
+        try std.testing.expectEqual(UiAction.none, moved.action);
+    }
+
+    // Off the labels, the card, and the pane divider at the middle (013 FR-030),
+    // the 3D view still takes the press (camera).
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    const state = t022State(.side_by_side);
+    const vis = try t061Region(&overlay, state, .scene_visible);
+    const down = overlay.handlePointerDown(vis.x + vis.w * 0.3, vis.y + vis.h * 0.6, state);
+    try std.testing.expect(!down.consumed);
+}
+
+test "T022 hovered rows and heading of the comparison summary are drawn in the hover color" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try t061Overlay(gpa, mf.data);
+    defer overlay.deinit();
+    const state = t022State(.overlay);
+    const plain = (try overlay.buildVertices(state)).len;
+    const card = try t061Region(&overlay, state, .compare_table);
+    // Row 1 is not active: hovering adds its hover fill.
+    const row = centerOf(compareHudRowRect(card, 1));
+    _ = overlay.handlePointerMove(row[0], row[1], state);
+    try std.testing.expect(overlay.hover_id.eql(WidgetId.at(.compare_hud_row, 1)));
+    try std.testing.expect((try overlay.buildVertices(state)).len > plain);
+    const head = centerOf(compareHudHeaderRect(card));
+    _ = overlay.handlePointerMove(head[0], head[1], state);
+    try std.testing.expect(overlay.hover_id.eql(.{ .kind = .compare_hud_header }));
+    try std.testing.expect((try overlay.buildVertices(state)).len > plain);
+}
+
+test "T022 folding the card does not change the export HUD, which is always drawn open" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    for ([_]Sc0113HudScene{ .three_layers, .side_by_side }) |scene| {
+        for (0..8) |k| {
+            var open = try StudioOverlay.init(std.testing.io, gpa, mf.data, 1024);
+            defer open.deinit();
+            var folded = try StudioOverlay.init(std.testing.io, gpa, mf.data, 1024);
+            defer folded.deinit();
+            folded.compare_hud_collapsed = true;
+            const a = sc0085VertexHash(try open.buildExportHudVertices(sc0113HudState(scene), sc0113HudOptions(k)));
+            const b = sc0085VertexHash(try folded.buildExportHudVertices(sc0113HudState(scene), sc0113HudOptions(k)));
+            try std.testing.expectEqual(a, b);
+        }
+    }
+    // Both screen cards build whole triangles.
+    for ([_]bool{ false, true }) |collapsed| {
+        for ([_]layer_manager.ComparisonLayoutMode{ .overlay, .side_by_side }) |lay| {
+            var overlay = try t061Overlay(gpa, mf.data);
+            defer overlay.deinit();
+            overlay.compare_hud_collapsed = collapsed;
+            const verts = try overlay.buildVertices(t022State(lay));
+            try std.testing.expect(verts.len > 0);
+            try std.testing.expectEqual(@as(usize, 0), verts.len % 3);
+        }
+    }
+}
+
+// T026 (`012-bugfix-and-reload` US4): FR-014・FR-015, SC-005,
+// `contracts/gui-behavior.md` 4.
+
+/// Colors of the fill quads (mode 0) drawn exactly on `r`. A quad is 6
+/// vertices whose 1st and 4th are its top-left corner (as `t061TextIn`).
+fn t026FillColors(verts: []const UiVertex, r: Rect, out: *[16][4]f32) usize {
+    var n: usize = 0;
+    for (verts, 0..) |v, i| {
+        if (i + 6 > verts.len or !std.meta.eql(v.pos_px, verts[i + 3].pos_px)) continue;
+        if (v.params[3] != 0.0 or v.pos_px[0] != r.x or v.pos_px[1] != r.y) continue;
+        if (v.params[0] != r.w * 0.5 or v.params[1] != r.h * 0.5) continue;
+        if (n == out.len) break;
+        out[n] = v.color;
+        n += 1;
+    }
+    return n;
+}
+
+fn t026HasFill(verts: []const UiVertex, r: Rect, color: [4]f32) bool {
+    var colors: [16][4]f32 = undefined;
+    const n = t026FillColors(verts, r, &colors);
+    for (colors[0..n]) |c| {
+        if (std.meta.eql(c, color)) return true;
+    }
+    return false;
+}
+
+fn t026State(mode: layer_manager.LayerColorMode, rows: *[2]LayerRowView) UiSnapshotState {
+    rows.* = .{
+        .{ .id = 31, .name = "a.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = true, .color_mode = mode, .tint_rgb = layer_manager.studio_tint_palette[2] },
+        .{ .id = 32, .name = "b.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = false, .color_mode = .solid_tint, .tint_rgb = layer_manager.studio_tint_palette[4] },
+    };
+    var state = testState(true, false, 10);
+    state.toast_text = null;
+    state.layers = rows;
+    state.layer_count = rows.len;
+    return state;
+}
+
+test "T026 with 「スカラー」 the tint swatches are drawn at 0.35 and none is selected; pressing one is as before" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    // 013 T042: the swatches are the 10 of `studio_swatch_palette`; the
+    // layer's own tint (auto palette 2) is one of them.
+    const pal = layer_manager.studio_swatch_palette;
+    const own = layerTintChoiceIndex(layer_manager.studio_tint_palette[2]).?;
+    for ([_]layer_manager.LayerColorMode{ .scalar_colormap, .solid_tint }) |mode| {
+        var overlay = try t061Overlay(gpa, mf.data);
+        defer overlay.deinit();
+        var rows: [2]LayerRowView = undefined;
+        const state = t026State(mode, &rows);
+        // 013 T019: the swatches are in the right panel.
+        var sw_rects: [pal.len]Rect = undefined;
+        for (0..pal.len) |k| {
+            sw_rects[k] = overlay.revealRightPart(state, WidgetId.at(.layer_tint_swatch, k)) orelse return error.TestUnexpectedResult;
+        }
+        const verts = try overlay.buildVertices(state);
+        const t = overlay.tok;
+        for (pal, 0..) |c, k| {
+            const sw = sw_rects[k];
+            const frame = grow(sw, 2.0, 2.0);
+            if (mode == .scalar_colormap) {
+                try std.testing.expect(t026HasFill(verts, sw, .{ c[0], c[1], c[2], 0.35 }));
+                try std.testing.expect(!t026HasFill(verts, sw, .{ c[0], c[1], c[2], 1.0 }));
+                // No selection frame, even on the layer's own tint (palette 2).
+                try std.testing.expect(!t026HasFill(verts, frame, t.text_primary));
+            } else {
+                // 「単色」: as before, full color and the frame on the current tint.
+                try std.testing.expect(t026HasFill(verts, sw, .{ c[0], c[1], c[2], 1.0 }));
+                try std.testing.expectEqual(k == own, t026HasFill(verts, frame, t.text_primary));
+            }
+        }
+        // Pressing a swatch asks for that tint (the host also switches to 単色).
+        for (0..pal.len) |k| {
+            const act = try t019PressRight(&overlay, state, WidgetId.at(.layer_tint_swatch, k));
+            try std.testing.expectEqual(UiAction{ .layer_set_tint = .{ .id = 31, .palette_index = @intCast(k) } }, act);
+        }
+    }
+}
+
+test "T026 every layer row has an 8 px dot of its tint left of the name, which moves 14 px right" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+
+    // The name starts 14 px further right than before 012 (eye + 6).
+    const row = Rect{ .x = 100.0, .y = 50.0, .w = 300.0, .h = 32.0 };
+    const eye = StudioOverlay.layerEyeRect(row);
+    try t061Near(eye.x + eye.w + 6.0 + 14.0, StudioOverlay.layerNameRect(row).x);
+    const dot = StudioOverlay.layerTintDotRect(row);
+    try t061Near(8.0, dot.w);
+    try t061Near(8.0, dot.h);
+    try std.testing.expect(dot.x >= eye.x + eye.w and dot.x + dot.w <= StudioOverlay.layerNameRect(row).x);
+    try t061Near(eye.y + eye.h * 0.5, dot.y + dot.h * 0.5);
+
+    for ([_]layer_manager.LayerColorMode{ .scalar_colormap, .solid_tint }) |mode| {
+        var overlay = try t061Overlay(gpa, mf.data);
+        defer overlay.deinit();
+        var rows: [2]LayerRowView = undefined;
+        const state = t026State(mode, &rows);
+        // Row rects (the part of `.layer_row` is the whole row here); both fit
+        // without scrolling, so the first is still where it was.
+        var parts: [2]Rect = undefined;
+        for (0..2) |i| parts[i] = overlay.revealLeftPart(state, WidgetId.at(.layer_row, i)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(parts[0], overlay.revealLeftPart(state, WidgetId.at(.layer_row, 0)).?);
+        const verts = try overlay.buildVertices(state);
+        for (rows, parts) |lv, rr| {
+            // Right of the eye (row + 4, 28 wide) and a gap of 6, centered on the eye.
+            const d = Rect{ .x = rr.x + 4.0 + 28.0 + 6.0, .y = rr.y + 4.0 + (24.0 - 8.0) * 0.5, .w = 8.0, .h = 8.0 };
+            try std.testing.expect(t026HasFill(verts, d, .{ lv.tint_rgb[0], lv.tint_rgb[1], lv.tint_rgb[2], 1.0 }));
+            // The name is right of the dot.
+            const name_box = Rect{ .x = d.x + d.w + 6.0, .y = rr.y, .w = rr.w - 52.0, .h = 32.0 };
+            try std.testing.expect(try t061TextIn(&overlay, verts, name_box, lv.name, 13, false));
+        }
+    }
+}
+
+// T030 (`012-bugfix-and-reload`): 「ファイル」>「再読み込み」 and F5 give the
+// host `.command = .reload`; the shortcut list shows F5 (FR-019).
+
+test "T030 the 「再読み込み」 item and F5 hand Command.reload to the host; the shortcut list shows F5" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    // With and without data: never Disabled.
+    for ([_]bool{ true, false }) |has_data| {
+        var overlay = try t061Overlay(gpa, mf.data);
+        defer overlay.deinit();
+        var state = testState(has_data, false, 10);
+        state.toast_text = null;
+        _ = try overlay.buildVertices(state);
+        _ = try t062Press(&overlay, state, .{ .menu = .file });
+        _ = try overlay.buildVertices(state);
+        const act = try t062Press(&overlay, state, .{ .command = .reload });
+        try std.testing.expectEqual(UiAction{ .command = .reload }, act);
+        try std.testing.expectEqual(@as(?menu_model.MenuId, null), overlay.menu_state.open);
+        try std.testing.expectEqual(UiAction{ .command = .reload }, overlay.runKeyCommand(.reload, state));
+    }
+    inline for (.{ menu_model.Os.linux, menu_model.Os.windows, menu_model.Os.macos }) |os| {
+        const rows = helpShortcutsFor(os);
+        var at: ?usize = null;
+        for (rows, 0..) |row, i| {
+            if (row.cmd == .reload) at = i;
+        }
+        const i = at orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("再読み込み", rows[i].name);
+        try std.testing.expectEqualStrings("F5", helpShortcutKeys(rows[i], os));
+        try std.testing.expectEqual(menu_model.Command.open_folder, rows[i - 1].cmd.?);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 013 (T008): the dropdown (`013` contracts 3, data-model 1.2・4). Its buttons
+// come with the right panel (T014) and the playback bar (T028); until then the
+// list is opened by its anchor (`openDropdownAt`).
+// ---------------------------------------------------------------------------
+
+const t008_scalars = [_]ScalarChoice{
+    .{ .domain = .point, .name = "s00" }, .{ .domain = .point, .name = "s01" }, .{ .domain = .point, .name = "s02" },
+    .{ .domain = .point, .name = "s03" }, .{ .domain = .point, .name = "s04" }, .{ .domain = .point, .name = "s05" },
+    .{ .domain = .cell, .name = "s06" },  .{ .domain = .cell, .name = "s07" },  .{ .domain = .cell, .name = "s08" },
+    .{ .domain = .cell, .name = "s09" },  .{ .domain = .cell, .name = "s10" },  .{ .domain = .cell, .name = "s11" },
+};
+const t008_times = [_]TimeAxisChoice{
+    .{ .kind = .pvd_timestep, .name = "timestep" },
+    .{ .kind = .sequence_index, .name = "sequence_index" },
+};
+
+fn t008State() UiSnapshotState {
+    var state = t062OpenState();
+    state.scalar_choices = &t008_scalars;
+    state.time_axis_choices = &t008_times;
+    return state;
+}
+
+/// A 200 x 28 button in the middle of the 3D view, or `dy` below its top.
+fn t008Anchor(o: *const StudioOverlay, state: UiSnapshotState, dy: f32) Rect {
+    const scene = o.shellLayout(state).scene_visible;
+    return .{ .x = scene.x + scene.w * 0.5 - 100.0, .y = scene.y + dy, .w = 200.0, .h = 28.0 };
+}
+
+/// The middle of the 3D view: below a list opened by `t008Anchor(…, 20)`.
+fn t008SceneMiddle(o: *const StudioOverlay, state: UiSnapshotState) [2]f32 {
+    const scene = o.shellLayout(state).scene_visible;
+    return .{ scene.x + scene.w * 0.5, scene.y + scene.h * 0.5 };
+}
+
+/// Drawn parts of `kind`, in drawing order.
+fn t008Parts(o: *const StudioOverlay, kind: WidgetKind, out: []Rect) usize {
+    var n: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != kind) continue;
+        if (n < out.len) out[n] = p.rect;
+        n += 1;
+    }
+    return n;
+}
+
+fn t008ItemCenter(o: *const StudioOverlay, row: u16) ![2]f32 {
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == .dropdown_item and p.id.index == row) return centerOf(p.rect);
+    }
+    std.debug.print("T008: row {d} is not drawn\n", .{row});
+    return error.TestUnexpectedResult;
+}
+
+test "013 T008 a dropdown opens below its button, a row chooses and closes, outside and Esc close it changing nothing" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t008State();
+
+    // Opens below the button with one row per choice (at most 8); a row chooses and closes.
+    {
+        var o = try t063Fresh(gpa, mf.data, state);
+        defer o.deinit();
+        const anchor = t008Anchor(&o, state, 20.0);
+        o.openDropdownAt(.scalar, anchor, state);
+        try t063Invariants(&o);
+        try std.testing.expectEqual(Transient{ .dropdown = .scalar }, o.transient);
+        _ = try o.buildVertices(state);
+        var lists: [2]Rect = undefined;
+        try std.testing.expectEqual(@as(usize, 1), t008Parts(&o, .dropdown_list, &lists));
+        try std.testing.expect(lists[0].y >= anchor.y + anchor.h);
+        try std.testing.expect(lists[0].x >= anchor.x - 1e-3);
+        var rows: [16]Rect = undefined;
+        try std.testing.expectEqual(@as(usize, 8), t008Parts(&o, .dropdown_item, &rows));
+        for (rows[0..8]) |r| try std.testing.expect(t061Inside(r, lists[0]));
+        // Row 2 is `s01` (row 0 is the parser default).
+        const act = try t063PressAt(&o, state, try t008ItemCenter(&o, 2));
+        try std.testing.expectEqual(UiAction{ .set_active_scalar = 1 }, act);
+        try std.testing.expectEqual(Transient.none, o.transient);
+        try std.testing.expectEqual(@as(usize, 0), t008Parts(&o, .dropdown_list, &lists));
+    }
+
+    // Outside on the empty 3D view: only closes (consumed, no camera drag).
+    {
+        var o = try t063Fresh(gpa, mf.data, state);
+        defer o.deinit();
+        o.openDropdownAt(.scalar, t008Anchor(&o, state, 20.0), state);
+        _ = try o.buildVertices(state);
+        const p = t008SceneMiddle(&o, state);
+        const down = o.handlePointerDown(p[0], p[1], state);
+        _ = o.handlePointerUp(p[0], p[1], state);
+        try t063Invariants(&o);
+        try std.testing.expectEqual(UiAction.none, down.action);
+        try std.testing.expect(down.consumed);
+        try std.testing.expect(down.visual_changed);
+        try std.testing.expectEqual(Transient.none, o.transient);
+    }
+
+    // Outside on another part: closes, then the part works.
+    {
+        var o = try t063Fresh(gpa, mf.data, state);
+        defer o.deinit();
+        o.openDropdownAt(.scalar, t008Anchor(&o, state, 20.0), state);
+        _ = try o.buildVertices(state);
+        const act = try t063Press(&o, state, .{ .view = .front });
+        try std.testing.expectEqual(UiAction{ .apply_preset = .front }, act);
+        try std.testing.expectEqual(Transient.none, o.transient);
+    }
+
+    // Esc: closes the list only, choosing nothing.
+    {
+        var o = try t063Fresh(gpa, mf.data, state);
+        defer o.deinit();
+        o.openDropdownAt(.time_axis, t008Anchor(&o, state, 20.0), state);
+        _ = try o.buildVertices(state);
+        try std.testing.expect(try t063Esc(&o));
+        try std.testing.expectEqual(Transient.none, o.transient);
+        try std.testing.expect(!try t063Esc(&o));
+    }
+}
+
+test "013 T008 opening a dropdown closes the menu, the fps popup and a pinned tip; it does not open under a modal" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t008State();
+
+    var o = try t063Fresh(gpa, mf.data, state);
+    defer o.deinit();
+    const anchor = t008Anchor(&o, state, 20.0);
+    _ = try t063Press(&o, state, .{ .menu = .file });
+    o.openDropdownAt(.scalar, anchor, state);
+    try t063Invariants(&o);
+    try std.testing.expectEqual(Transient{ .dropdown = .scalar }, o.transient);
+    try std.testing.expectEqual(@as(?menu_model.MenuId, null), o.menu_state.open);
+
+    _ = try t063PressAt(&o, state, try t063PartCenter(&o, .timeline_btn, 4));
+    try std.testing.expectEqual(Transient.fps_popup, o.transient);
+    o.openDropdownAt(.time_axis, anchor, state);
+    try t063Invariants(&o);
+    try std.testing.expectEqual(Transient{ .dropdown = .time_axis }, o.transient);
+    try std.testing.expect(!o.isFpsPopupOpen());
+
+    o.setTransient(.tooltip_pinned);
+    o.tooltip.pinned = .playback_fps;
+    o.openDropdownAt(.scalar, anchor, state);
+    try t063Invariants(&o);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.pinned);
+
+    // A modal opening closes the list; under the modal it does not open.
+    o.openExportModal(null);
+    try t063Invariants(&o);
+    try std.testing.expectEqual(Transient.none, o.transient);
+    o.openDropdownAt(.scalar, anchor, state);
+    try t063Invariants(&o);
+    try std.testing.expectEqual(Transient.none, o.transient);
+    o.closeExportModal();
+    o.openFilePicker();
+    o.openDropdownAt(.time_axis, anchor, state);
+    try std.testing.expectEqual(Transient.none, o.transient);
+}
+
+test "013 T008 more than 8 rows scroll inside the list; the wheel there does not scroll the panels" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t008State();
+
+    var o = try t063Fresh(gpa, mf.data, state);
+    defer o.deinit();
+    o.openDropdownAt(.scalar, t008Anchor(&o, state, 20.0), state);
+    _ = try o.buildVertices(state);
+    var lists: [1]Rect = undefined;
+    _ = t008Parts(&o, .dropdown_list, &lists);
+    const c = centerOf(lists[0]);
+    const panels = o.panel_scroll;
+    // 13 rows (the default and 12 scalars), 8 shown: one step down shows rows 2..9.
+    try std.testing.expect(o.handleScroll(c[0], c[1], -1.0, state));
+    try std.testing.expectEqual(panels, o.panel_scroll);
+    _ = try o.buildVertices(state);
+    var rows: [16]Rect = undefined;
+    try std.testing.expectEqual(@as(usize, 8), t008Parts(&o, .dropdown_item, &rows));
+    try std.testing.expectError(error.TestUnexpectedResult, t008ItemCenter(&o, 0));
+    // The last row can be reached and chosen.
+    try std.testing.expect(o.handleScroll(c[0], c[1], -10.0, state));
+    _ = try o.buildVertices(state);
+    const act = try t063PressAt(&o, state, try t008ItemCenter(&o, 12));
+    try std.testing.expectEqual(UiAction{ .set_active_scalar = 11 }, act);
+    try std.testing.expectEqual(Transient.none, o.transient);
+}
+
+test "013 T008 a dropdown that does not fit below its button opens above it" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t008State();
+
+    var o = try t063Fresh(gpa, mf.data, state);
+    defer o.deinit();
+    const layout = o.computeLayout(state);
+    const anchor = Rect{ .x = 300.0, .y = layout.screen_h - 60.0, .w = 160.0, .h = 28.0 };
+    o.openDropdownAt(.scalar, anchor, state);
+    _ = try o.buildVertices(state);
+    var lists: [1]Rect = undefined;
+    try std.testing.expectEqual(@as(usize, 1), t008Parts(&o, .dropdown_list, &lists));
+    try std.testing.expect(lists[0].y + lists[0].h <= anchor.y + 1e-3);
+    try std.testing.expect(lists[0].y >= 0.0);
+}
+
+test "013 T008 the time variable list: the choices, then 「時間の候補を探す」 (「…探し直す」 after a scan)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+
+    for ([_]bool{ false, true }) |scanned| {
+        var state = t008State();
+        state.time_sources_scanned = scanned;
+        var o = try t063Fresh(gpa, mf.data, state);
+        defer o.deinit();
+        o.openDropdownAt(.time_axis, t008Anchor(&o, state, 20.0), state);
+        const verts = try o.buildVertices(state);
+        var rows: [8]Rect = undefined;
+        try std.testing.expectEqual(@as(usize, 3), t008Parts(&o, .dropdown_item, &rows));
+        const want = if (scanned) "時間の候補を探し直す" else "時間の候補を探す";
+        try std.testing.expect(try t061TextIn(&o, verts, rows[2], want, 12, false));
+        const act = try t063PressAt(&o, state, try t008ItemCenter(&o, 1));
+        try std.testing.expectEqual(UiAction{ .set_time_axis = 1 }, act);
+        o.openDropdownAt(.time_axis, t008Anchor(&o, state, 20.0), state);
+        _ = try o.buildVertices(state);
+        try std.testing.expectEqual(UiAction.scan_time_sources, try t063PressAt(&o, state, try t008ItemCenter(&o, 2)));
+    }
+
+    // Without candidates: 「連番（sequence_index）」, which chooses nothing, and the scan row.
+    var state = t008State();
+    state.time_axis_choices = &.{};
+    var o = try t063Fresh(gpa, mf.data, state);
+    defer o.deinit();
+    o.openDropdownAt(.time_axis, t008Anchor(&o, state, 20.0), state);
+    const verts = try o.buildVertices(state);
+    var rows: [8]Rect = undefined;
+    try std.testing.expectEqual(@as(usize, 2), t008Parts(&o, .dropdown_item, &rows));
+    try std.testing.expect(try t061TextIn(&o, verts, rows[0], "連番（sequence_index）", 12, false));
+    try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, try t008ItemCenter(&o, 0)));
+    try std.testing.expectEqual(Transient.none, o.transient);
+}
+
+test "013 T032 the time variable list opened by its button hides the button's tip; the tip of 「時間の候補を探す」 stays" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t008State();
+    var o = try t063Fresh(gpa, mf.data, state);
+    defer o.deinit();
+    o.record_parts = true;
+    _ = try o.buildVertices(state);
+
+    // On the button, its tip; pressed, the list opens above it without the tip.
+    const btn = o.uiControlRect(state, .{ .dropdown = .time_axis }) orelse return error.TestUnexpectedResult;
+    const c = centerOf(btn);
+    _ = o.handlePointerMove(c[0], c[1], state);
+    _ = try o.buildVertices(state);
+    try std.testing.expect(o.tip_rect != null);
+    try std.testing.expectEqual(UiAction{ .open_dropdown = .time_axis }, try t063PressAt(&o, state, c));
+    try std.testing.expectEqual(@as(?DropdownKind, .time_axis), o.openDropdownKind());
+    try std.testing.expectEqual(@as(?Rect, null), o.tip_rect);
+    var tips: [2]Rect = undefined;
+    try std.testing.expectEqual(@as(usize, 0), t008Parts(&o, .tooltip, &tips));
+
+    // The last row keeps its tip; closed again, the button has its tip.
+    const last = try t008ItemCenter(&o, @intCast(StudioOverlay.dropdownRowCount(state, .time_axis) - 1));
+    _ = o.handlePointerMove(last[0], last[1], state);
+    _ = try o.buildVertices(state);
+    try std.testing.expect(o.tip_rect != null);
+    _ = o.handlePointerMove(c[0], c[1], state);
+    try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, c));
+    try std.testing.expectEqual(@as(?DropdownKind, null), o.openDropdownKind());
+    try std.testing.expect(o.tip_rect != null);
+}
+
+// ---------------------------------------------------------------------------
+// 013 (T010): the tip of a panel part under the pointer (FR-017, `013`
+// research 4, data-model 2・4, contracts 5).
+// ---------------------------------------------------------------------------
+
+test "013 T010 each panel part has the help topic of data-model 2" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t008State();
+    const Row = struct { id: WidgetId, want: ?help_texts.HelpTopic };
+    const rows = [_]Row{
+        // Left panel.
+        .{ .id = WidgetId.at(.compare_layout, 1), .want = .layer_mode },
+        .{ .id = WidgetId.at(.compare_color_scale, 0), .want = .color_scale },
+        .{ .id = .{ .kind = .compare_common_scalar }, .want = .apply_common_variable },
+        .{ .id = WidgetId.at(.layer_offset_nudge, 1), .want = .x_offset },
+        // Right panel.
+        .{ .id = WidgetId.at(.layer_repr, 2), .want = .representation },
+        .{ .id = WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar)), .want = null },
+        .{ .id = WidgetId.at(.layer_color_mode, 1), .want = .color_mode },
+        .{ .id = WidgetId.at(.layer_tint_swatch, 3), .want = .color_mode },
+        .{ .id = WidgetId.at(.layer_opacity, 2), .want = .opacity },
+        .{ .id = .{ .kind = .point_slider }, .want = .point_size },
+        .{ .id = .{ .kind = .line_slider }, .want = .line_width },
+        .{ .id = .{ .kind = .slice_toggle }, .want = .slice },
+        .{ .id = .{ .kind = .compare_hud_toggle }, .want = .comparison_table },
+        // The playback bar's time variable.
+        .{ .id = WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.time_axis)), .want = .time_variable },
+        // Parts without a tip.
+        .{ .id = .{ .kind = .layer_add_files }, .want = null },
+        .{ .id = WidgetId.at(.layer_row, 0), .want = null },
+        .{ .id = WidgetId.at(.toolbar, 0), .want = null },
+        .{ .id = .{ .kind = .slice_track }, .want = null },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("T010: {s}[{d}]\n", .{ @tagName(row.id.kind), row.id.index });
+        try std.testing.expectEqual(row.want, o.partHelpTopic(row.id, state));
+    }
+    // In the time variable list, the last row is 「時間の候補を探す」; the others have no tip.
+    o.openDropdownAt(.time_axis, t008Anchor(&o, state, 20.0), state);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, .find_time_candidates), o.partHelpTopic(WidgetId.at(.dropdown_item, t008_times.len), state));
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.partHelpTopic(WidgetId.at(.dropdown_item, 0), state));
+    o.openDropdownAt(.scalar, t008Anchor(&o, state, 20.0), state);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.partHelpTopic(WidgetId.at(.dropdown_item, t008_times.len), state));
+}
+
+test "013 T010 hovering a panel part shows its tip under the part on the next frame; leaving hides it" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t061FullState(1280, 720);
+    _ = try o.buildVertices(state);
+    const part = o.revealRightPart(state, .{ .kind = .point_slider }) orelse return error.TestUnexpectedResult;
+    _ = try o.buildVertices(state);
+
+    try std.testing.expect(t076MoveTo(&o, state, centerOf(part)).visual_changed);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, .point_size), o.tooltip.hover);
+    const verts = try o.buildVertices(state);
+    const tip = try t061Region(&o, state, .tooltip);
+    try std.testing.expect(try t061TextIn(&o, verts, tip, help_texts.body(.point_size), 12, false));
+    // Under the part (or above it when there is no room below), not over it.
+    try std.testing.expect(tip.y >= part.y + part.h - 1e-3 or tip.y + tip.h <= part.y + 1e-3);
+    try std.testing.expect(t061Inside(tip, .{ .x = 8.0, .y = 8.0, .w = 1280.0 - 16.0, .h = 720.0 - 16.0 }));
+
+    // Off the part: no tip.
+    try std.testing.expect(t076MoveTo(&o, state, t008SceneMiddle(&o, state)).visual_changed);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
+    _ = try o.buildVertices(state);
+    try std.testing.expectEqual(@as(?Rect, null), o.tip_rect);
+}
+
+test "013 T010 one tip at a time: a pinned tip stays before the part's; under a modal only the modal's parts" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t061FullState(1280, 720);
+    _ = try o.buildVertices(state);
+    const part = o.revealRightPart(state, .{ .kind = .point_slider }) orelse return error.TestUnexpectedResult;
+    _ = try o.buildVertices(state);
+
+    // Pinned 「再生の速さ」, then over the slider: the pinned one is the one tip.
+    _ = try t063Press(&o, state, .{ .help = .playback_fps });
+    _ = t076MoveTo(&o, state, centerOf(part));
+    const verts = try o.buildVertices(state);
+    const tip = try t061Region(&o, state, .tooltip);
+    try std.testing.expect(try t061TextIn(&o, verts, tip, help_texts.body(.playback_fps), 12, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, tip, help_texts.body(.point_size), 12, false));
+    try std.testing.expect(!rectsIntersect(tip, part));
+    _ = o.handleEscape();
+
+    // Under the export modal the slider is behind the scrim: no tip.
+    o.openExportModal(null);
+    _ = try o.buildVertices(state);
+    _ = t076MoveTo(&o, state, centerOf(part));
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
+    _ = try o.buildVertices(state);
+    try std.testing.expectEqual(@as(?Rect, null), o.tip_rect);
+}
+
+// ---------------------------------------------------------------------------
+// 013 (T011): the right panel 「インスペクタ・解析」 (FR-007〜FR-013, US2 1〜7,
+// SC-002, contracts 2). The parts of 「選択中のレイヤー設定」 carry the
+// selected (active) layer's position like the layer rows did: index =
+// position * choices + choice.
+// ---------------------------------------------------------------------------
+
+const t011_rows = [_]LayerRowView{
+    .{ .id = 21, .name = "a.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = false },
+    .{ .id = 22, .name = "b.vtu", .visible = true, .representation = .wireframe, .step_count = 10, .active = true, .opacity = 0.7, .color_mode = .solid_tint, .tint_rgb = layer_manager.studio_tint_palette[2] },
+};
+
+fn t011State(rows: []const LayerRowView) UiSnapshotState {
+    var state = t061FullState(1280, 720);
+    state.layers = rows;
+    state.layer_count = rows.len;
+    state.wide_lines_supported = true;
+    return state;
+}
+
+/// The last drawn part `kind[index]`: the right panel is drawn after the
+/// left one, which keeps the layer row's parts until T019.
+fn t011Part(o: *const StudioOverlay, kind: WidgetKind, index: usize) ?DrawnPart {
+    var found: ?DrawnPart = null;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == kind and p.id.index == index) found = p;
+    }
+    return found;
+}
+
+fn t011MustPart(o: *const StudioOverlay, kind: WidgetKind, index: usize) !DrawnPart {
+    return t011Part(o, kind, index) orelse {
+        std.debug.print("T011: no part {s}[{d}]\n", .{ @tagName(kind), index });
+        return error.TestUnexpectedResult;
+    };
+}
+
+/// Scrolls the right panel to part `id`, draws again and presses its center.
+fn t011Press(o: *StudioOverlay, state: UiSnapshotState, id: WidgetId) !UiAction {
+    const r = o.revealRightPart(state, id) orelse {
+        std.debug.print("T011: no right panel part {s}[{d}]\n", .{ @tagName(id.kind), id.index });
+        return error.TestUnexpectedResult;
+    };
+    _ = try o.buildVertices(state);
+    return t063PressAt(o, state, centerOf(r));
+}
+
+test "013 T011 the right panel 「インスペクタ・解析」 has three sections and the rows of 「選択中のレイヤー設定」 in order" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t011State(&t011_rows);
+    const verts = try o.buildVertices(state);
+
+    const panel = try t061Region(&o, state, .right_panel);
+    const heading = Rect{ .x = panel.x, .y = panel.y, .w = panel.w, .h = left_heading_h };
+    try std.testing.expect(try t061TextIn(&o, verts, heading, "インスペクタ・解析", 14, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, panel, "表示・解析設定", 14, false));
+    const content = try t061Region(&o, state, .right_content);
+    for ([_][]const u8{ "選択中のレイヤー設定", "断面", "解析・集計" }) |title| {
+        errdefer std.debug.print("T011: section {s}\n", .{title});
+        try std.testing.expect(try t061TextIn(&o, verts, content, title, 13, false));
+    }
+    for ([_][]const u8{ "表示モード", "変数", "カラーマップ", "不透明度" }) |label| {
+        errdefer std.debug.print("T011: row {s}\n", .{label});
+        try std.testing.expect(try t061TextIn(&o, verts, content, label, 12, false));
+    }
+    // 013 T040: 「点と線」 is a section of its own, its heading 13px.
+    try std.testing.expect(try t061TextIn(&o, verts, content, "点と線", 13, false));
+
+    // Top to bottom: 表示モード, 変数, カラー (pair, swatches), 不透明度
+    // (slider, buttons), 点と線, 断面, 解析・集計. The selected layer is row 1.
+    const order = [_]WidgetId{
+        WidgetId.at(.layer_repr, 1 * 4),
+        WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar)),
+        WidgetId.at(.layer_color_mode, 1 * 2),
+        WidgetId.at(.layer_tint_swatch, 1 * layer_manager.studio_swatch_palette.len),
+        WidgetId.at(.layer_opacity_slider, 1),
+        WidgetId.at(.layer_opacity, 1 * 4),
+        .{ .kind = .point_slider },
+        .{ .kind = .line_slider },
+        .{ .kind = .slice_toggle },
+        .{ .kind = .compare_hud_toggle },
+    };
+    var prev_y: f32 = -1.0;
+    for (order) |id| {
+        const p = try t011MustPart(&o, id.kind, id.index);
+        errdefer std.debug.print("T011: {s} at {d} not below {d}\n", .{ @tagName(id.kind), p.rect.y, prev_y });
+        try std.testing.expect(p.rect.y > prev_y);
+        try std.testing.expect(t061Inside(.{ .x = p.rect.x, .y = p.rect.y, .w = p.rect.w, .h = 1.0 }, .{ .x = content.x, .y = content.y, .w = content.w, .h = content.h + 1.0 }));
+        prev_y = p.rect.y;
+    }
+    // The 「カラーマップ」 heading is between the swatches and the opacity slider.
+    const swatch = (try t011MustPart(&o, .layer_tint_swatch, 1 * layer_manager.studio_swatch_palette.len)).rect;
+    const slider = (try t011MustPart(&o, .layer_opacity_slider, 1)).rect;
+    const between = Rect{ .x = content.x, .y = swatch.y + swatch.h, .w = content.w, .h = slider.y - swatch.y - swatch.h };
+    try std.testing.expect(try t061TextIn(&o, verts, between, "カラーマップ", 12, false));
+}
+
+test "013 T011 表示モード, カラー and 不透明度 act on the selected layer only" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t011State(&t011_rows);
+    _ = try o.buildVertices(state);
+
+    // 自動・面・線・点 of the selected layer (id 22); 「自動」 is the layer's own value.
+    const modes = [_]playback_controller.RepresentationMode{ .auto, .surface, .wireframe, .points };
+    for (modes, 0..) |mode, k| {
+        const act = try t011Press(&o, state, WidgetId.at(.layer_repr, 1 * 4 + k));
+        try std.testing.expectEqual(UiAction{ .layer_set_representation = .{ .id = 22, .mode = mode } }, act);
+    }
+    try std.testing.expectEqual(UiAction{ .layer_set_color_mode = .{ .id = 22, .mode = .scalar_colormap } }, try t011Press(&o, state, WidgetId.at(.layer_color_mode, 1 * 2)));
+    try std.testing.expectEqual(UiAction{ .layer_set_tint = .{ .id = 22, .palette_index = 4 } }, try t011Press(&o, state, WidgetId.at(.layer_tint_swatch, 1 * layer_manager.studio_swatch_palette.len + 4)));
+    for (layer_opacity_choices, 0..) |v, k| {
+        try std.testing.expectEqual(UiAction{ .layer_set_opacity = .{ .id = 22, .opacity = v } }, try t011Press(&o, state, WidgetId.at(.layer_opacity, 1 * 4 + k)));
+    }
+
+    // The slider: 5% at the left end, 100% at the right end, following a drag.
+    const track = o.revealRightPart(state, WidgetId.at(.layer_opacity_slider, 1)) orelse return error.TestUnexpectedResult;
+    _ = try o.buildVertices(state);
+    const cy = track.y + track.h * 0.5;
+    const left = o.handlePointerDown(track.x, cy, state);
+    try std.testing.expectEqual(UiAction{ .layer_set_opacity = .{ .id = 22, .opacity = 0.05 } }, left.action);
+    const mid = o.handlePointerMove(track.x + track.w * 0.5, cy, state);
+    switch (mid.action) {
+        .layer_set_opacity => |req| {
+            try std.testing.expectEqual(@as(u32, 22), req.id);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.525), req.opacity, 0.011);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const right = o.handlePointerMove(track.x + track.w + 30.0, cy, state);
+    try std.testing.expectEqual(UiAction{ .layer_set_opacity = .{ .id = 22, .opacity = 1.0 } }, right.action);
+    _ = o.handlePointerUp(track.x + track.w + 30.0, cy, state);
+    // The value 「70%」 next to the label.
+    const verts = try o.buildVertices(state);
+    const label_row = Rect{ .x = track.x - 16.0, .y = track.y - left_sub_h - 2.0, .w = track.w + 32.0, .h = left_sub_h + 2.0 };
+    try std.testing.expect(try t061TextIn(&o, verts, label_row, "70%", 12, true));
+}
+
+test "013 T011 点と線 is Disabled while the selected layer is 「面」; 解析・集計 needs two layers" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+
+    const modes = [_]playback_controller.RepresentationMode{ .auto, .surface, .wireframe, .points };
+    for (modes) |mode| {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        var rows = t011_rows;
+        rows[1].representation = mode;
+        const state = t011State(&rows);
+        _ = try o.buildVertices(state);
+        errdefer std.debug.print("T011: {s}\n", .{@tagName(mode)});
+        try std.testing.expectEqual(mode == .surface, (try t011MustPart(&o, .point_slider, 0)).disabled);
+        try std.testing.expectEqual(mode == .surface, (try t011MustPart(&o, .line_slider, 0)).disabled);
+        if (mode == .surface) {
+            try std.testing.expectEqual(UiAction.none, try t011Press(&o, state, .{ .kind = .point_slider }));
+        }
+    }
+
+    // One layer: the comparison summary switch is Disabled; two: it toggles.
+    {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        var one = t011_rows[1..2].*;
+        one[0].active = true;
+        const state = t011State(&one);
+        _ = try o.buildVertices(state);
+        try std.testing.expect((try t011MustPart(&o, .compare_hud_toggle, 0)).disabled);
+        try std.testing.expectEqual(UiAction.none, try t011Press(&o, state, .{ .kind = .compare_hud_toggle }));
+    }
+    {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const state = t011State(&t011_rows);
+        _ = try o.buildVertices(state);
+        try std.testing.expect(!(try t011MustPart(&o, .compare_hud_toggle, 0)).disabled);
+        try std.testing.expectEqual(UiAction.toggle_compare_hud, try t011Press(&o, state, .{ .kind = .compare_hud_toggle }));
+    }
+}
+
+test "013 T011 without data every part of the right panel is Disabled" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var state = testState(false, false, 1);
+    state.toast_text = null;
+    _ = try o.buildVertices(state);
+    const panel = try t061Region(&o, state, .right_panel);
+    var n: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (!t061Inside(p.rect, .{ .x = panel.x, .y = panel.y + left_heading_h, .w = panel.w, .h = 10000.0 })) continue;
+        if (p.id.kind == .card) continue;
+        errdefer std.debug.print("T011: {s}[{d}] is not Disabled\n", .{ @tagName(p.id.kind), p.id.index });
+        try std.testing.expect(p.disabled);
+        n += 1;
+    }
+    try std.testing.expect(n >= 15);
+}
+
+test "013 T011 変数 is a dropdown of the selected layer's scalars" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t011State(&t011_rows);
+    const verts = try o.buildVertices(state);
+    const button = (try t011MustPart(&o, .dropdown_button, @intFromEnum(DropdownKind.scalar))).rect;
+    // The value shown is the selected layer's scalar (`active_scalar_idx` 1 = cell:pressure).
+    try std.testing.expect(try t061TextIn(&o, verts, button, "cell:pressure", 12, false));
+    const act = try t011Press(&o, state, WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar)));
+    try std.testing.expectEqual(UiAction{ .open_dropdown = .scalar }, act);
+    try std.testing.expectEqual(Transient{ .dropdown = .scalar }, o.transient);
+    var lists: [1]Rect = undefined;
+    try std.testing.expectEqual(@as(usize, 1), t008Parts(&o, .dropdown_list, &lists));
+    try std.testing.expect(lists[0].y >= button.y + button.h);
+    try std.testing.expectEqual(UiAction{ .set_active_scalar = 2 }, try t063PressAt(&o, state, try t008ItemCenter(&o, 3)));
+    // Pressing the button again closes the list.
+    _ = try t011Press(&o, state, WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar)));
+    try std.testing.expectEqual(UiAction.none, try t011Press(&o, state, WidgetId.at(.dropdown_button, @intFromEnum(DropdownKind.scalar))));
+    try std.testing.expectEqual(Transient.none, o.transient);
+}
+
+test "013 T011 SC-002 the screen has one set of 「自動・面・線・点」" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t011State(&t011_rows);
+    _ = try o.buildVertices(state);
+    var n: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == .layer_repr) n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), n);
+    const panel = try t061Region(&o, state, .right_panel);
+    for (0..4) |k| try std.testing.expect(t061Inside((try t011MustPart(&o, .layer_repr, 1 * 4 + k)).rect, panel));
+}
+
+// ---------------------------------------------------------------------------
+// 013 T017: the left panel 「データ・レイヤー」 (FR-001〜FR-006, contracts 1).
+// ---------------------------------------------------------------------------
+
+const t017_rows = [_]LayerRowView{
+    .{ .id = 31, .name = "a.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = true, .stats = .{ .vertex_count = 8300, .cell_count = 4100, .local_step = 2, .step_count = 10, .step_time = 0.2 } },
+    .{ .id = 32, .name = "b.vtu", .visible = true, .representation = .auto, .step_count = 4, .active = false },
+};
+
+fn t017State(rows: []const LayerRowView) UiSnapshotState {
+    var state = t061FullState(1280, 720);
+    state.layers = rows;
+    state.layer_count = rows.len;
+    return state;
+}
+
+/// The left panel's column, of any height (the panel scrolls).
+fn t017Column(o: *const StudioOverlay, state: UiSnapshotState) !Rect {
+    const p = try t061Region(o, state, .left_panel);
+    return .{ .x = p.x, .y = -1e5, .w = p.w, .h = 2e5 };
+}
+
+/// Part `kind[index]` drawn in the left panel's column.
+fn t017Part(o: *const StudioOverlay, state: UiSnapshotState, kind: WidgetKind, index: usize) !DrawnPart {
+    const col = try t017Column(o, state);
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == kind and p.id.index == index and t061Inside(p.rect, col)) return p;
+    }
+    std.debug.print("T017: no left part {s}[{d}]\n", .{ @tagName(kind), index });
+    return error.TestUnexpectedResult;
+}
+
+/// Scrolls the left panel to part `id`, draws again and presses its center.
+fn t017Press(o: *StudioOverlay, state: UiSnapshotState, id: WidgetId) !UiAction {
+    const r = o.revealLeftPart(state, id) orelse {
+        std.debug.print("T017: no left panel part {s}[{d}]\n", .{ @tagName(id.kind), id.index });
+        return error.TestUnexpectedResult;
+    };
+    _ = try o.buildVertices(state);
+    return t063PressAt(o, state, centerOf(r));
+}
+
+test "013 T017 the left panel 「データ・レイヤー」 has the seven items of contracts 1 in order" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    o.setLeftOpen(true);
+    const state = t017State(&t017_rows);
+    // A tall window: every item is inside the viewport without scrolling.
+    var tall = state;
+    tall.height = 1400;
+    const verts = try o.buildVertices(tall);
+
+    // 1. The heading and its 「?」.
+    const panel = try t061Region(&o, tall, .left_panel);
+    const heading = Rect{ .x = panel.x, .y = panel.y, .w = panel.w, .h = left_heading_h };
+    try std.testing.expect(try t061TextIn(&o, verts, heading, "データ・レイヤー", 14, false));
+    const help = o.uiControlRect(tall, .{ .help = .left_panel }) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(t061Inside(help, heading));
+
+    const col = try t017Column(&o, tall);
+    // 013 T040: the section headings are 13px, the small labels 12px.
+    for ([_][]const u8{ "比較モード", "位置調整", "比較設定" }) |head| {
+        errdefer std.debug.print("T017: section heading {s}\n", .{head});
+        try std.testing.expect(try t061TextIn(&o, verts, col, head, 13, false));
+    }
+    for ([_][]const u8{ "X のずらし", "カラー範囲" }) |sub| {
+        errdefer std.debug.print("T017: sub heading {s}\n", .{sub});
+        try std.testing.expect(try t061TextIn(&o, verts, col, sub, 12, false));
+    }
+    for ([_][]const u8{ "X 方向に並べる", "ずらしを元に戻す", "共通の変数を適用" }) |lbl| {
+        errdefer std.debug.print("T017: button {s}\n", .{lbl});
+        try std.testing.expect(try t061TextIn(&o, verts, col, lbl, 12, false));
+    }
+    for ([_][]const u8{ "共通", "個別", "重ね合わせ", "並べて比較" }) |lbl| {
+        errdefer std.debug.print("T017: pill {s}\n", .{lbl});
+        try std.testing.expect(try t061TextIn(&o, verts, col, lbl, 11, false));
+    }
+    // The names of 011 are gone (FR-004), and so are the sections.
+    try std.testing.expect(!try t061TextIn(&o, verts, col, "共通の変数を当てる", 12, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, col, "レイヤーごと", 11, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, col, "レイヤー (2)", 13, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, col, "変数", 13, false));
+
+    // Top to bottom: 2. 表示モード, 3. the add buttons, 4. the rows,
+    // 5. the step line, 6. 位置調整, 7. 比較設定.
+    const step = try t061Region(&o, tall, .data_step_line);
+    const ys = [_]f32{
+        (try t017Part(&o, tall, .compare_layout, 0)).rect.y,
+        (try t017Part(&o, tall, .layer_add_files, 0)).rect.y,
+        (try t017Part(&o, tall, .layer_row, 0)).rect.y,
+        (try t017Part(&o, tall, .layer_row, 1)).rect.y,
+        step.y,
+        (try t017Part(&o, tall, .compare_auto_space, 0)).rect.y,
+        (try t017Part(&o, tall, .compare_reset_offset, 0)).rect.y,
+        (try t017Part(&o, tall, .layer_offset_nudge, 0)).rect.y,
+        (try t017Part(&o, tall, .compare_color_scale, 0)).rect.y,
+        (try t017Part(&o, tall, .compare_common_scalar, 0)).rect.y,
+    };
+    for (ys[0 .. ys.len - 1], ys[1..], 0..) |a, b, i| {
+        errdefer std.debug.print("T017: item {d} at {d} is not above item {d} at {d}\n", .{ i, a, i + 1, b });
+        try std.testing.expect(a < b);
+    }
+    // The pairs of pills side by side (the two buttons of 位置調整 are one
+    // under the other: side by side they do not fit a column of 168).
+    try t061Near((try t017Part(&o, tall, .layer_offset_nudge, 0)).rect.y, (try t017Part(&o, tall, .layer_offset_nudge, 1)).rect.y);
+    try t061Near((try t017Part(&o, tall, .compare_color_scale, 0)).rect.y, (try t017Part(&o, tall, .compare_color_scale, 1)).rect.y);
+    try t061Near((try t017Part(&o, tall, .compare_layout, 0)).rect.y, (try t017Part(&o, tall, .compare_layout, 1)).rect.y);
+
+    // Nothing of a layer's settings, of 「変数」 or of the sections is left here.
+    for ([_]WidgetKind{ .layer_repr, .layer_color_mode, .layer_tint_swatch, .layer_opacity, .layer_opacity_slider, .dropdown_button, .compare_hud_toggle }) |kind| {
+        errdefer std.debug.print("T017: {s} in the left panel\n", .{@tagName(kind)});
+        try std.testing.expectEqual(@as(usize, 0), t014CountKindIn(&o, kind, col));
+    }
+}
+
+test "013 T017 a layer row has two lines: 「頂点 N・セル M」, or 「—」 before it is read" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t017State(&t017_rows);
+    const verts = try o.buildVertices(state);
+
+    const row0 = (try t017Part(&o, state, .layer_row, 0)).rect;
+    const row1 = (try t017Part(&o, state, .layer_row, 1)).rect;
+    const eye0 = (try t017Part(&o, state, .layer_eye, 0)).rect;
+    try std.testing.expect(try t061TextIn(&o, verts, row0, "a.vtu", 13, false));
+    try std.testing.expect(try t061TextIn(&o, verts, row0, "頂点 8300・セル 4100", 11, true));
+    // The second line is below the eye, the name and ［×］.
+    const line2 = Rect{ .x = row0.x, .y = eye0.y + eye0.h, .w = row0.w, .h = row0.y + row0.h - (eye0.y + eye0.h) };
+    try std.testing.expect(line2.h > 0.0);
+    try std.testing.expect(try t061TextIn(&o, verts, line2, "頂点 8300・セル 4100", 11, true));
+    // Not read yet (its stats are 0): 「—」.
+    try std.testing.expect(try t061TextIn(&o, verts, row1, "—", 11, true));
+    try std.testing.expect(!try t061TextIn(&o, verts, row1, "頂点", 11, true));
+}
+
+test "013 T017 pressing a row selects its layer and nothing opens below it" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t017State(&t017_rows);
+    _ = try o.buildVertices(state);
+    const before = [2]Rect{ (try t017Part(&o, state, .layer_row, 0)).rect, (try t017Part(&o, state, .layer_row, 1)).rect };
+    // The rows touch: no details between them.
+    try t061Near(before[0].y + before[0].h, before[1].y);
+
+    const act = try t017Press(&o, state, WidgetId.at(.layer_row, 1));
+    try std.testing.expectEqual(UiAction{ .layer_set_active = 32 }, act);
+
+    // The host makes row 1 active: the rows stay where they were.
+    var rows = t017_rows;
+    rows[0].active = false;
+    rows[1].active = true;
+    const after_state = t017State(&rows);
+    o.panel_scroll.left_offset = 0.0;
+    _ = try o.buildVertices(after_state);
+    try std.testing.expectEqual(before[0], (try t017Part(&o, after_state, .layer_row, 0)).rect);
+    try std.testing.expectEqual(before[1], (try t017Part(&o, after_state, .layer_row, 1)).rect);
+}
+
+test "013 T017 the step line 「ステップ i / n  t=…」 is below the list with two layers or more only" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t017State(&t017_rows);
+    const verts = try o.buildVertices(state);
+    const step = try t061Region(&o, state, .data_step_line);
+    const row1 = (try t017Part(&o, state, .layer_row, 1)).rect;
+    try std.testing.expect(step.y >= row1.y + row1.h - 1e-3);
+    var buf: [96]u8 = undefined;
+    const line = activeLayerStepLine(&buf, state).?;
+    // 013 T042: the data's own time (FR-025).
+    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=0.2", line);
+    try std.testing.expect(try t061TextIn(&o, verts, step, line, 12, true));
+
+    const one = t017State(t017_rows[0..1]);
+    _ = try o.buildVertices(one);
+    try std.testing.expect(o.uiRegionRect(one, .data_step_line) == null);
+}
+
+test "013 T017 with one layer the comparison parts are Disabled; -X and +X still work" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const compare_ids = [_]WidgetId{
+        WidgetId.at(.compare_layout, 0),
+        WidgetId.at(.compare_layout, 1),
+        .{ .kind = .compare_auto_space },
+        .{ .kind = .compare_reset_offset },
+        WidgetId.at(.compare_color_scale, 0),
+        WidgetId.at(.compare_color_scale, 1),
+        .{ .kind = .compare_common_scalar },
+    };
+
+    // One layer: shown (the place does not move when a second one comes), Disabled.
+    const one = t017State(t017_rows[0..1]);
+    _ = try o.buildVertices(one);
+    for (compare_ids) |id| {
+        errdefer std.debug.print("T017: {s}[{d}] with one layer\n", .{ @tagName(id.kind), id.index });
+        try std.testing.expect((try t017Part(&o, one, id.kind, id.index)).disabled);
+        try std.testing.expectEqual(UiAction.none, try t017Press(&o, one, id));
+    }
+    for (0..2) |k| try std.testing.expect(!(try t017Part(&o, one, .layer_offset_nudge, k)).disabled);
+    try std.testing.expectEqual(UiAction{ .layer_nudge_offset_x = .{ .id = 31, .dir = 1 } }, try t017Press(&o, one, WidgetId.at(.layer_offset_nudge, 1)));
+    try std.testing.expectEqual(UiAction{ .layer_nudge_offset_x = .{ .id = 31, .dir = -1 } }, try t017Press(&o, one, WidgetId.at(.layer_offset_nudge, 0)));
+
+    // Two layers: the same parts take presses.
+    o.panel_scroll.left_offset = 0.0;
+    const two = t017State(&t017_rows);
+    _ = try o.buildVertices(two);
+    for (compare_ids) |id| try std.testing.expect(!(try t017Part(&o, two, id.kind, id.index)).disabled);
+    try std.testing.expectEqual(UiAction.layers_auto_space_x, try t017Press(&o, two, .{ .kind = .compare_auto_space }));
+    try std.testing.expectEqual(UiAction.apply_common_scalar, try t017Press(&o, two, .{ .kind = .compare_common_scalar }));
+}
+
+test "013 T017 without data the left panel has the sentence and the two add buttons only" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var state = t017State(&.{});
+    state.has_dataset = false;
+    const verts = try o.buildVertices(state);
+    const note = try t061Region(&o, state, .left_no_data);
+    try std.testing.expect(try t061TextIn(&o, verts, note, "3D", 12, false));
+    const files = try t017Part(&o, state, .layer_add_files, 0);
+    const folder = try t017Part(&o, state, .layer_add_folder, 0);
+    try std.testing.expect(!files.disabled and !folder.disabled);
+    try std.testing.expect(files.rect.y >= note.y + note.h - 1e-3);
+    try std.testing.expectEqual(UiAction.layer_add_files, try t017Press(&o, state, .{ .kind = .layer_add_files }));
+    const panel = try t061Region(&o, state, .left_panel);
+    for (o.drawn_parts.items) |p| {
+        if (!t061Inside(p.rect, panel)) continue;
+        errdefer std.debug.print("T017: {s} without data\n", .{@tagName(p.id.kind)});
+        try std.testing.expect(p.id.kind == .layer_add_files or p.id.kind == .layer_add_folder or p.id.kind == .help or p.id.kind == .panel_fold);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 013 T026 (the playback bar part, brought before T019): contracts 4,
+// FR-016, research 3.
+// ---------------------------------------------------------------------------
+
+/// Center of the time variable dropdown button, from the drawn parts.
+fn t026TimeButton(o: *const StudioOverlay) !Rect {
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == .dropdown_button and p.id.index == @intFromEnum(DropdownKind.time_axis)) return p.rect;
+    }
+    std.debug.print("T026: no time variable dropdown\n", .{});
+    return error.TestUnexpectedResult;
+}
+
+fn t026CountIn(o: *const StudioOverlay, kind: WidgetKind, box: Rect) usize {
+    return t014CountKindIn(o, kind, box);
+}
+
+test "013 T026 the playback bar: ◀ 再生 ▶ ループ fps ?, the counter, the time variable dropdown, then the slider" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var state = t061FullState(1280, 720);
+    state.toast_text = null;
+    const verts = try o.buildVertices(state);
+    const bar = try t061Region(&o, state, .timeline);
+
+    // One row: the five buttons, the 「?」 of fps, the counter and the dropdown.
+    var xs: [5]f32 = undefined;
+    for (0..5) |i| xs[i] = (try t011MustPart(&o, .timeline_btn, i)).rect.x;
+    for (xs[0..4], xs[1..]) |a, b| try std.testing.expect(a < b);
+    const help = o.uiControlRect(state, .{ .help = .playback_fps }) orelse return error.TestUnexpectedResult;
+    const fps = (try t011MustPart(&o, .timeline_btn, 4)).rect;
+    try std.testing.expect(help.x >= fps.x + fps.w);
+    const drop = try t026TimeButton(&o);
+    try std.testing.expect(t061Inside(drop, bar));
+    try std.testing.expect(drop.x >= help.x + help.w);
+    try std.testing.expect(@abs((drop.y + drop.h * 0.5) - (fps.y + fps.h * 0.5)) < 1.0);
+    // The counter between the 「?」 and the dropdown; the name is in the dropdown.
+    const counter_box = Rect{ .x = help.x + help.w, .y = fps.y, .w = drop.x - (help.x + help.w), .h = fps.h };
+    try std.testing.expect(try t061TextIn(&o, verts, counter_box, "003 / 010", 13, true));
+    try std.testing.expect(try t061TextIn(&o, verts, drop, "timestep", 12, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, counter_box, "timestep", 13, true));
+    // The value of the time variable after it.
+    const after = Rect{ .x = drop.x + drop.w, .y = fps.y, .w = bar.x + bar.w - (drop.x + drop.w), .h = fps.h };
+    // 013 T042: the data's own time, not rounded (FR-025).
+    try std.testing.expect(try t061TextIn(&o, verts, after, "=1.5", 13, true));
+    try std.testing.expect(!try t061TextIn(&o, verts, after, "=1.50", 13, true));
+    // The slider under them.
+    const scrub = (try t011MustPart(&o, .timeline_scrub, 0)).rect;
+    try std.testing.expect(scrub.y >= drop.y + drop.h - 1e-3);
+
+    // The dropdown opens the time variables; a row chooses it, the last row scans.
+    try std.testing.expectEqual(UiAction{ .open_dropdown = .time_axis }, try t063PressAt(&o, state, centerOf(drop)));
+    try std.testing.expectEqual(@as(?DropdownKind, .time_axis), o.openDropdownKind());
+    try std.testing.expectEqual(UiAction{ .set_time_axis = 2 }, t062PressAt(&o, state, try t008ItemCenter(&o, 2)));
+    try std.testing.expectEqual(@as(?DropdownKind, null), o.openDropdownKind());
+    _ = try t063PressAt(&o, state, centerOf(drop));
+    try std.testing.expectEqual(UiAction.scan_time_sources, t062PressAt(&o, state, try t008ItemCenter(&o, @intCast(t061_axes.len))));
+}
+
+test "013 T026 with one step the playback bar is one thin row with the time variable dropdown only" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var state = t061FullState(1280, 720);
+    state.toast_text = null;
+    state.total_steps = 1;
+    state.step_index = 0;
+    const verts = try o.buildVertices(state);
+    const bar = try t061Region(&o, state, .timeline);
+    // One row: lower than the bar of two steps or more.
+    try std.testing.expect(bar.h < shell_layout.timeline_h);
+    const drop = try t026TimeButton(&o);
+    try std.testing.expect(t061Inside(drop, bar));
+    try std.testing.expect(try t061TextIn(&o, verts, drop, "timestep", 12, false));
+    // Nothing else of the bar: no buttons, no fps, no counter, no slider.
+    const around = grow(bar, 2.0, 2.0);
+    try std.testing.expectEqual(@as(usize, 0), t026CountIn(&o, .timeline_btn, around));
+    try std.testing.expectEqual(@as(usize, 0), t026CountIn(&o, .timeline_scrub, around));
+    try std.testing.expect(o.uiControlRect(state, .{ .help = .playback_fps }) == null);
+    try std.testing.expect(!try t061TextIn(&o, verts, bar, "001 / 001", 13, true));
+    // It opens and chooses as on the full bar.
+    try std.testing.expectEqual(UiAction{ .open_dropdown = .time_axis }, try t063PressAt(&o, state, centerOf(drop)));
+    try std.testing.expectEqual(UiAction{ .set_time_axis = 1 }, t062PressAt(&o, state, try t008ItemCenter(&o, 1)));
+    // Pressing the bar elsewhere does nothing.
+    const edge = [2]f32{ bar.x + 3.0, bar.y + bar.h * 0.5 };
+    if (!drop.contains(edge[0], edge[1])) try std.testing.expectEqual(UiAction.none, t062PressAt(&o, state, edge));
+}
+
+test "013 T026 the compact playback bar (visible width under one row, 702) has the counter and the dropdown on its second row" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var state = t061FullState(800, 600);
+    state.toast_text = null;
+    const verts = try o.buildVertices(state);
+    const bar = try t061Region(&o, state, .timeline);
+    try std.testing.expect(bar.h >= shell_layout.timeline_compact_h);
+    const fps = (try t011MustPart(&o, .timeline_btn, 4)).rect;
+    const drop = try t026TimeButton(&o);
+    try std.testing.expect(t061Inside(drop, bar));
+    // Below the buttons, above the slider.
+    try std.testing.expect(drop.y >= fps.y + fps.h - 1e-3);
+    const scrub = (try t011MustPart(&o, .timeline_scrub, 0)).rect;
+    try std.testing.expect(drop.y + drop.h <= scrub.y + 1e-3);
+    const row = Rect{ .x = bar.x, .y = drop.y, .w = drop.x - bar.x, .h = drop.h };
+    try std.testing.expect(try t061TextIn(&o, verts, row, "003 / 010", 13, true));
+    try std.testing.expectEqual(UiAction{ .open_dropdown = .time_axis }, try t063PressAt(&o, state, centerOf(drop)));
+}
+
+test "013 T018 layerStatsLine: 「頂点 N・セル M」 from the layer's stats, 「—」 while they are 0 (not read yet)" {
+    var buf: [64]u8 = undefined;
+    var lv = t017_rows[0];
+    try std.testing.expectEqualStrings("頂点 8300・セル 4100", StudioOverlay.layerStatsLine(&buf, lv));
+    lv.stats = .{};
+    try std.testing.expectEqualStrings("—", StudioOverlay.layerStatsLine(&buf, lv));
+    // A layer made by `LayerManager` starts with zero counts until it is read.
+    const fresh: layer_manager.LayerStats = .{ .step_count = 4 };
+    lv.stats = fresh;
+    try std.testing.expectEqualStrings("—", StudioOverlay.layerStatsLine(&buf, lv));
+}
+
+test "013 T028 at the narrowest visible width of the one-row bar (702; 666 before the 「=値」 of 11 characters) its parts do not overlap and the counter is whole" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    for ([_]u32{ 1222, 1280 }) |w| {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        var state = t061FullState(w, 720);
+        state.toast_text = null;
+        state.step_index = 998;
+        state.total_steps = 1000;
+        const verts = try o.buildVertices(state);
+        const bar = try t061Region(&o, state, .timeline);
+        try std.testing.expect(bar.h < shell_layout.timeline_compact_h);
+        const help = o.uiControlRect(state, .{ .help = .playback_fps }).?;
+        const drop = try t026TimeButton(&o);
+        try std.testing.expect(drop.x >= help.x + help.w);
+        try std.testing.expect(drop.x + drop.w <= bar.x + bar.w);
+        // 4-digit steps: the counter is not cut.
+        const counter_box = Rect{ .x = help.x + help.w, .y = drop.y, .w = drop.x - (help.x + help.w), .h = drop.h };
+        try std.testing.expect(try t061TextIn(&o, verts, counter_box, "999 / 1000", 13, true));
+    }
+}
+
+test "013 T028 the playback bar's buttons, the 「?」 of fps, the counter and the time variable dropdown do not overlap in the 12 sizes and with one panel closed at 800x600" {
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    // The 12 sizes as logical sizes (SC-011-2) and as window sizes in physical
+    // pixels (1280x720 at 1.25 is a visible width of 504, between 470 and 666).
+    const Case = struct { scene: Sc0112Scene, size: [2]u32, physical: bool };
+    var cases: [sc0112_sizes.len * 2 + 2]Case = undefined;
+    for (sc0112_sizes, 0..) |size, i| {
+        cases[i * 2] = .{ .scene = .one_layer, .size = size, .physical = false };
+        cases[i * 2 + 1] = .{ .scene = .one_layer, .size = size, .physical = true };
+    }
+    // Visible width 560: compact from 013 T028 (one row before it).
+    cases[sc0112_sizes.len * 2] = .{ .scene = .left_closed, .size = .{ 800, 600 }, .physical = false };
+    cases[sc0112_sizes.len * 2 + 1] = .{ .scene = .right_closed, .size = .{ 800, 600 }, .physical = false };
+    for (cases) |c| {
+        for (sc0112_scales) |scale| {
+            errdefer std.debug.print("T028: {s} {d}x{d}@{d} physical={}\n", .{ @tagName(c.scene), c.size[0], c.size[1], scale, c.physical });
+            var o = try t092Overlay(mf.data);
+            defer o.deinit();
+            try sc0112Open(&o, c.scene);
+            var state = sc0112State(c.scene, c.size, scale);
+            if (c.physical) {
+                state.width = c.size[0];
+                state.height = c.size[1];
+            }
+            const verts = try o.buildVertices(state);
+            const bar = (try t061Region(&o, state, .timeline));
+            const drop = StudioOverlay.timelineDropdownRect(bar, state);
+            const value = StudioOverlay.timelineValueRect(bar, state);
+            const help = StudioOverlay.fpsHelpRect(bar);
+            var rects: [8]Rect = undefined;
+            for (0..5) |k| rects[k] = StudioOverlay.timelineBtnRect(bar, k);
+            rects[5] = help;
+            rects[6] = drop;
+            rects[7] = value;
+            for (rects, 0..) |a, i| {
+                try std.testing.expect(t061Inside(a, bar));
+                for (rects[i + 1 ..]) |b| try std.testing.expect(!rectsIntersect(a, b));
+            }
+            // The counter: left of the dropdown, right of the 「?」 (one row)
+            // or on the second row (compact), and not cut.
+            const compact = StudioOverlay.timelineCompact(bar);
+            const left = if (compact) StudioOverlay.timelineCounterRowRect(bar).x else help.x + help.w;
+            try std.testing.expect(drop.x - left >= 73.1 + 8.0);
+            if (scale == 1.0) {
+                const counter_box = Rect{ .x = left, .y = drop.y - 4.0, .w = drop.x - left, .h = drop.h + 8.0 };
+                try std.testing.expect(try t061TextIn(&o, verts, counter_box, "003 / 010", 13, true));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 013 T037: the shapes of US5 (FR-021〜FR-023・FR-025・FR-026, contracts 9).
+// ---------------------------------------------------------------------------
+
+/// Shapes of `kind` of the last build inside `box`.
+fn t037CountShapesIn(o: *const StudioOverlay, kind: ShapeKind, box: Rect) usize {
+    var n: usize = 0;
+    for (o.drawn_shapes.items) |s| {
+        if (s.kind == kind and t061Inside(s.rect, box)) n += 1;
+    }
+    return n;
+}
+
+/// The choices of `kind` in the last build, one row of the segmented control
+/// at a time, and the gray fills over them: each row has one box around its
+/// choices, a line between two choices unless one of them is selected, and
+/// no button box of its own; `kind` has `fills` gray fills in all (FR-022).
+fn t037ExpectSegments(o: *const StudioOverlay, kind: WidgetKind, fills: usize) !void {
+    errdefer std.debug.print("T037: segmented control {s}\n", .{@tagName(kind)});
+    const t = o.tok;
+    var rects: [16]Rect = undefined;
+    var n: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != kind) continue;
+        if (n == rects.len) return error.TestUnexpectedResult;
+        rects[n] = p.rect;
+        n += 1;
+    }
+    try std.testing.expect(n >= 2);
+    var done: [16]bool = @splat(false);
+    var fill_total: usize = 0;
+    for (0..n) |first| {
+        if (done[first]) continue;
+        // One row: the choices at the same y, left to right.
+        var row: [16]Rect = undefined;
+        var m: usize = 0;
+        for (first..n) |k| {
+            if (done[k] or @abs(rects[k].y - rects[first].y) > 1e-3) continue;
+            done[k] = true;
+            row[m] = rects[k];
+            m += 1;
+        }
+        std.mem.sort(Rect, row[0..m], {}, struct {
+            fn lt(_: void, a: Rect, b: Rect) bool {
+                return a.x < b.x;
+            }
+        }.lt);
+        var bb = row[0];
+        bb.w = row[m - 1].x + row[m - 1].w - bb.x;
+        for (row[0..m]) |r| bb.h = @max(bb.h, r.h);
+        // The one box, no wider than the choices and a small margin.
+        var frame: ?usize = null;
+        for (o.drawn_shapes.items, 0..) |s, i| {
+            if (s.kind != .segment_frame or !t061Inside(bb, s.rect)) continue;
+            if (s.rect.w > bb.w + 8.0 or s.rect.h > bb.h + 8.0) continue;
+            try std.testing.expect(frame == null);
+            try std.testing.expect(s.radius <= t.radius_md + 1e-3);
+            frame = i;
+        }
+        const fi = frame orelse return error.TestUnexpectedResult;
+        const box = o.drawn_shapes.items[fi].rect;
+        // No button box on a choice.
+        for (o.drawn_shapes.items) |s| {
+            if (s.kind != .control) continue;
+            for (row[0..m]) |r| try std.testing.expect(!(t061Inside(s.rect, grow(r, 1.0, 2.0)) and t061Inside(r, grow(s.rect, 1.0, 2.0))));
+        }
+        // Its fill and lines are recorded right after its box (parts of
+        // other layers may be under it, as the right panel under the
+        // settings card).
+        var sel: ?usize = null;
+        var dividers: usize = 0;
+        for (o.drawn_shapes.items[fi + 1 ..]) |s| {
+            switch (s.kind) {
+                .segment_divider => {
+                    try std.testing.expect(t061Inside(s.rect, box));
+                    dividers += 1;
+                },
+                .segment_fill => {
+                    try std.testing.expect(t061Inside(s.rect, box));
+                    try std.testing.expect(colorNear(s.fill, design_tokens.segmentSelectedFill(t)) or s.fill[3] < 1.0);
+                    for (row[0..m], 0..) |r, k| {
+                        if (t061Inside(s.rect, r)) sel = k;
+                    }
+                    try std.testing.expect(sel != null);
+                    fill_total += 1;
+                },
+                else => break,
+            }
+        }
+        var lines: usize = 0;
+        for (1..m) |k| {
+            if (sel == null or (sel.? != k and sel.? != k - 1)) lines += 1;
+        }
+        try std.testing.expectEqual(lines, dividers);
+    }
+    try std.testing.expectEqual(fills, fill_total);
+}
+
+fn t037State(height: u32) UiSnapshotState {
+    var state = t061FullState(1280, height);
+    state.slice_enabled = true;
+    state.slice_axis = .y;
+    return state;
+}
+
+test "013 T037 no button is a round pill: every button box has corners of radius_md or less in every scene (FR-021)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    for (std.enums.values(Sc0112Scene)) |scene| {
+        errdefer std.debug.print("T037: scene {s}\n", .{@tagName(scene)});
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        try sc0112Open(&o, scene);
+        _ = try o.buildVertices(sc0112State(scene, .{ 1280, 720 }, 1.0));
+        var n: usize = 0;
+        for (o.drawn_shapes.items) |s| {
+            if (s.kind != .control) continue;
+            errdefer std.debug.print("T037: button box {any} radius {d}\n", .{ s.rect, s.radius });
+            try std.testing.expect(s.radius <= o.tok.radius_md + 1e-3);
+            n += 1;
+        }
+        try std.testing.expect(n > 0);
+    }
+}
+
+test "013 T037 the choices are segmented controls: one box, lines between, the selected one filled gray (FR-022)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    {
+        // The panels and the toolbar.
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const state = t037State(1600);
+        _ = try o.buildVertices(state);
+        // 比較モード, カラー範囲, 表示モード, カラー, 断面の軸: one chosen each.
+        try t037ExpectSegments(&o, .compare_layout, 1);
+        try t037ExpectSegments(&o, .compare_color_scale, 1);
+        try t037ExpectSegments(&o, .layer_repr, 1);
+        try t037ExpectSegments(&o, .layer_color_mode, 1);
+        try t037ExpectSegments(&o, .slice_axis, 1);
+        // The toolbar: the 5 views (none chosen) and the themes (one chosen).
+        const bar = try t061Region(&o, state, .toolbar);
+        var views = Rect{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        var themes = views;
+        for (o.drawn_parts.items) |p| {
+            if (p.id.kind != .toolbar) continue;
+            const kind = toolbar_buttons[p.id.index].kind;
+            switch (kind) {
+                .fit_all => views = p.rect,
+                .preset_iso => views.w = p.rect.x + p.rect.w - views.x,
+                .theme_dark => themes = p.rect,
+                .theme_light => themes.w = p.rect.x + p.rect.w - themes.x,
+                else => {},
+            }
+        }
+        try std.testing.expect(t061Inside(views, bar) and t061Inside(themes, bar));
+        for ([_]Rect{ views, themes }, [_]usize{ 4, 0 }) |group, want_lines| {
+            var frames: usize = 0;
+            for (o.drawn_shapes.items) |s| {
+                if (s.kind == .segment_frame and t061Inside(group, s.rect) and s.rect.w <= group.w + 8.0) frames += 1;
+                if (s.kind == .control) try std.testing.expect(!rectsIntersect(s.rect, group));
+            }
+            try std.testing.expectEqual(@as(usize, 1), frames);
+            try std.testing.expectEqual(want_lines, t037CountShapesIn(&o, .segment_divider, grow(group, 4.0, 4.0)));
+        }
+        try std.testing.expectEqual(@as(usize, 1), t037CountShapesIn(&o, .segment_fill, themes));
+        try std.testing.expectEqual(@as(usize, 0), t037CountShapesIn(&o, .segment_fill, views));
+    }
+    {
+        // The preferences (013 T025: was the settings card): テーマ and 背景.
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        try sc0112Open(&o, .preferences);
+        const st = sc0112State(.preferences, .{ 1280, 720 }, 1.0);
+        _ = try o.buildVertices(st);
+        try t037ExpectSegments(&o, .bg_preset, 1);
+        o.prefs_category = .general;
+        _ = try o.buildVertices(st);
+        try t037ExpectSegments(&o, .theme_choice, 1);
+    }
+    {
+        // The export settings: format, size, motion.
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        try sc0112Open(&o, .export_animation);
+        _ = try o.buildVertices(sc0112State(.export_animation, .{ 1280, 720 }, 1.0));
+        try t037ExpectSegments(&o, .export_format, 1);
+        try t037ExpectSegments(&o, .export_size_choice, 1);
+        try t037ExpectSegments(&o, .export_anim_mode, 1);
+    }
+}
+
+test "013 T037 the opacity choices stay four buttons apart, the one at the current value filled gray; ［書き出し］ is not blue" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t037State(1600);
+    _ = try o.buildVertices(state);
+    const t = o.tok;
+    var n: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != .layer_opacity) continue;
+        errdefer std.debug.print("T037: opacity choice {d}\n", .{p.id.index});
+        var boxes: usize = 0;
+        for (o.drawn_shapes.items) |s| {
+            if (s.kind == .segment_frame) try std.testing.expect(!t061Inside(p.rect, s.rect));
+            if (s.kind != .control or !t061Inside(s.rect, grow(p.rect, 1.0, 2.0))) continue;
+            boxes += 1;
+            // Row 0 is at 100%: its first choice.
+            const want = if (p.id.index % layer_opacity_choices.len == 0) design_tokens.segmentSelectedFill(t) else t.surface_control;
+            try std.testing.expect(colorNear(s.fill, want));
+        }
+        try std.testing.expectEqual(@as(usize, 1), boxes);
+        n += 1;
+    }
+    try std.testing.expectEqual(layer_opacity_choices.len, n);
+
+    const export_idx = toolbarIndexOf(.open_export);
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != .toolbar or p.id.index != export_idx) continue;
+        for (o.drawn_shapes.items) |s| {
+            if (s.kind == .control and t061Inside(s.rect, grow(p.rect, 1.0, 2.0))) {
+                try std.testing.expect(colorNear(s.fill, t.surface_control));
+            }
+        }
+    }
+}
+
+test "013 T037 the side panels have a full-width line between sections, 「比較モード」 at the top and one box around the layer rows (FR-023)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t037State(1600);
+    const verts = try o.buildVertices(state);
+    for ([_]UiRegion{ .left_panel, .right_panel }) |region| {
+        errdefer std.debug.print("T037: rules of {s}\n", .{@tagName(region)});
+        const panel = try t061Region(&o, state, region);
+        var rules: usize = 0;
+        for (o.drawn_shapes.items) |s| {
+            if (s.kind != .section_rule or !t061Inside(s.rect, panel)) continue;
+            try std.testing.expectApproxEqAbs(panel.x, s.rect.x, 1e-3);
+            try std.testing.expectApproxEqAbs(panel.w, s.rect.w, 1e-3);
+            try std.testing.expect(s.rect.h <= 1.0 + 1e-3);
+            rules += 1;
+        }
+        // Left: 比較モード | ファイルの追加・レイヤー | 位置調整 | 比較設定.
+        // Right: 選択中のレイヤー設定 | 点と線 | 断面 | 解析・集計.
+        try std.testing.expectEqual(@as(usize, 3), rules);
+    }
+    const col = try t017Column(&o, state);
+    try std.testing.expect(try t061TextIn(&o, verts, col, "比較モード", 13, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, col, "表示モード", 12, false));
+    try std.testing.expect(!try t061TextIn(&o, verts, col, "表示モード", 13, false));
+    // One box around all the rows.
+    var frame: ?Rect = null;
+    for (o.drawn_shapes.items) |s| {
+        if (s.kind != .list_frame) continue;
+        try std.testing.expect(frame == null);
+        frame = s.rect;
+    }
+    const box = frame orelse return error.TestUnexpectedResult;
+    var rows: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != .layer_row) continue;
+        try std.testing.expect(t061Inside(p.rect, box));
+        rows += 1;
+    }
+    try std.testing.expectEqual(state.layers.len, rows);
+}
+
+test "013 T037 the time values are the data's own: 0.001 steps give a different text at each step (FR-025)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const want = [_][]const u8{ "0.001", "0.002", "0.003" };
+    for (want, 0..) |w, i| {
+        errdefer std.debug.print("T037: time {s}\n", .{w});
+        const t_val = @as(f64, @floatFromInt(i + 1)) * 0.001;
+        var rows = t017_rows;
+        rows[0].stats.step_time = t_val;
+        var state = t017State(&rows);
+        state.step_time = t_val;
+        state.comparison.show_compare_hud = true;
+        const verts = try o.buildVertices(state);
+        var buf: [64]u8 = undefined;
+        // The playback bar's 「時間変数名=値」.
+        const bar = try t061Region(&o, state, .timeline);
+        try std.testing.expect(try t061TextIn(&o, verts, bar, try std.fmt.bufPrint(&buf, "={s}", .{w}), 13, true));
+        // The step line of the left panel.
+        var step_buf: [96]u8 = undefined;
+        const line = activeLayerStepLine(&step_buf, state) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.endsWith(u8, line, try std.fmt.bufPrint(&buf, "t={s}", .{w})));
+        // The comparison summary.
+        const window = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+        try std.testing.expect(try t061TextIn(&o, verts, window, try std.fmt.bufPrint(&buf, "t={s}", .{w}), 11, true));
+    }
+    // Whole steps of 連番 are integers.
+    var step_buf: [96]u8 = undefined;
+    var rows = t017_rows;
+    rows[0].stats.step_time = 14.0;
+    try std.testing.expect(std.mem.endsWith(u8, activeLayerStepLine(&step_buf, t017State(&rows)).?, "t=14"));
+}
+
+test "013 T037 「カラー」 has the 10 swatches of contracts 9 on one line; pressing the last one asks for it (FR-026)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t037State(1600);
+    _ = try o.buildVertices(state);
+    const panel = try t061Region(&o, state, .right_panel);
+    const n = layer_manager.studio_swatch_palette.len;
+    try std.testing.expectEqual(@as(usize, 10), n);
+    var y: ?f32 = null;
+    var count: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != .layer_tint_swatch) continue;
+        try std.testing.expect(t061Inside(p.rect, panel));
+        if (y) |y0| try std.testing.expectApproxEqAbs(y0, p.rect.y, 1e-3) else y = p.rect.y;
+        try std.testing.expect(p.rect.w >= 14.0);
+        count += 1;
+    }
+    try std.testing.expectEqual(n, count);
+    const r = o.revealRightPart(state, WidgetId.at(.layer_tint_swatch, n - 1)) orelse return error.TestUnexpectedResult;
+    _ = try o.buildVertices(state);
+    const action = try t063PressAt(&o, state, centerOf(r));
+    try std.testing.expectEqual(@as(u8, @intCast(n - 1)), action.layer_set_tint.palette_index);
+}
+
+test "013 T037 the exported caption and comparison summary show the data's time too (FR-025, the answer of 2026-12-18)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var rows = t017_rows;
+    rows[0].stats.step_time = 0.001;
+    var state = t017State(&rows);
+    state.step_time = 0.001;
+    state.comparison.show_compare_hud = true;
+    const verts = try o.buildExportHudVertices(state, .{});
+    const window = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+    // The caption 「…  [003/010 t=0.001]」 and the summary row 「頂点 8300  t=0.001」.
+    try std.testing.expect(try t061TextIn(&o, verts, window, "t=0.001]", 14, true));
+    try std.testing.expect(try t061TextIn(&o, verts, window, "t=0.001", 11, true));
+}
+
+test "013 T050 a layer without the chosen time axis shows 「t=—」 in the step line, the comparison summary and the exported caption, and 「=—」 in the playback bar (FR-032)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var rows = t017_rows;
+    rows[0].stats.step_time = 2.0;
+    rows[0].stats.step_time_missing = true;
+    rows[1].stats = .{ .vertex_count = 120, .local_step = 1, .step_count = 4, .step_time = 0.25 };
+    var state = t017State(&rows);
+    state.step_time = 2.0;
+    state.step_time_missing = true;
+    state.comparison.show_compare_hud = true;
+
+    // The step line of the active layer (the left panel and the exported card).
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=—", activeLayerStepLine(&buf, state).?);
+    rows[0].active = false;
+    rows[1].active = true;
+    try std.testing.expectEqualStrings("ステップ: 2 / 4  t=0.25", activeLayerStepLine(&buf, state).?);
+    rows[0].active = true;
+    rows[1].active = false;
+
+    const window = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+    // The exported caption 「…  [003/010 t=—]」 and the summary rows
+    // 「頂点 8300  t=—」 and 「頂点 120  t=0.25」.
+    {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const verts = try o.buildExportHudVertices(state, .{});
+        try std.testing.expect(try t061TextIn(&o, verts, window, "t=—]", 14, true));
+        try std.testing.expect(try t061TextIn(&o, verts, window, "頂点 8300  t=—", 11, true));
+        try std.testing.expect(try t061TextIn(&o, verts, window, "頂点 120  t=0.25", 11, true));
+    }
+    // The comparison summary on the screen, and 「=—」 after the time
+    // variable of the playback bar (not 「=2」, a time the data does not have).
+    {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const verts = try o.buildVertices(state);
+        try std.testing.expect(try t061TextIn(&o, verts, window, "頂点 8300  t=—", 11, true));
+        try std.testing.expect(try t061TextIn(&o, verts, window, "頂点 120  t=0.25", 11, true));
+        const bar = try t061Region(&o, state, .timeline);
+        try std.testing.expect(try t061TextIn(&o, verts, bar, "=—", 13, true));
+        try std.testing.expect(!try t061TextIn(&o, verts, bar, "=2", 13, true));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 013 T045: folding the sections and the panels (FR-028・FR-029).
+// ---------------------------------------------------------------------------
+
+/// A part of each section, hidden while the section is folded.
+fn t045Inside(section: SideSection) WidgetKind {
+    return switch (section) {
+        .compare_mode => .compare_layout,
+        .offset => .compare_auto_space,
+        .compare_settings => .compare_color_scale,
+        .layer_settings => .layer_repr,
+        .points_lines => .point_slider,
+        .slice => .slice_axis,
+        .analysis => .compare_hud_toggle,
+    };
+}
+
+/// The 「?」 inside each section (not on its heading): gone while it is folded.
+fn t045Helps(section: SideSection) []const help_texts.HelpTopic {
+    return switch (section) {
+        .offset => &.{.x_offset},
+        .compare_settings => &.{ .color_scale, .apply_common_variable },
+        .layer_settings => &.{ .representation, .colormap },
+        .points_lines => &.{ .point_size, .line_width },
+        .compare_mode, .slice, .analysis => &.{},
+    };
+}
+
+fn t045HasHelp(o: *const StudioOverlay, topic: help_texts.HelpTopic) bool {
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == .help and p.id.index == @intFromEnum(topic)) return true;
+    }
+    return false;
+}
+
+fn t045Has(o: *const StudioOverlay, kind: WidgetKind) bool {
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == kind) return true;
+    }
+    return false;
+}
+
+test "013 T045 the ∨ of a section folds it to its heading and opens it again; the state stays in the overlay (FR-028)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t037State(1600);
+    for (std.enums.values(SideSection)) |section| {
+        errdefer std.debug.print("T045: section {s}\n", .{@tagName(section)});
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        _ = try o.buildVertices(state);
+        try std.testing.expect(t045Has(&o, t045Inside(section)));
+        const fold = o.uiControlRect(state, .{ .section_fold = section }) orelse return error.TestUnexpectedResult;
+        // The ∨ is left of the heading text, at the left of the column.
+        const panel = try t061Region(&o, state, if (@intFromEnum(section) < 3) .left_panel else .right_panel);
+        try std.testing.expect(t061Inside(fold, panel));
+        try std.testing.expect(fold.x < panel.x + left_pad_x + 4.0);
+        // Folding asks the host for nothing (not written to the preferences).
+        try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, centerOf(fold)));
+        try std.testing.expect(o.section_folded.get(section));
+        try std.testing.expect(!t045Has(&o, t045Inside(section)));
+        // Its 「?」 are neither drawn nor pressed.
+        for (t045Helps(section)) |topic| {
+            errdefer std.debug.print("T045: help {s}\n", .{@tagName(topic)});
+            try std.testing.expect(!t045HasHelp(&o, topic));
+            try std.testing.expectEqual(@as(?Rect, null), o.helpRect(o.computeLayout(state), state, topic));
+        }
+        // The heading and its ∨ stay.
+        const fold2 = o.uiControlRect(state, .{ .section_fold = section }) orelse return error.TestUnexpectedResult;
+        try t061Near(fold.y, fold2.y);
+        // Another build keeps it folded; the other sections are open.
+        _ = try o.buildVertices(state);
+        try std.testing.expect(!t045Has(&o, t045Inside(section)));
+        for (std.enums.values(SideSection)) |other| {
+            if (other != section) try std.testing.expect(t045Has(&o, t045Inside(other)));
+        }
+        // Pressing again opens it.
+        try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, centerOf(fold2)));
+        try std.testing.expect(!o.section_folded.get(section));
+        try std.testing.expect(t045Has(&o, t045Inside(section)));
+    }
+}
+
+test "013 T045 a folded section gives its room to the sections under it" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t037State(1600);
+    _ = try o.buildVertices(state);
+    const pairs = [_][2]SideSection{
+        .{ .compare_mode, .offset },
+        .{ .offset, .compare_settings },
+        .{ .layer_settings, .points_lines },
+        .{ .points_lines, .slice },
+        .{ .slice, .analysis },
+    };
+    for (pairs) |pair| {
+        errdefer std.debug.print("T045: {s} above {s}\n", .{ @tagName(pair[0]), @tagName(pair[1]) });
+        const before = (o.uiControlRect(state, .{ .section_fold = pair[1] }) orelse return error.TestUnexpectedResult).y;
+        o.section_folded.set(pair[0], true);
+        _ = try o.buildVertices(state);
+        const after = (o.uiControlRect(state, .{ .section_fold = pair[1] }) orelse return error.TestUnexpectedResult).y;
+        // At least one control row (比較モード is one row of `left_ctrl_h`).
+        try std.testing.expect(after <= before - left_ctrl_h + 0.01);
+        o.section_folded.set(pair[0], false);
+        _ = try o.buildVertices(state);
+    }
+}
+
+/// Opens transient `which` (0 the 変数 dropdown, 1 a pinned 「?」, 2 a hover
+/// tip, 3 the 表示 menu, 4 the fps popup) on `o`.
+fn t045OpenTransient(o: *StudioOverlay, which: usize) void {
+    switch (which) {
+        0 => o.setTransient(.{ .dropdown = .scalar }),
+        1 => {
+            o.setTransient(.tooltip_pinned);
+            o.tooltip.pinned = .right_panel;
+        },
+        2 => o.tooltip.hover = .right_panel,
+        3 => o.setTransient(.{ .menu = .view }),
+        else => o.setTransient(.fps_popup),
+    }
+}
+
+/// The center of logical `r` in physical pixels at `scale`.
+fn t045Px(r: Rect, scale: f32) [2]f32 {
+    const c = centerOf(r);
+    return .{ c[0] * scale, c[1] * scale };
+}
+
+fn t045NothingOpen(o: *const StudioOverlay) !void {
+    try std.testing.expectEqual(Transient.none, o.transient);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.pinned);
+    try t063Invariants(o);
+}
+
+test "013 T046 Ctrl+B and the 「左のパネル」「右のパネル」 commands close the dropdown, the pinned and hover tips and the menu (FR-029)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t037State(720);
+    for ([_]menu_model.Command{ .toggle_side_panels, .toggle_left_panel, .toggle_right_panel }) |cmd| {
+        for (0..5) |which| {
+            errdefer std.debug.print("T046: {s} with transient {d}\n", .{ @tagName(cmd), which });
+            var o = try t061Overlay(gpa, mf.data);
+            defer o.deinit();
+            _ = try o.buildVertices(state);
+            t045OpenTransient(&o, which);
+            try t063Invariants(&o);
+            _ = o.runKeyCommand(cmd, state);
+            try t045NothingOpen(&o);
+        }
+    }
+}
+
+
+test "013 T045 the fold button of a panel leaves a band with an open button; the band and the 表示 menu switch the same state (FR-029)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    for (sc0112_sizes) |size| {
+        for (sc0112_scales) |scale| {
+            for ([_]bool{ true, false }) |left| {
+                errdefer std.debug.print("T045: {d}x{d} @ {d} {s}\n", .{ size[0], size[1], scale, if (left) "left" else "right" });
+                var o = try t061Overlay(gpa, mf.data);
+                defer o.deinit();
+                var state = t037State(720);
+                state.width = @intFromFloat(@round(@as(f32, @floatFromInt(size[0])) * scale));
+                state.height = @intFromFloat(@round(@as(f32, @floatFromInt(size[1])) * scale));
+                state.ui_scale = scale;
+                _ = try o.buildVertices(state);
+                const side: @TypeOf(@as(UiControl, .{ .panel_fold = .left }).panel_fold) = if (left) .left else .right;
+                const cmd: menu_model.Command = if (left) .toggle_left_panel else .toggle_right_panel;
+                const scene_open = o.shellLayout(state).scene;
+                // The fold button is at the panel's heading.
+                const panel = (if (left) o.shellLayout(state).left_panel else o.shellLayout(state).right_panel).?;
+                const fold = o.uiControlRect(state, .{ .panel_fold = side }) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(t061Inside(fold, .{ .x = panel.x, .y = panel.y, .w = panel.w, .h = left_heading_h }));
+                o.tooltip.hover = .right_panel;
+                // Presses are in physical pixels.
+                try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, t045Px(fold, scale)));
+                try t045NothingOpen(&o);
+                try std.testing.expect(!o.menuItemOn(cmd, state));
+                _ = try o.buildVertices(state);
+                const shell = o.shellLayout(state);
+                const band = (if (left) shell.left_band else shell.right_band) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(shell.scene.w > scene_open.w);
+                // The band holds its open button only, inside the window.
+                const open_btn = o.uiControlRect(state, .{ .panel_band = side }) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(t061Inside(open_btn, band));
+                try std.testing.expect(open_btn.w >= 16.0 and open_btn.h >= 16.0);
+                var in_band: usize = 0;
+                for (o.drawn_parts.items) |p| {
+                    if (t061Inside(p.rect, band)) in_band += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), in_band);
+                try std.testing.expect(band.x >= 0.0 and band.x + band.w <= @as(f32, @floatFromInt(size[0])) + 1e-3);
+                // The rest of the band takes the press: no action, no camera drag.
+                const rest = Rect{ .x = band.x, .y = band.y + band.h * 0.5, .w = band.w, .h = 1.0 };
+                const rest_px = t045Px(rest, scale);
+                const rest_down = o.handlePointerDown(rest_px[0], rest_px[1], state);
+                _ = o.handlePointerUp(rest_px[0], rest_px[1], state);
+                try std.testing.expect(rest_down.consumed);
+                try std.testing.expectEqual(UiAction.none, rest_down.action);
+                try std.testing.expect(!o.menuItemOn(cmd, state));
+                // The band's button opens it again, as the menu item shows.
+                try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, t045Px(open_btn, scale)));
+                try std.testing.expect(o.menuItemOn(cmd, state));
+                try std.testing.expectApproxEqAbs(scene_open.w, o.shellLayout(state).scene.w, 1e-3);
+                // The menu item folds it to the same band.
+                _ = o.runKeyCommand(cmd, state);
+                const again = o.shellLayout(state);
+                try std.testing.expect((if (left) again.left_band else again.right_band) != null);
+            }
+        }
+    }
+}
+
+
+test "013 T042 the value of the time variable shows up to 11 characters whole (「=-1234.5678」, FR-025)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const cases = [_]struct { t: f64, text: []const u8 }{
+        .{ .t = -1234.5678, .text = "=-1234.5678" },
+        .{ .t = 12.3456, .text = "=12.3456" },
+        .{ .t = 0.00125, .text = "=0.00125" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("T042: {s}\n", .{c.text});
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        var state = t061FullState(1280, 720);
+        state.toast_text = null;
+        state.step_time = @floatCast(c.t);
+        const verts = try o.buildVertices(state);
+        const bar = try t061Region(&o, state, .timeline);
+        const value = StudioOverlay.timelineValueRect(bar, state);
+        try std.testing.expect(try t061TextIn(&o, verts, value, c.text, 13, true));
+    }
+    // The compact form starts where the one row of the parts does not fit.
+    try std.testing.expectApproxEqAbs(shell_layout.timeline_row_w + 32.0, shell_layout.timeline_compact_below_w, 1e-3);
+}
+
+test "013 FR-025 a Float32 time shows as written (0.1, not 0.10000000149011612) on the bar, the step line, the summary and the export" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    // 0.1 read as Float32 and widened to f64.
+    const t32: f64 = @as(f32, 0.1);
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var rows = t017_rows;
+    rows[0].stats.step_time = t32;
+    rows[0].stats.step_time_float32 = true;
+    rows[1].stats.step_time = t32;
+    rows[1].stats.step_time_float32 = true;
+    var state = t017State(&rows);
+    state.step_time = t32;
+    state.step_time_float32 = true;
+    state.comparison.show_compare_hud = true;
+    const window = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+    const verts = try o.buildVertices(state);
+    const bar = try t061Region(&o, state, .timeline);
+    try std.testing.expect(try t061TextIn(&o, verts, bar, "=0.1", 13, true));
+    // Not the widened f64, also when it is cut at the right (「=0.10000000…」).
+    // The counter 「003 / 010」 drawn after the value makes 「=0.100」 a match,
+    // so look for 「=0.1000」.
+    try std.testing.expect(!try t061TextIn(&o, verts, bar, "=0.1000", 13, true));
+    var step_buf: [96]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, activeLayerStepLine(&step_buf, state).?, "t=0.1"));
+    try std.testing.expect(!try t061TextIn(&o, verts, window, "t=0.10000000149", 11, true));
+    try std.testing.expect(try t061TextIn(&o, verts, window, "t=0.1", 11, true));
+    const hud = try o.buildExportHudVertices(state, .{});
+    try std.testing.expect(try t061TextIn(&o, hud, window, "t=0.1]", 14, true));
+    try std.testing.expect(!try t061TextIn(&o, hud, window, "t=0.10000000149", 11, true));
+    try std.testing.expect(!try t061TextIn(&o, hud, window, "t=0.10000000149", 14, true));
+    // Without the mark the f64 value is shown as it is (a Float64 0.1 is 「0.1」).
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqualStrings("0.10000000149011612", stepTimeText(&buf, t32, false));
+    try std.testing.expectEqualStrings("0.1", stepTimeText(&buf, t32, true));
+    try std.testing.expectEqualStrings("0.1", stepTimeText(&buf, 0.1, false));
+    try std.testing.expectEqualStrings("14", stepTimeText(&buf, 14.0, false));
+    // Not finite: as the data has it, not 「0」 (the team's answer, 2026-12-18).
+    try std.testing.expectEqualStrings("nan", stepTimeText(&buf, std.math.nan(f64), false));
+    try std.testing.expectEqualStrings("inf", stepTimeText(&buf, std.math.inf(f64), false));
+    try std.testing.expectEqualStrings("-inf", stepTimeText(&buf, -std.math.inf(f64), false));
+    try std.testing.expectEqualStrings("nan", stepTimeText(&buf, std.math.nan(f64), true));
+    try std.testing.expectEqualStrings("-inf", stepTimeText(&buf, -std.math.inf(f64), true));
+    // Too long for the buffer in `{d}`: the shortest exponent form, the same value
+    // (the team's answer, 2026-12-18), not an empty text.
+    try std.testing.expectEqualStrings("1e40", stepTimeText(&buf, 1e40, false));
+    try std.testing.expectEqualStrings("1e-40", stepTimeText(&buf, 1e-40, false));
+    try std.testing.expectEqualStrings("1.5e-300", stepTimeText(&buf, 1.5e-300, false));
+    try std.testing.expectEqualStrings("1e-39", stepTimeText(&buf, @as(f32, 1e-39), true));
+    try std.testing.expectEqualStrings("100000000000000000000", stepTimeText(&buf, 1e20, false));
+}
+
+test "013 FR-025 the comparison summary of the export HUD shows a NaN time of its rows as 「t=nan」, not 「t=0」" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    // No scalar: a row reads 「頂点 N  t=…」 (`emitExportCompareSummaryCard`).
+    var rows = t017_rows;
+    for (&rows) |*r| {
+        r.stats.has_scalar = false;
+        r.stats.step_time = std.math.nan(f64);
+    }
+    var state = t017State(&rows);
+    state.step_time = 0.5;
+    state.comparison.show_compare_hud = true;
+    const window = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+    const hud = try o.buildExportHudVertices(state, .{});
+    try std.testing.expect(try t061TextIn(&o, hud, window, "t=nan", 11, true));
+    try std.testing.expect(!try t061TextIn(&o, hud, window, "t=0", 11, true));
+}
+
+
+/// Bounds of the non-glyph vertices of color `color` inside `box`, or null.
+fn t045ShapeBounds(verts: []const UiVertex, box: Rect, color: [4]f32) ?Rect {
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    var any = false;
+    for (verts) |v| {
+        if (v.params[3] == 1.0) continue;
+        if (!box.contains(v.pos_px[0], v.pos_px[1])) continue;
+        if (@abs(v.color[0] - color[0]) > 1e-3 or @abs(v.color[1] - color[1]) > 1e-3 or @abs(v.color[2] - color[2]) > 1e-3 or v.color[3] < 0.5) continue;
+        any = true;
+        x0 = @min(x0, v.pos_px[0]);
+        y0 = @min(y0, v.pos_px[1]);
+        x1 = @max(x1, v.pos_px[0]);
+        y1 = @max(y1, v.pos_px[1]);
+    }
+    return if (any) .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 } else null;
+}
+
+test "013 FR-028 the ∨ is about as large as the 13 px heading and in text_primary; the whole heading row folds, not its 「?」 or the slice switch (the user's answer)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t037State(1600);
+    for (std.enums.values(SideSection)) |section| {
+        errdefer std.debug.print("FR-028: section {s}\n", .{@tagName(section)});
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const verts = try o.buildVertices(state);
+        const row = o.uiControlRect(state, .{ .section_fold = section }) orelse return error.TestUnexpectedResult;
+        // The part is the heading row: from the column's left to its right end.
+        const panel = try t061Region(&o, state, if (@intFromEnum(section) < 3) .left_panel else .right_panel);
+        try std.testing.expect(row.x <= panel.x + left_pad_x + 1e-3);
+        // Up to its right end (断面: up to its switch). 013 T029 took the
+        // headings' 「?」 away, so the row is whole.
+        const slot: f32 = if (section == .slice) 40.0 + 6.0 else 0.0;
+        try std.testing.expect(row.x + row.w >= panel.x + panel.w - left_pad_x - slot - 1e-3);
+        // The mark: at least 9 px wide and 5 px high, in text_primary, at the row's left.
+        const mark_box = Rect{ .x = row.x - 1.0, .y = row.y, .w = 24.0, .h = row.h };
+        const mark = t045ShapeBounds(verts, mark_box, o.tok.text_primary) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(mark.w >= 9.0 and mark.h >= 5.0);
+        // A press in the middle of the row folds it.
+        _ = try t063PressAt(&o, state, .{ row.x + row.w * 0.5, row.y + row.h * 0.5 });
+        try std.testing.expect(o.section_folded.get(section));
+        _ = try o.buildVertices(state);
+        _ = try t063PressAt(&o, state, .{ row.x + row.w * 0.5, row.y + row.h * 0.5 });
+        try std.testing.expect(!o.section_folded.get(section));
+    }
+    // The slice switch on its heading row does its own work (013 T029 took
+    // the 「?」 of 比較モード's heading away).
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    _ = try o.buildVertices(state);
+    const sw = o.uiControlRect(state, .{ .panel = .slice }) orelse return error.TestUnexpectedResult;
+    const action = try t063PressAt(&o, state, centerOf(sw));
+    try std.testing.expect(action != .none);
+    try std.testing.expect(!o.section_folded.get(.slice));
+}
+
+test "013 T029 the side panels have two 「?」 only, one on each panel's heading; the items explain themselves on hover (FR-017, SC-003)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t037State(1600);
+    _ = try o.buildVertices(state);
+    const left = try t061Region(&o, state, .left_panel);
+    const right = try t061Region(&o, state, .right_panel);
+    var in_left: usize = 0;
+    var in_right: usize = 0;
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind != .help) continue;
+        errdefer std.debug.print("T029: help {s}\n", .{@tagName(@as(help_texts.HelpTopic, @enumFromInt(p.id.index)))});
+        if (t061Inside(p.rect, left)) {
+            try std.testing.expectEqual(@intFromEnum(help_texts.HelpTopic.left_panel), p.id.index);
+            in_left += 1;
+        }
+        if (t061Inside(p.rect, right)) {
+            try std.testing.expectEqual(@intFromEnum(help_texts.HelpTopic.right_panel), p.id.index);
+            in_right += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), in_left);
+    try std.testing.expectEqual(@as(usize, 1), in_right);
+    // The topics of the items have no 「?」 to press.
+    const layout = o.computeLayout(state);
+    for ([_]help_texts.HelpTopic{ .representation, .point_size, .line_width, .slice, .colormap, .x_offset, .layer_mode, .color_scale, .apply_common_variable }) |topic| {
+        errdefer std.debug.print("T029: helpRect {s}\n", .{@tagName(topic)});
+        try std.testing.expectEqual(@as(?Rect, null), o.helpRect(layout, state, topic));
+    }
+}
+
+test "013 T026 the comparison summary, the colorbar, the gizmo, the playback bar and the pane labels do not overlap in the 12 sizes (FR-018)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    for (sc0112_sizes) |size| {
+        for (sc0112_scales) |scale| {
+            for ([_]layer_manager.ComparisonLayoutMode{ .overlay, .side_by_side }) |mode| {
+                errdefer std.debug.print("T026: {d}x{d}@{d} {s}\n", .{ size[0], size[1], scale, @tagName(mode) });
+                var o = try t061Overlay(gpa, mf.data);
+                defer o.deinit();
+                var state = t061FullState(size[0], size[1]);
+                state.width = @intFromFloat(@round(@as(f32, @floatFromInt(size[0])) * scale));
+                state.height = @intFromFloat(@round(@as(f32, @floatFromInt(size[1])) * scale));
+                state.ui_scale = scale;
+                state.toast_text = null;
+                state.layers = sc011_1_layer_rows[0..2];
+                state.layer_count = 2;
+                state.comparison.layout = mode;
+                state.comparison.show_compare_hud = true;
+                _ = try o.buildVertices(state);
+                const vis = try t061Region(&o, state, .scene_visible);
+                var rects: [6]Rect = undefined;
+                var names: [6][]const u8 = undefined;
+                var n: usize = 0;
+                const regions = [_]UiRegion{ .gizmo, .compare_table, .legend, .timeline, .{ .pane_label = 0 }, .{ .pane_label = 1 } };
+                for (regions) |r| {
+                    if (o.uiRegionRect(state, r)) |q| {
+                        rects[n] = q;
+                        names[n] = @tagName(r);
+                        n += 1;
+                    }
+                }
+                // The summary, the colorbar, the gizmo and the playback bar are
+                // shown, and side by side the two pane labels too.
+                try std.testing.expectEqual(@as(usize, if (mode == .side_by_side) 6 else 4), n);
+                for (rects[0..n], 0..) |a, i| {
+                    errdefer std.debug.print("T026: {s} {any}\n", .{ names[i], a });
+                    try std.testing.expect(t061Inside(a, vis));
+                    for (rects[i + 1 .. n], names[i + 1 .. n]) |b, bn| {
+                        errdefer std.debug.print("T026: overlaps {s} {any}\n", .{ bn, b });
+                        try std.testing.expect(!sc0112Overlap(a, b));
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "013 T027 「表示」 has 「比較サマリを表示」 below 「カラーバーを表示」: the right panel's switch, off with fewer than two layers" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+
+    var two = t011State(&t011_rows);
+    two.comparison.show_compare_hud = true;
+    _ = try o.buildVertices(two);
+    _ = try t063Press(&o, two, .{ .menu = .view });
+    const bar = o.uiControlRect(two, .{ .command = .toggle_colorbar }).?;
+    const hud = o.uiControlRect(two, .{ .command = .toggle_compare_hud }) orelse return error.TestUnexpectedResult;
+    const grid = o.uiControlRect(two, .{ .command = .toggle_grid_floor }).?;
+    try std.testing.expect(bar.y < hud.y and hud.y < grid.y);
+    // The mark is the switch's state; the press is the switch's action.
+    try std.testing.expect(o.menuItemOn(.toggle_compare_hud, two));
+    try std.testing.expectEqual(UiAction.toggle_compare_hud, try t063Press(&o, two, .{ .command = .toggle_compare_hud }));
+    try std.testing.expectEqual(Transient.none, o.transient);
+    var hidden = two;
+    hidden.comparison.show_compare_hud = false;
+    try std.testing.expect(!o.menuItemOn(.toggle_compare_hud, hidden));
+
+    // One layer, or none: the item and the switch take no input, and no mark.
+    var one_row = t011_rows[1..2].*;
+    var cases = [_]UiSnapshotState{ t011State(&one_row), t061FullState(1280, 720) };
+    cases[1].has_dataset = false;
+    cases[1].layers = &.{};
+    cases[1].layer_count = 0;
+    for (cases) |c| {
+        var st = c;
+        st.comparison.show_compare_hud = true;
+        _ = try o.buildVertices(st);
+        _ = try t063Press(&o, st, .{ .menu = .view });
+        try std.testing.expect(o.uiControlRect(st, .{ .command = .toggle_compare_hud }) != null);
+        try std.testing.expect(!o.menuItemOn(.toggle_compare_hud, st));
+        try std.testing.expectEqual(UiAction.none, try t063Press(&o, st, .{ .command = .toggle_compare_hud }));
+        try std.testing.expectEqual(UiAction.none, o.runKeyCommand(.toggle_compare_hud, st));
+        o.closeTransient();
+        _ = try o.buildVertices(st);
+        try std.testing.expectEqual(UiAction.none, try t011Press(&o, st, .{ .kind = .compare_hud_toggle }));
+    }
+}
+
+/// Presses the part `part` of the preferences modal (physical px).
+fn t021Press(o: *StudioOverlay, state: UiSnapshotState, part: overlay_layout.PrefsPart) !UiAction {
+    const r = o.uiControlRect(state, .{ .prefs = part }) orelse {
+        std.debug.print("T021: no part for {any}\n", .{part});
+        return error.TestUnexpectedResult;
+    };
+    return t063PressAt(o, state, t045Px(r, stateScale(state)));
+}
+
+fn t021Within(inner: Rect, outer: Rect) bool {
+    const e: f32 = 0.01;
+    return inner.x >= outer.x - e and inner.y >= outer.y - e and
+        inner.x + inner.w <= outer.x + outer.w + e and inner.y + inner.h <= outer.y + outer.h + e;
+}
+
+/// Opens the preferences with the toolbar's ［設定］ (`013` FR-014).
+fn t021Open(o: *StudioOverlay, state: UiSnapshotState) !void {
+    const r = o.uiControlRect(state, .{ .command = .open_settings }).?;
+    const act = try t063PressAt(o, state, t045Px(r, stateScale(state)));
+    try std.testing.expect(std.meta.eql(UiAction{ .open_preferences = .general }, act));
+}
+
+test "013 T021 ［設定］, 「環境設定…」 and 「背景色…」 open the preferences at 一般 / 表示; ×, outside and Esc close only it" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t061FullState(1280, 720);
+
+    const Open = struct { menu: ?menu_model.MenuId, cmd: menu_model.Command, cat: PrefsCategory };
+    const opens = [_]Open{
+        .{ .menu = null, .cmd = .open_settings, .cat = .general },
+        .{ .menu = .file, .cmd = .open_settings, .cat = .general },
+        .{ .menu = .view, .cmd = .open_background, .cat = .display },
+    };
+    const Close = enum { x, outside, esc };
+    for (opens) |op| {
+        for (std.enums.values(Close)) |how| {
+            var o = try t061Overlay(gpa, mf.data);
+            defer o.deinit();
+            _ = try o.buildVertices(state);
+            if (op.menu) |m| _ = try t063Press(&o, state, .{ .menu = m });
+            // A drag and a hover tip under it: the modal takes both
+            // (`data-model.md` 4, `clearForModal`).
+            o.dragging_pane_divider = 0;
+            const act = try t063Press(&o, state, .{ .command = op.cmd });
+            try std.testing.expect(std.meta.eql(UiAction{ .open_preferences = op.cat }, act));
+            try std.testing.expect(o.isPreferencesOpen());
+            try std.testing.expectEqual(op.cat, o.prefs_category);
+            try std.testing.expectEqual(Transient.none, o.transient);
+            try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
+            try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.pinned);
+            try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
+            try std.testing.expectEqual(@as(?u8, null), o.dragging_pane_divider);
+            const card = try t061Region(&o, state, .preferences);
+            const verts = try o.buildVertices(state);
+            try std.testing.expect(try t061TextIn(&o, verts, card, overlay_texts.prefs_title, 16, false));
+            // In the middle of the window, as the export modal (`research.md` 5).
+            try std.testing.expectApproxEqAbs(@as(f32, 560.0), card.w, 0.01);
+            try std.testing.expectApproxEqAbs(@as(f32, 420.0), card.h, 0.01);
+            try std.testing.expectApproxEqAbs(@as(f32, 1280.0 * 0.5), card.x + card.w * 0.5, 0.01);
+            try std.testing.expectApproxEqAbs(@as(f32, 720.0 * 0.5), card.y + card.h * 0.5, 0.01);
+            switch (how) {
+                .x => try std.testing.expectEqual(UiAction.none, try t021Press(&o, state, .close)),
+                .outside => try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, .{ card.x - 8.0, card.y + card.h * 0.5 })),
+                .esc => try std.testing.expect(o.handleEscape()),
+            }
+            // Only the modal closes: nothing else opens, a second Esc does nothing.
+            try std.testing.expect(!o.isPreferencesOpen());
+            try std.testing.expectEqual(Transient.none, o.transient);
+            try std.testing.expect(!o.isExportModalOpen() and !o.isFilePickerOpen());
+            try std.testing.expect(!o.handleEscape());
+            _ = try o.buildVertices(state);
+            try std.testing.expect(o.uiRegionRect(state, .preferences) == null);
+        }
+    }
+}
+
+test "013 T021 the four categories show their items; each item gives today's UiAction or Command and the modal stays" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t061FullState(1280, 720);
+    _ = try o.buildVertices(state);
+    try t021Open(&o, state);
+
+    for (std.enums.values(PrefsCategory)) |cat| {
+        o.prefs_scroll = 0.0;
+        const act = try t021Press(&o, state, .{ .category = cat });
+        try std.testing.expect(std.meta.eql(UiAction{ .prefs_select_category = cat }, act));
+        try std.testing.expectEqual(cat, o.prefs_category);
+        try std.testing.expect(o.isPreferencesOpen());
+        const verts = try o.buildVertices(state);
+        const card = try t061Region(&o, state, .preferences);
+        for (overlay_texts.prefs_category_labels) |label| {
+            try std.testing.expect(try t061TextIn(&o, verts, card, label, 13, false));
+        }
+        const items = try t061Region(&o, state, .prefs_items);
+        const has_bg_help = o.uiControlRect(state, .{ .help = .background_theme }) != null;
+        try std.testing.expectEqual(cat == .display, has_bg_help);
+        try std.testing.expectEqual(cat == .general, t045Has(&o, .theme_choice));
+        try std.testing.expectEqual(cat == .display, t045Has(&o, .bg_preset));
+        try std.testing.expectEqual(cat == .playback, t045Has(&o, .prefs_fps));
+        try std.testing.expectEqual(cat == .display or cat == .playback, t045Has(&o, .prefs_switch));
+        switch (cat) {
+            .general => for (0..2) |k| {
+                try std.testing.expect(o.uiControlRect(state, .{ .prefs = .{ .theme = k } }) != null);
+            },
+            .display => {
+                for (0..background_presets.len) |k| try std.testing.expect(o.uiControlRect(state, .{ .prefs = .{ .background = k } }) != null);
+                for ([_]overlay_layout.PrefsSwitch{ .gizmo, .colorbar, .grid_floor, .bounds_box, .compare_hud }) |sw| {
+                    try std.testing.expect(o.uiControlRect(state, .{ .prefs = .{ .toggle = sw } }) != null);
+                }
+                try std.testing.expect(o.uiControlRect(state, .{ .prefs = .{ .toggle = .loop } }) == null);
+            },
+            .playback => {
+                for (0..fps_popup_presets.len) |k| try std.testing.expect(o.uiControlRect(state, .{ .prefs = .{ .fps = k } }) != null);
+                try std.testing.expect(o.uiControlRect(state, .{ .prefs = .{ .toggle = .loop } }) != null);
+            },
+            // The shortcut list, to read only.
+            .shortcuts => try std.testing.expect(try t061TextIn(&o, verts, items, help_shortcuts[0].name, 12, false)),
+        }
+    }
+
+    // Each item: today's action, through the same command as the menu item.
+    const Want = struct { cat: PrefsCategory, part: overlay_layout.PrefsPart, want: UiAction };
+    var wants: [2 + background_presets.len + 5 + fps_popup_presets.len + 1]Want = undefined;
+    var n: usize = 0;
+    for (0..2) |k| {
+        wants[n] = .{ .cat = .general, .part = .{ .theme = k }, .want = .{ .set_theme = if (k == 0) .dark else .light } };
+        n += 1;
+    }
+    for (background_presets, 0..) |preset, k| {
+        wants[n] = .{ .cat = .display, .part = .{ .background = k }, .want = .{ .set_background_preset = preset } };
+        n += 1;
+    }
+    for ([_]Want{
+        .{ .cat = .display, .part = .{ .toggle = .gizmo }, .want = .none },
+        .{ .cat = .display, .part = .{ .toggle = .colorbar }, .want = .none },
+        .{ .cat = .display, .part = .{ .toggle = .grid_floor }, .want = .{ .command = .toggle_grid_floor } },
+        .{ .cat = .display, .part = .{ .toggle = .bounds_box }, .want = .{ .command = .toggle_bounds_box } },
+        .{ .cat = .display, .part = .{ .toggle = .compare_hud }, .want = .toggle_compare_hud },
+    }) |w| {
+        wants[n] = w;
+        n += 1;
+    }
+    for (fps_popup_presets, 0..) |fps, k| {
+        wants[n] = .{ .cat = .playback, .part = .{ .fps = k }, .want = .{ .set_fps = fps } };
+        n += 1;
+    }
+    wants[n] = .{ .cat = .playback, .part = .{ .toggle = .loop }, .want = .toggle_loop };
+    n += 1;
+    try std.testing.expectEqual(wants.len, n);
+    for (wants) |w| {
+        _ = try t021Press(&o, state, .{ .category = w.cat });
+        const view_before = o.shell_view;
+        const act = try t021Press(&o, state, w.part);
+        errdefer std.debug.print("T021: {any} gave {any}\n", .{ w.part, act });
+        try std.testing.expect(std.meta.eql(w.want, act));
+        try std.testing.expect(o.isPreferencesOpen());
+        try std.testing.expectEqual(Transient.none, o.transient);
+        switch (w.part) {
+            .toggle => |sw| switch (sw) {
+                .gizmo => try std.testing.expectEqual(!view_before.show_gizmo, o.shell_view.show_gizmo),
+                .colorbar => try std.testing.expectEqual(!view_before.show_colorbar, o.shell_view.show_colorbar),
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    // The switches show the same state as the menu marks and the playback bar.
+    var st = state;
+    st.display.show_grid_floor = true;
+    st.display.show_bounds_box = false;
+    st.loop_enabled = true;
+    try std.testing.expect(o.prefsSwitchOn(.grid_floor, st));
+    try std.testing.expect(!o.prefsSwitchOn(.bounds_box, st));
+    try std.testing.expect(o.prefsSwitchOn(.loop, st));
+    try std.testing.expectEqual(o.shell_view.show_gizmo, o.prefsSwitchOn(.gizmo, st));
+    try std.testing.expectEqual(o.menuItemOn(.toggle_compare_hud, st), o.prefsSwitchOn(.compare_hud, st));
+    // 「比較サマリを表示」 takes no input with one layer (`013` FR-018).
+    var one_row = t011_rows[1..2].*;
+    const one = t011State(&one_row);
+    _ = try t021Press(&o, one, .{ .category = .display });
+    _ = try o.buildVertices(one);
+    const r = o.uiControlRect(one, .{ .prefs = .{ .toggle = .compare_hud } }).?;
+    const i = sc0112FindPart(o.drawn_parts.items, r) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(o.drawn_parts.items[i].disabled);
+    try std.testing.expect(!o.prefsSwitchOn(.compare_hud, one));
+    try std.testing.expectEqual(UiAction.none, try t021Press(&o, one, .{ .toggle = .compare_hud }));
+}
+
+test "013 T021 while the preferences are open the menu bar, the panels and the wheel behind do nothing" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t061FullState(1280, 720);
+    _ = try o.buildVertices(state);
+    try t021Open(&o, state);
+    const card = try t061Region(&o, state, .preferences);
+
+    // Everywhere is UI (the host's camera gets nothing), the host's key gate
+    // reads `isPreferencesOpen`.
+    try std.testing.expect(o.isPointerOverUi(4.0, card.y + card.h * 0.5, state));
+    // A hover over a part behind shows no tip.
+    const behind = o.uiControlRect(state, .{ .dropdown = .scalar }).?;
+    _ = o.handlePointerMove(centerOf(behind)[0], centerOf(behind)[1], state);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.hover);
+    // The wheel over a panel behind does not scroll it.
+    const left = try t061Region(&o, state, .left_panel);
+    const scroll_before = o.panel_scroll;
+    try std.testing.expect(o.handleScroll(centerOf(left)[0], centerOf(left)[1], 3.0, state));
+    try std.testing.expect(std.meta.eql(scroll_before, o.panel_scroll));
+    try std.testing.expect(o.isPreferencesOpen());
+    // A dropdown does not open under it.
+    o.openDropdownAt(.scalar, behind, state);
+    try std.testing.expectEqual(Transient.none, o.transient);
+    // A press on a menu name is outside: the modal closes, no menu opens.
+    const act = try t063Press(&o, state, .{ .menu = .file });
+    try std.testing.expectEqual(UiAction.none, act);
+    try std.testing.expect(!o.isPreferencesOpen());
+    try std.testing.expectEqual(@as(?menu_model.MenuId, null), o.menu_state.open);
+    // Neither does a press on a panel part behind.
+    try t021Open(&o, state);
+    try std.testing.expectEqual(UiAction.none, try t063PressAt(&o, state, centerOf(behind)));
+    try std.testing.expect(!o.isPreferencesOpen());
+    try std.testing.expectEqual(Transient.none, o.transient);
+}
+
+test "013 T021 the 「?」 of 背景 is the modal's child tip: a press outside or Esc takes the tip first" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    const state = t061FullState(1280, 720);
+    _ = try o.buildVertices(state);
+
+    // A pinned tip closes when the modal opens (`data-model.md` 4).
+    _ = try t063Press(&o, state, .{ .help = .left_panel });
+    try std.testing.expect(o.tooltip.pinned != null);
+    _ = try t063Press(&o, state, .{ .menu = .view });
+    try std.testing.expect(std.meta.eql(UiAction{ .open_preferences = .display }, try t063Press(&o, state, .{ .command = .open_background })));
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.pinned);
+    const card = try t061Region(&o, state, .preferences);
+    const outside = [2]f32{ card.x - 8.0, card.y + card.h * 0.5 };
+
+    _ = try t063Press(&o, state, .{ .help = .background_theme });
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, .background_theme), o.tooltip.child_tip);
+    _ = try t063PressAt(&o, state, outside);
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
+    try std.testing.expect(o.isPreferencesOpen());
+    _ = try t063PressAt(&o, state, outside);
+    try std.testing.expect(!o.isPreferencesOpen());
+
+    _ = try t063Press(&o, state, .{ .menu = .view });
+    _ = try t063Press(&o, state, .{ .command = .open_background });
+    _ = try t063Press(&o, state, .{ .help = .background_theme });
+    try std.testing.expect(o.handleEscape());
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
+    try std.testing.expect(o.isPreferencesOpen());
+    // Another category has no 「?」 of 背景: its tip goes with it.
+    _ = try t063Press(&o, state, .{ .help = .background_theme });
+    _ = try t021Press(&o, state, .{ .category = .general });
+    try std.testing.expectEqual(@as(?help_texts.HelpTopic, null), o.tooltip.child_tip);
+    try std.testing.expect(o.handleEscape());
+    try std.testing.expect(!o.isPreferencesOpen());
+}
+
+test "013 T021 at logical 800x600 and scale 2.0 the preferences fit; items that do not fit scroll in their column" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var o = try t061Overlay(gpa, mf.data);
+    defer o.deinit();
+    var state = t061FullState(1600, 1200);
+    state.ui_scale = 2.0;
+    _ = try o.buildVertices(state);
+    try t021Open(&o, state);
+    const screen = Rect{ .x = 0.0, .y = 0.0, .w = 800.0, .h = 600.0 };
+
+    for (std.enums.values(PrefsCategory)) |cat| {
+        _ = try t021Press(&o, state, .{ .category = cat });
+        try std.testing.expectEqual(@as(f32, 0.0), o.prefs_scroll);
+        _ = try o.buildVertices(state);
+        const card = try t061Region(&o, state, .preferences);
+        const items = try t061Region(&o, state, .prefs_items);
+        try std.testing.expect(t021Within(card, screen));
+        try std.testing.expect(t021Within(items, card));
+        for (std.enums.values(PrefsCategory)) |c| {
+            try std.testing.expect(t021Within(o.uiControlRect(state, .{ .prefs = .{ .category = c } }).?, card));
+        }
+        for (o.drawn_parts.items) |p| {
+            switch (p.id.kind) {
+                .theme_choice, .bg_preset, .prefs_fps, .prefs_switch => try std.testing.expect(t021Within(p.rect, items)),
+                .prefs_category, .modal_close_x => try std.testing.expect(t021Within(p.rect, card)),
+                else => {},
+            }
+        }
+    }
+
+    // 14 shortcut rows do not fit 420: the column scrolls to its last row, no further.
+    _ = try t021Press(&o, state, .{ .category = .shortcuts });
+    const items = try t061Region(&o, state, .prefs_items);
+    const c = t045Px(items, 2.0);
+    try std.testing.expect(o.handleScroll(c[0], c[1], -1.0, state));
+    try std.testing.expect(o.prefs_scroll > 0.0);
+    for (0..50) |_| _ = o.handleScroll(c[0], c[1], -1.0, state);
+    const max_scroll = o.prefs_scroll;
+    try std.testing.expect(max_scroll > 0.0);
+    _ = o.handleScroll(c[0], c[1], -1.0, state);
+    try std.testing.expectEqual(max_scroll, o.prefs_scroll);
+    const g = overlay_layout.prefsGeoFor(800.0, 600.0);
+    try std.testing.expect(t021Within(overlay_layout.prefsRowRect(g, .shortcuts, help_shortcuts.len - 1, o.prefs_scroll), items));
+    for (0..50) |_| _ = o.handleScroll(c[0], c[1], 1.0, state);
+    try std.testing.expectEqual(@as(f32, 0.0), o.prefs_scroll);
+
+    // A low window (logical 800x300): 表示 scrolls; a row out of the column
+    // has no part and no 「?」, the last row comes into it.
+    var low = state;
+    low.height = 600;
+    _ = try t021Press(&o, low, .{ .category = .display });
+    const low_items = try t061Region(&o, low, .prefs_items);
+    try std.testing.expect(o.uiControlRect(low, .{ .prefs = .{ .background = 0 } }) != null);
+    const lc = t045Px(low_items, 2.0);
+    for (0..50) |_| _ = o.handleScroll(lc[0], lc[1], -1.0, low);
+    try std.testing.expect(o.prefs_scroll > 0.0);
+    _ = try o.buildVertices(low);
+    try std.testing.expect(o.uiControlRect(low, .{ .prefs = .{ .background = 0 } }) == null);
+    try std.testing.expect(o.uiControlRect(low, .{ .help = .background_theme }) == null);
+    const last = o.uiControlRect(low, .{ .prefs = .{ .toggle = .compare_hud } }).?;
+    try std.testing.expect(t021Within(last, low_items));
+    for (o.drawn_parts.items) |p| {
+        if (p.id.kind == .bg_preset) return error.TestUnexpectedResult;
+    }
+    // Another category starts at its top.
+    _ = try t021Press(&o, low, .{ .category = .general });
+    try std.testing.expectEqual(@as(f32, 0.0), o.prefs_scroll);
+}
+
+test "013 T022 「ファイル」>「環境設定…」 and 「表示」>「背景色…」 lead to the preferences, not a card" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const state = t061FullState(1280, 720);
+    const Case = struct { cmd: menu_model.Command, cat: PrefsCategory };
+    for ([_]Case{ .{ .cmd = .open_settings, .cat = .general }, .{ .cmd = .open_background, .cat = .display } }) |c| {
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        _ = try o.buildVertices(state);
+        // Ctrl+, runs the item's command (`runKeyCommand`).
+        try std.testing.expect(std.meta.eql(UiAction{ .open_preferences = c.cat }, o.runKeyCommand(c.cmd, state)));
+        try std.testing.expect(o.isPreferencesOpen());
+        try std.testing.expectEqual(c.cat, o.prefs_category);
+        try std.testing.expectEqual(Transient.none, o.transient);
+    }
 }

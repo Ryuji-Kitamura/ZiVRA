@@ -247,6 +247,25 @@ pub fn gunzipAlloc(gpa: std.mem.Allocator, compressed: []const u8, max_bytes: u6
     return try inflated.toOwnedSlice(gpa);
 }
 
+/// The first `max_bytes` inflated bytes of the gzip stream `compressed` (all
+/// of it when shorter), inflating no more than that (`013` FR-034).
+pub fn gunzipHeadAlloc(gpa: std.mem.Allocator, compressed: []const u8, max_bytes: usize) GzipError![]u8 {
+    if (!isGzip(compressed)) return error.InvalidGzip;
+    const window_buf = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window_buf);
+    var in_reader: std.Io.Reader = .fixed(compressed);
+    var decomp: flate.Decompress = .init(&in_reader, .gzip, window_buf);
+    const out = try gpa.alloc(u8, max_bytes);
+    errdefer gpa.free(out);
+    var n: usize = 0;
+    while (n < out.len) {
+        const got = decomp.reader.readSliceShort(out[n..]) catch return error.DecompressionFailed;
+        if (got == 0) break;
+        n += got;
+    }
+    return gpa.realloc(out, n);
+}
+
 /// Smallest gzip member: 10-byte header, 2-byte empty deflate block, 8-byte trailer.
 const gzip_min_member_len = 18;
 /// Upper bound of the DEFLATE expansion ratio (258-byte matches in ~2 bits).
@@ -855,4 +874,17 @@ test "fuzz gzip decoder" {
             std.testing.allocator.free(out);
         }
     }.fuzzFn, .{});
+}
+
+test "013 FR-034: gunzipHeadAlloc gives the first bytes of a gzip stream" {
+    const gpa = std.testing.allocator;
+    const data = "# vtk DataFile Version 3.0\nhead\nASCII\nDATASET POLYDATA\n";
+    const gz = try testGzipStoredAlloc(gpa, data);
+    defer gpa.free(gz);
+    const head = try gunzipHeadAlloc(gpa, gz, 10);
+    defer gpa.free(head);
+    try std.testing.expectEqualStrings(data[0..10], head);
+    const whole = try gunzipHeadAlloc(gpa, gz, 1000);
+    defer gpa.free(whole);
+    try std.testing.expectEqualStrings(data, whole);
 }

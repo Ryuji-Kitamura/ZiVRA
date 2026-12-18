@@ -220,6 +220,46 @@ pub const ZipArchive = struct {
         return null;
     }
 
+    /// The first `max_bytes` bytes of `entry` (all of it when shorter),
+    /// inflating no more than that (`013` FR-034: the head of a step). The
+    /// size and the CRC-32 are not checked, as the rest is not read.
+    pub fn extractEntryHeadAlloc(
+        self: *const ZipArchive,
+        gpa: std.mem.Allocator,
+        entry: ZipEntryInfo,
+        max_bytes: usize,
+    ) ExtractError![]u8 {
+        if (entry.local_header_offset > self.bytes.len or self.bytes.len - entry.local_header_offset < 30) return error.InvalidZip;
+        const off: usize = @intCast(entry.local_header_offset);
+        const lfh = self.bytes[off..][0..30];
+        if (!std.mem.eql(u8, lfh[0..4], "PK\x03\x04")) return error.InvalidZip;
+        if ((std.mem.readInt(u16, lfh[6..8], .little) & 0x0001) != 0) return error.EncryptedEntry;
+        const header_bytes: u64 = 30 + @as(u64, std.mem.readInt(u16, lfh[26..28], .little)) + @as(u64, std.mem.readInt(u16, lfh[28..30], .little));
+        if (header_bytes > self.bytes.len - entry.local_header_offset) return error.InvalidZip;
+        const data_start: usize = off + @as(usize, @intCast(header_bytes));
+        if (entry.compressed_size > self.bytes.len - data_start) return error.InvalidZip;
+        const payload = self.bytes[data_start .. data_start + @as(usize, @intCast(entry.compressed_size))];
+        switch (entry.compression_method) {
+            0 => return gpa.dupe(u8, payload[0..@min(payload.len, max_bytes)]),
+            8 => {
+                const window_buf = try gpa.alloc(u8, flate.max_window_len);
+                defer gpa.free(window_buf);
+                var in_reader: std.Io.Reader = .fixed(payload);
+                var decomp: flate.Decompress = .init(&in_reader, .raw, window_buf);
+                const out = try gpa.alloc(u8, max_bytes);
+                errdefer gpa.free(out);
+                var n: usize = 0;
+                while (n < out.len) {
+                    const got = decomp.reader.readSliceShort(out[n..]) catch return error.DecompressionFailed;
+                    if (got == 0) break;
+                    n += got;
+                }
+                return gpa.realloc(out, n);
+            },
+            else => return error.UnsupportedCompressionMethod,
+        }
+    }
+
     /// Validates the Local File Header, extracts/inflates `entry` under `limits`,
     /// and verifies uncompressed size and optional CRC-32.
     pub fn extractEntryAlloc(
@@ -776,4 +816,27 @@ test "fuzz zip archive reader" {
             }
         }
     }.fuzzFn, .{});
+}
+
+test "013 FR-034: extractEntryHeadAlloc gives the first bytes of a STORE and a DEFLATE entry, or the whole entry when shorter" {
+    const gpa = std.testing.allocator;
+    const unit = "0.0 0.0 0.0\n";
+    var big: [unit.len * 4096]u8 = undefined;
+    for (0..4096) |k| @memcpy(big[k * unit.len ..][0..unit.len], unit);
+    const zip_bytes = try testBuildZipAlloc(gpa, &.{
+        .{ .name = "a.vtk", .data = &big, .method = 0 },
+        .{ .name = "b.vtk", .data = &big, .method = 8 },
+    });
+    defer gpa.free(zip_bytes);
+    var arc = try ZipArchive.parse(gpa, zip_bytes, .{});
+    defer arc.deinit(gpa);
+    for (arc.entries) |entry| {
+        const head = try arc.extractEntryHeadAlloc(gpa, entry, 100);
+        defer gpa.free(head);
+        try std.testing.expectEqualSlices(u8, big[0..100], head);
+        // Shorter than the limit: the whole entry.
+        const whole = try arc.extractEntryHeadAlloc(gpa, entry, big.len + 10);
+        defer gpa.free(whole);
+        try std.testing.expectEqualSlices(u8, &big, whole);
+    }
 }

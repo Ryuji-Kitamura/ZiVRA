@@ -42,6 +42,11 @@ pub const TimestepEntry = struct {
     pvd_timestep: ?f64 = null,
     /// `FieldData` `TimeValue` / `TIME`, filled by `DatasetSequence.scanTimeSources`.
     field_time: ?f64 = null,
+    /// `field_time` was read from a `Float32` array (VTK XML; `013` FR-025).
+    field_time_float32: bool = false,
+    /// `time_value` is a widened f32 (the active axis is a `Float32`
+    /// `field_time`): show it as `@as(f32, @floatCast(time_value))`.
+    time_float32: bool = false,
 };
 
 /// Data source of a time variable (`FR-013`).
@@ -95,6 +100,9 @@ pub const pvd_timestep_name = "timestep";
 /// Name reported for XML `FieldData` time arrays (the XML parser does not report the exact name).
 pub const xml_field_time_name = "TimeValue";
 
+/// How much of a compressed step `scanHeadTimeSources` inflates (`013` FR-034).
+pub const head_scan_bytes = 64 * 1024;
+
 const EntrySource = union(enum) {
     disk_path: []const u8,
     zip_entry: zip_source.ZipEntryInfo,
@@ -118,6 +126,9 @@ pub const OpenError = error{
 pub const DatasetSequence = struct {
     gpa: std.mem.Allocator,
     kind: SourceKind,
+    /// True only when opened through `openDirectory` (a folder path); `kind` is then
+    /// `.file_list` as for several paths. Only such sequences can be reloaded from disk.
+    opened_from_directory: bool = false,
     entries: []TimestepEntry,
     sources: []EntrySource,
     mapped_zip: ?MappedFile = null,
@@ -131,6 +142,8 @@ pub const DatasetSequence = struct {
     base_time_source_count: usize = 0,
     /// Index into `time_sources` reflected in `TimestepEntry.time_value`.
     active_time_axis: u32 = 0,
+    /// `scanHeadTimeSources` has run (`013` FR-034).
+    head_scanned: bool = false,
 
     /// Opens a single dataset file, a directory of sorted files, a `.pvd` collection,
     /// a `.zip` archive (mapped read-only with zero temporary files), a `.tar` /
@@ -383,7 +396,10 @@ pub const DatasetSequence = struct {
             self.active_time_axis = 0;
             self.syncEntryTimes();
         }
-        for (self.entries) |*e| e.field_time = null;
+        for (self.entries) |*e| {
+            e.field_time = null;
+            e.field_time_float32 = false;
+        }
 
         var all_csv = n > 0;
         for (self.entries) |e| {
@@ -428,6 +444,7 @@ pub const DatasetSequence = struct {
                     if (vtu_xml.parseVtkXml(gpa, bytes.data)) |parsed| {
                         var result = parsed;
                         entry.field_time = result.time_value;
+                        entry.field_time_float32 = result.time_float32;
                         if (field_name == null and result.time_value != null) field_name = xml_field_time_name;
                         result.deinit(gpa);
                     } else |err| switch (err) {
@@ -490,6 +507,66 @@ pub const DatasetSequence = struct {
 
         self.active_time_axis = if (prev_active < self.time_sources.items.len) prev_active else 0;
         self.syncEntryTimes();
+    }
+
+    /// Adds the `field_time_value` axis read from the head of every step only
+    /// (`vtu_xml.peekVtkXmlTime`, `vtk_legacy.peekVtkLegacyTime`; `013`
+    /// FR-034): the meshes are not parsed, a `.gz` file or a ZIP entry is
+    /// inflated up to `head_scan_bytes`. The axis is added only when every
+    /// step has its time there; returns whether the sequence has the axis
+    /// (also from an earlier scan). The axis goes when `scanTimeSources` runs,
+    /// which reads it again from the whole files. Only the Studio calls it:
+    /// the CLI and MCP keep `scanTimeSources`.
+    pub fn scanHeadTimeSources(self: *DatasetSequence, io: std.Io) error{OutOfMemory}!bool {
+        self.head_scanned = true;
+        for (self.time_sources.items) |src| {
+            if (src.kind == .field_time_value) return true;
+        }
+        const gpa = self.gpa;
+        const n = self.entries.len;
+        if (n == 0) return false;
+        const vals = try gpa.alloc(f64, n);
+        var owned = true;
+        defer if (owned) gpa.free(vals);
+        const float32s = try gpa.alloc(bool, n);
+        defer gpa.free(float32s);
+        var name: []const u8 = xml_field_time_name;
+
+        for (self.entries, vals, float32s, 0..) |entry, *v, *f32_flag, i| {
+            var bytes = self.openStepHeadBytes(io, gpa, @intCast(i)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            defer bytes.release(gpa);
+            switch (entry.format) {
+                .vtu_xml => {
+                    const head = (vtu_xml.peekVtkXmlTime(gpa, bytes.data) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    }) orelse return false;
+                    v.* = head.value;
+                    f32_flag.* = head.float32;
+                },
+                .vtk_legacy => {
+                    const head = (vtk_legacy.peekVtkLegacyTime(gpa, bytes.data) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    }) orelse return false;
+                    v.* = head.value;
+                    f32_flag.* = false;
+                    if (i == 0) name = head.name;
+                },
+                .csv => return false,
+            }
+        }
+        try self.appendTimeSource(.field_time_value, name, null, vals);
+        owned = false;
+        for (self.entries, vals, float32s) |*e, v, f| {
+            e.field_time = v;
+            e.field_time_float32 = f;
+        }
+        self.syncEntryTimes();
+        return true;
     }
 
     /// Builds the axes known without reading any file: `pvd_timestep` first when every entry
@@ -556,8 +633,11 @@ pub const DatasetSequence = struct {
 
     fn syncEntryTimes(self: *DatasetSequence) void {
         if (self.active_time_axis >= self.time_sources.items.len) return;
-        const vals = self.time_sources.items[self.active_time_axis].values;
-        for (self.entries, vals) |*e, v| e.time_value = v;
+        const active = self.time_sources.items[self.active_time_axis];
+        for (self.entries, active.values) |*e, v| {
+            e.time_value = v;
+            e.time_float32 = active.kind == .field_time_value and e.field_time_float32;
+        }
     }
 
     /// Raw bytes of one step: a ZIP entry extracted into memory, a TAR entry or single `.gz`
@@ -597,6 +677,27 @@ pub const DatasetSequence = struct {
                 return .{ .data = mf.data, .mapped = mf };
             },
         }
+    }
+
+    /// The head of step `idx` for `scanHeadTimeSources`: the first
+    /// `head_scan_bytes` of a ZIP entry or a `.gz` file, inflating no more;
+    /// otherwise as `openStepBytes` (in place, nothing is read ahead).
+    fn openStepHeadBytes(self: *const DatasetSequence, io: std.Io, gpa: std.mem.Allocator, idx: u32) !StepBytes {
+        switch (self.sources[idx]) {
+            .zip_entry => |ze| {
+                const arc = &(self.zip_archive orelse return error.InvalidState);
+                const raw = try arc.extractEntryHeadAlloc(gpa, ze, head_scan_bytes);
+                return .{ .data = raw, .owned = raw };
+            },
+            .disk_path => |disk_path| if (hasExtensionIgnoreCase(disk_path, ".gz")) {
+                var mf = try MappedFile.open(io, disk_path);
+                defer mf.close();
+                const raw = try tar_source.gunzipHeadAlloc(gpa, mf.data, head_scan_bytes);
+                return .{ .data = raw, .owned = raw };
+            },
+            else => {},
+        }
+        return self.openStepBytes(io, gpa, idx);
     }
 
     /// Loads and parses the mesh for timestep `idx` into `SoaMesh`.
@@ -719,6 +820,7 @@ fn openDirectory(
     return .{
         .gpa = gpa,
         .kind = .file_list,
+        .opened_from_directory = true,
         .entries = entries,
         .sources = sources,
     };
@@ -2316,6 +2418,101 @@ test "scanTimeSources detects Legacy FieldData TimeValue and is repeatable" {
     try std.testing.expectEqual(@as(f64, 0.75), (try seq.stepMeta(1)).time_value);
 }
 
+/// A one-point `.vtu` whose `TimeValue` is `t` in a Base64 binary array of
+/// `type_name` (`Float32` or `Float64`). Tests of other modules use it too.
+pub fn test013TimeVtuAlloc(gpa: std.mem.Allocator, type_name: []const u8, t: f64) ![]u8 {
+    return test013FieldVtuAlloc(gpa, type_name, "TimeValue", t);
+}
+
+/// `test013TimeVtuAlloc` with the field array named `field_name`; a name other
+/// than `TimeValue` / `TIME` gives a step with no time (013 FR-032).
+pub fn test013FieldVtuAlloc(gpa: std.mem.Allocator, type_name: []const u8, field_name: []const u8, t: f64) ![]u8 {
+    var raw: [12]u8 = undefined;
+    const is_f32 = std.mem.eql(u8, type_name, "Float32");
+    const len: u32 = if (is_f32) 4 else 8;
+    std.mem.writeInt(u32, raw[0..4], len, .little);
+    if (is_f32) {
+        std.mem.writeInt(u32, raw[4..8], @bitCast(@as(f32, @floatCast(t))), .little);
+    } else {
+        std.mem.writeInt(u64, raw[4..12], @bitCast(t), .little);
+    }
+    var b64: [16]u8 = undefined;
+    const enc = std.base64.standard.Encoder.encode(&b64, raw[0 .. 4 + len]);
+    return std.fmt.allocPrint(gpa,
+        \\<VTKFile type="UnstructuredGrid" byte_order="LittleEndian">
+        \\  <UnstructuredGrid>
+        \\    <FieldData>
+        \\      <DataArray type="{s}" Name="{s}" NumberOfTuples="1" format="binary">{s}</DataArray>
+        \\    </FieldData>
+        \\    <Piece NumberOfPoints="1" NumberOfCells="1">
+        \\      <Points><DataArray type="Float32" NumberOfComponents="3" format="ascii">0 0 0</DataArray></Points>
+        \\      <Cells>
+        \\        <DataArray type="Int32" Name="connectivity" format="ascii">0</DataArray>
+        \\        <DataArray type="Int32" Name="offsets" format="ascii">1</DataArray>
+        \\        <DataArray type="UInt8" Name="types" format="ascii">1</DataArray>
+        \\      </Cells>
+        \\    </Piece>
+        \\  </UnstructuredGrid>
+        \\</VTKFile>
+    , .{ type_name, field_name, enc });
+}
+
+/// `test013FieldVtuAlloc` with `<FieldData>` after the piece, where the head
+/// scan does not look (013 FR-034); a whole parse still finds the time.
+pub fn test034LateFieldVtuAlloc(gpa: std.mem.Allocator, field_name: []const u8, t: f64) ![]u8 {
+    const early = try test013FieldVtuAlloc(gpa, "Float64", field_name, t);
+    defer gpa.free(early);
+    const f0 = std.mem.indexOf(u8, early, "    <FieldData>").?;
+    const f1 = std.mem.indexOf(u8, early, "    <Piece").?;
+    const p1 = std.mem.indexOf(u8, early, "  </UnstructuredGrid>").?;
+    return std.mem.concat(gpa, u8, &.{ early[0..f0], early[f1..p1], early[f0..f1], early[p1..] });
+}
+
+test "013 FR-025: steps of Float32 VTU times carry time_float32 on the TimeValue axis, so 0.1 shows as 0.1; Float64 ones are as before" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    for ([_][]const u8{ "Float32", "Float64" }) |type_name| {
+        errdefer std.debug.print("  ^ {s}\n", .{type_name});
+        const is_f32 = std.mem.eql(u8, type_name, "Float32");
+        try tmp.dir.createDir(io, type_name, .default_dir);
+        for ([_]f64{ 0.1, 0.2 }, 0..) |t, k| {
+            const xml = try test013TimeVtuAlloc(gpa, type_name, t);
+            defer gpa.free(xml);
+            var name_buf: [64]u8 = undefined;
+            const sub = try std.fmt.bufPrint(&name_buf, "{s}/s_{d}.vtu", .{ type_name, k + 1 });
+            try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = xml });
+        }
+        var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir_path = try tmpSubPath(io, tmp, type_name, &dir_buf);
+        var seq = try DatasetSequence.open(io, gpa, dir_path);
+        defer seq.deinit();
+        try seq.scanTimeSources(io);
+        const field_id = seq.findTimeAxis("TimeValue") orelse return error.TestUnexpectedResult;
+
+        // The step order axis is not a Float32 time.
+        try std.testing.expect(!(try seq.stepMeta(0)).time_float32);
+        try std.testing.expectEqual(is_f32, (try seq.stepMeta(0)).field_time_float32);
+
+        try seq.selectTimeAxis(field_id);
+        for ([_][]const u8{ "0.1", "0.2" }, 0..) |want, k| {
+            const e = try seq.stepMeta(@intCast(k));
+            try std.testing.expectEqual(is_f32, e.time_float32);
+            var buf: [32]u8 = undefined;
+            const shown = if (e.time_float32)
+                try std.fmt.bufPrint(&buf, "{d}", .{@as(f32, @floatCast(e.time_value))})
+            else
+                try std.fmt.bufPrint(&buf, "{d}", .{e.time_value});
+            try std.testing.expectEqualStrings(want, shown);
+        }
+        // Back to the step order: the flag goes with the axis.
+        try seq.selectTimeAxis(0);
+        try std.testing.expect(!(try seq.stepMeta(1)).time_float32);
+    }
+}
+
 test "scanTimeSources offers CSV columns present in every step" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2437,4 +2634,246 @@ test "pin (refactor step 6): TimeVariableKind.label and parseScalarRef" {
 
     try std.testing.expectEqualStrings("", parseScalarRef("").name);
     try std.testing.expectEqual(@as(?soa.ScalarDomain, null), parseScalarRef("").domain);
+}
+
+/// Opens `sub_paths` (relative to `tmp`, at most 4) with `openPaths` and checks
+/// `opened_from_directory` and `kind`.
+fn expectOpenedFromDirectory(
+    io: std.Io,
+    tmp: std.testing.TmpDir,
+    sub_paths: []const []const u8,
+    want_from_dir: bool,
+    want_kind: SourceKind,
+) !void {
+    const gpa = std.testing.allocator;
+    var bufs: [4][std.Io.Dir.max_path_bytes]u8 = undefined;
+    var paths: [4][]const u8 = undefined;
+    for (sub_paths, 0..) |sub, i| paths[i] = try tmpSubPath(io, tmp, sub, &bufs[i]);
+
+    var seq = try DatasetSequence.openPaths(io, gpa, paths[0..sub_paths.len]);
+    defer seq.deinit();
+    try std.testing.expectEqual(want_from_dir, seq.opened_from_directory);
+    try std.testing.expectEqual(want_kind, seq.kind);
+}
+
+test "DatasetSequence.opened_from_directory is true for a folder" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "seq", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "seq/step_1.vtk", .data = sample_vtk_step1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "seq/step_2.csv", .data = sample_csv_step2 });
+
+    // `kind` stays `.file_list`, the same as for several paths.
+    try expectOpenedFromDirectory(io, tmp, &.{"seq"}, true, .file_list);
+
+    // `open` takes the same path as `openPaths` with one folder.
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, "seq", &buf));
+    defer seq.deinit();
+    try std.testing.expect(seq.opened_from_directory);
+}
+
+test "DatasetSequence.opened_from_directory is false for one file, several files, and a single .gz" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const gz_bytes = try testGzipStoredAlloc(gpa, sample_vtk_step1);
+    defer gpa.free(gz_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "step_1.vtk", .data = sample_vtk_step1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "step_2.csv", .data = sample_csv_step2 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "flow.vtk.gz", .data = gz_bytes });
+
+    try expectOpenedFromDirectory(io, tmp, &.{"step_1.vtk"}, false, .single_file);
+    try expectOpenedFromDirectory(io, tmp, &.{ "step_1.vtk", "step_2.csv" }, false, .file_list);
+    try expectOpenedFromDirectory(io, tmp, &.{"flow.vtk.gz"}, false, .single_file);
+}
+
+/// A `.pvd` collection of `step_1.vtk` alone, next to it.
+const test_pvd_step1 =
+    \\<VTKFile type="Collection">
+    \\  <Collection>
+    \\    <DataSet timestep="0.5" file="step_1.vtk"/>
+    \\  </Collection>
+    \\</VTKFile>
+;
+
+test "DatasetSequence.opened_from_directory is false for zip, tar, tar.gz, and an archive-internal .pvd" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const zip_bytes = try testBuildZipAlloc(gpa, &.{
+        .{ .name = "step_1.vtk", .data = sample_vtk_step1, .method = 0 },
+        .{ .name = "step_2.csv", .data = sample_csv_step2, .method = 8 },
+    });
+    defer gpa.free(zip_bytes);
+    const pvd_zip_bytes = try testBuildZipAlloc(gpa, &.{
+        .{ .name = "step_1.vtk", .data = sample_vtk_step1, .method = 0 },
+        .{ .name = "run.pvd", .data = test_pvd_step1, .method = 0 },
+    });
+    defer gpa.free(pvd_zip_bytes);
+    const tar_bytes = try testBuildTarAlloc(gpa, &.{
+        .{ .name = "run/step_1.vtk", .data = sample_vtk_step1 },
+        .{ .name = "run/step_2.csv", .data = sample_csv_step2 },
+    });
+    defer gpa.free(tar_bytes);
+    const tgz_bytes = try testGzipStoredAlloc(gpa, tar_bytes);
+    defer gpa.free(tgz_bytes);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "sim.zip", .data = zip_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pvd_sim.zip", .data = pvd_zip_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sim.tar", .data = tar_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sim.tgz", .data = tgz_bytes });
+
+    try expectOpenedFromDirectory(io, tmp, &.{"sim.zip"}, false, .zip_archive);
+    try expectOpenedFromDirectory(io, tmp, &.{"pvd_sim.zip"}, false, .zip_archive);
+    try expectOpenedFromDirectory(io, tmp, &.{"sim.tar"}, false, .tar_archive);
+    try expectOpenedFromDirectory(io, tmp, &.{"sim.tgz"}, false, .tar_archive);
+}
+
+test "DatasetSequence.opened_from_directory is false for a .pvd collection on disk" {
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "step_1.vtk", .data = sample_vtk_step1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.pvd", .data = test_pvd_step1 });
+
+    try expectOpenedFromDirectory(io, tmp, &.{"run.pvd"}, false, .pvd_collection);
+}
+
+/// A ZIP of `names` / `datas` stored without compression (013 FR-034 tests).
+fn test034StoredZipAlloc(gpa: std.mem.Allocator, names: []const []const u8, datas: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var central: std.ArrayList(u8) = .empty;
+    defer central.deinit(gpa);
+    for (names, datas) |name, data| {
+        const offset: u32 = @intCast(out.items.len);
+        const crc = std.hash.Crc32.hash(data);
+        var lfh: [30]u8 = @splat(0);
+        std.mem.writeInt(u32, lfh[0..4], 0x04034b50, .little);
+        std.mem.writeInt(u16, lfh[4..6], 20, .little);
+        std.mem.writeInt(u32, lfh[14..18], crc, .little);
+        std.mem.writeInt(u32, lfh[18..22], @intCast(data.len), .little);
+        std.mem.writeInt(u32, lfh[22..26], @intCast(data.len), .little);
+        std.mem.writeInt(u16, lfh[26..28], @intCast(name.len), .little);
+        try out.appendSlice(gpa, &lfh);
+        try out.appendSlice(gpa, name);
+        try out.appendSlice(gpa, data);
+        var cdh: [46]u8 = @splat(0);
+        std.mem.writeInt(u32, cdh[0..4], 0x02014b50, .little);
+        std.mem.writeInt(u16, cdh[4..6], 20, .little);
+        std.mem.writeInt(u16, cdh[6..8], 20, .little);
+        std.mem.writeInt(u32, cdh[16..20], crc, .little);
+        std.mem.writeInt(u32, cdh[20..24], @intCast(data.len), .little);
+        std.mem.writeInt(u32, cdh[24..28], @intCast(data.len), .little);
+        std.mem.writeInt(u16, cdh[28..30], @intCast(name.len), .little);
+        std.mem.writeInt(u32, cdh[42..46], offset, .little);
+        try central.appendSlice(gpa, &cdh);
+        try central.appendSlice(gpa, name);
+    }
+    const cd_offset: u32 = @intCast(out.items.len);
+    try out.appendSlice(gpa, central.items);
+    var eocd: [22]u8 = @splat(0);
+    std.mem.writeInt(u32, eocd[0..4], 0x06054b50, .little);
+    std.mem.writeInt(u16, eocd[8..10], @intCast(names.len), .little);
+    std.mem.writeInt(u16, eocd[10..12], @intCast(names.len), .little);
+    std.mem.writeInt(u32, eocd[12..16], @intCast(central.items.len), .little);
+    std.mem.writeInt(u32, eocd[16..20], cd_offset, .little);
+    try out.appendSlice(gpa, &eocd);
+    return out.toOwnedSlice(gpa);
+}
+
+test "013 FR-034: scanHeadTimeSources finds TimeValue / TIME in the heads of a folder of VTU, a folder of legacy VTK, a ZIP and a PVD; open alone does not" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "vtu", .default_dir);
+    try tmp.dir.createDir(io, "vtk", .default_dir);
+    try tmp.dir.createDir(io, "pvd", .default_dir);
+    var vtus: [2][]u8 = undefined;
+    for ([_]f64{ 0.1, 0.2 }, &vtus, 0..) |t, *x, k| {
+        x.* = try test013TimeVtuAlloc(gpa, "Float32", t);
+        var name_buf: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "vtu/s_{d}.vtu", .{k + 1}), .data = x.* });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "pvd/s_{d}.vtu", .{k + 1}), .data = x.* });
+        var vtk_buf: [256]u8 = undefined;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = try std.fmt.bufPrint(&name_buf, "vtk/s_{d}.vtk", .{k + 1}),
+            .data = try std.fmt.bufPrint(&vtk_buf, "# vtk DataFile Version 3.0\nt\nASCII\nDATASET POLYDATA\nFIELD FieldData 1\nTIME 1 1 double\n{d}\nPOINTS 1 float\n0 0 0\n", .{t}),
+        });
+    }
+    defer for (vtus) |x| gpa.free(x);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pvd/c.pvd", .data =
+        \\<VTKFile type="Collection"><Collection>
+        \\<DataSet timestep="10" file="s_1.vtu"/>
+        \\<DataSet timestep="20" file="s_2.vtu"/>
+        \\</Collection></VTKFile>
+    });
+    const zip = try test034StoredZipAlloc(gpa, &.{ "s_1.vtu", "s_2.vtu" }, &.{ vtus[0], vtus[1] });
+    defer gpa.free(zip);
+    try tmp.dir.writeFile(io, .{ .sub_path = "d.zip", .data = zip });
+
+    const Case = struct { sub: []const u8, name: []const u8, float32: bool };
+    for ([_]Case{
+        .{ .sub = "vtu", .name = "TimeValue", .float32 = true },
+        .{ .sub = "vtk", .name = "TIME", .float32 = false },
+        .{ .sub = "d.zip", .name = "TimeValue", .float32 = true },
+        .{ .sub = "pvd/c.pvd", .name = "TimeValue", .float32 = true },
+    }) |case| {
+        errdefer std.debug.print("FR-034 {s}\n", .{case.sub});
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, case.sub, &path_buf));
+        defer seq.deinit();
+        try std.testing.expectEqual(@as(?u32, null), seq.findTimeAxis(case.name));
+        try std.testing.expect(try seq.scanHeadTimeSources(io));
+        const id = seq.findTimeAxis(case.name) orelse return error.TestNoHeadAxis;
+        try seq.selectTimeAxis(id);
+        const want: f64 = if (case.float32) @as(f32, 0.1) else 0.1;
+        try std.testing.expectEqual(want, seq.entries[0].time_value);
+        try std.testing.expectEqual(case.float32, seq.entries[0].time_float32);
+        // A whole scan afterwards: the same values, the axis once.
+        const head_vals = try gpa.dupe(f64, seq.time_sources.items[id].values);
+        defer gpa.free(head_vals);
+        try seq.scanTimeSources(io);
+        var count: usize = 0;
+        for (seq.timeAxis().available_sources) |src| {
+            if (src.kind == .field_time_value) count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), count);
+        const scanned = seq.time_sources.items[seq.findTimeAxis(case.name).?].values;
+        try std.testing.expectEqualSlices(f64, scanned, head_vals);
+    }
+}
+
+test "013 FR-034: scanHeadTimeSources adds nothing when a step has no time in its head (after the piece, or none)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "m", .default_dir);
+    const with = try test013TimeVtuAlloc(gpa, "Float64", 1.0);
+    defer gpa.free(with);
+    const without = try test013FieldVtuAlloc(gpa, "Float64", "Other", 2.0);
+    defer gpa.free(without);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/s_1.vtu", .data = with });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/s_2.vtu", .data = without });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, "m", &path_buf));
+    defer seq.deinit();
+    const before = seq.timeAxisCount();
+    try std.testing.expect(!try seq.scanHeadTimeSources(io));
+    try std.testing.expectEqual(before, seq.timeAxisCount());
 }

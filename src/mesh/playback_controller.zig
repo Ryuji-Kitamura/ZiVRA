@@ -27,6 +27,10 @@ pub fn PlaybackController(comptime ResultType: type) type {
             axis: plane_slice.Axis = .z,
             normalized_pos: f32 = 0.5,
 
+            /// Field-wise equality with plain `==` on `normalized_pos`. Assumes no
+            /// NaN: the controller stores slices through `sanitizeSlice`, which
+            /// replaces NaN and infinities with 0.5 (a NaN would make a config
+            /// unequal to itself).
             pub fn eql(a: SliceConfig, b: SliceConfig) bool {
                 return a.enabled == b.enabled and a.axis == b.axis and a.normalized_pos == b.normalized_pos;
             }

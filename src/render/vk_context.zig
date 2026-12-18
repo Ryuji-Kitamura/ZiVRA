@@ -209,6 +209,9 @@ pub const RenderParams = struct {
     orbit_camera: ?camera.OrbitCamera = null,
     /// Multi-simulation viewport arrangement (`.overlay` or `.side_by_side`, `FR-011`).
     layout: layer_manager.ComparisonLayoutMode = .overlay,
+    /// Column widths of the side-by-side panes (`013` FR-030); the default is
+    /// the equal split (CLI, MCP, FR-031).
+    pane_split: layer_manager.PaneSplit = .{},
     /// Draws no 3D: the background color, then the UI vertices only (the export
     /// progress card over its scrim, `contracts/export-progress.md` 4).
     skip_mesh: bool = false,
@@ -1879,10 +1882,11 @@ pub const VkContext = struct {
             }
 
             if (params.layout == .side_by_side and vis_count >= 2) {
-                const grid = layer_manager.computeComparisonPanes(
+                const grid = layer_manager.computeComparisonPanesSplit(
                     @floatFromInt(area_w),
                     @floatFromInt(area_h),
                     vis_count,
+                    params.pane_split,
                 );
                 for (grid.slice()) |pane| {
                     const slot_idx = vis_indices[pane.visible_ordinal];

@@ -399,6 +399,15 @@ pub fn widgetStyleFlags(t: *const DesignTokens, role: WidgetRole, flags: StateFl
     return resolveStyle(t, baseColors(t, role), flags);
 }
 
+/// Gray fill of the selected choice of a segmented control and of the opacity
+/// button equal to the current value (`013` FR-022, contracts 9): the control
+/// surface with a little of the text color over it, in both themes.
+pub fn segmentSelectedFill(t: *const DesignTokens) Rgba {
+    return overlay(t.surface_control, t.text_primary, segment_selected_alpha);
+}
+
+pub const segment_selected_alpha: f32 = 0.12;
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

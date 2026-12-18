@@ -24,6 +24,7 @@ const ffmpeg_locator = @import("export").ffmpeg_locator;
 const png_writer = @import("export").png_writer;
 const svg_writer = @import("export").svg_writer;
 const mcp_server = @import("mcp").server;
+const tool_options = @import("mcp").tool_options;
 const mesh_io = @import("mesh_io.zig");
 const cli_flags = @import("flags.zig");
 
@@ -1547,7 +1548,8 @@ fn runExport(
     var out_path: ?[]const u8 = null;
     var prefer_software = false;
     var frames_explicit = false;
-    var cfg = video_exporter.ExportConfig{};
+    // A video that ffmpeg cannot write is an error unless `--ffmpeg-fallback png-seq` (FR-005a).
+    var cfg = video_exporter.ExportConfig{ .ffmpeg_fallback = .fail };
     // `--mode`; `null` lets `resolveOutputPlan` decide from the format and the steps (FR-012).
     var mode_opt: ?video_exporter.AnimationMode = null;
     // `--ffmpeg <path>` (`EXP-014`).
@@ -1662,7 +1664,7 @@ fn runExport(
         } else if (std.mem.eql(u8, arg, "--preset")) {
             i += 1;
             if (i >= rest.len) {
-                try stderr.writeAll("error: --preset requires isometric|front|top|side\n");
+                try stderr.writeAll("error: --preset requires isometric|front|top|side|fit\n");
                 try stderr.flush();
                 return 2;
             }
@@ -1914,6 +1916,8 @@ fn runExport(
     var write_failure: video_exporter.WriteFailure = .{};
     cfg.failure = &write_failure;
     var res = video_exporter.exportMedia(io, gpa, seq, &vk_ctx, &overlay, output_path, cfg, null) catch |err| {
+        // Before the write failure: `FfmpegFailed` records the removed video too.
+        if (try writeFfmpegFailure(gpa, stderr, err, cfg, resolved_format, output_path)) return 1;
         var msg_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
         const msg = video_exporter.formatWriteFailure(&msg_buf, err, &write_failure) orelse @errorName(err);
         try stderr.print("error: export failed: {s}\n", .{msg});
@@ -1971,9 +1975,32 @@ fn runExport(
     return if (val_errors == 0) 0 else 1;
 }
 
+/// Writes the three lines of `contracts/cli-and-mcp.md` 1.1 for a video that
+/// ffmpeg could not write under `--ffmpeg-fallback fail` and returns true; false
+/// when `err` is not one of the three ffmpeg errors.
+fn writeFfmpegFailure(
+    gpa: std.mem.Allocator,
+    stderr: *std.Io.Writer,
+    err: anyerror,
+    cfg: video_exporter.ExportConfig,
+    format: video_exporter.ExportFormat,
+    output_path: []const u8,
+) !bool {
+    var reason_buf: [64]u8 = undefined;
+    const codec = video_exporter.resolveVideoCodec(format, cfg.video_codec) catch null;
+    const reason = tool_options.ffmpegFailureReason(&reason_buf, err, codec) orelse return false;
+    const frames_dir = try video_exporter.resolveSequenceDirAlloc(gpa, output_path);
+    defer gpa.free(frames_dir);
+    try stderr.print("error: export failed: {s}\ntried ffmpeg: ", .{reason});
+    try tool_options.writeTriedFfmpeg(stderr, cfg.ffmpeg_candidates);
+    try stderr.print("\nhint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}) instead\n", .{frames_dir});
+    try stderr.flush();
+    return true;
+}
+
 /// Parses one of the 003 export flags (`--format`, `--png-level`, `--jpg-quality`,
 /// `--svg-mode`, `--svg-max-primitives`, `--codec`, `--crf`, `--encoder-preset`, `--loop`)
-/// at `rest[i.*]` into `cfg`, advancing `i` past its value.
+/// and `--ffmpeg-fallback` (012) at `rest[i.*]` into `cfg`, advancing `i` past its value.
 fn parseExportFormatFlag(
     cfg: *video_exporter.ExportConfig,
     rest: []const []const u8,
@@ -1981,7 +2008,7 @@ fn parseExportFormatFlag(
     stderr: *std.Io.Writer,
 ) !FlagParse {
     const arg = rest[i.*];
-    const Flag = enum { format, png_level, jpg_quality, svg_mode, svg_max_primitives, codec, crf, encoder_preset, loop };
+    const Flag = enum { format, png_level, jpg_quality, svg_mode, svg_max_primitives, codec, crf, encoder_preset, loop, ffmpeg_fallback };
     const table = [_]struct { []const u8, Flag, []const u8 }{
         .{ "--format", .format, "png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv" },
         .{ "--png-level", .png_level, "store|fast|default|best" },
@@ -1992,6 +2019,7 @@ fn parseExportFormatFlag(
         .{ "--crf", .crf, "0..63" },
         .{ "--encoder-preset", .encoder_preset, "fast|medium|slow" },
         .{ "--loop", .loop, "0..65535 (0 = forever)" },
+        .{ "--ffmpeg-fallback", .ffmpeg_fallback, "fail or png-seq" },
     };
     const entry = for (table) |e| {
         if (std.mem.eql(u8, arg, e[0])) break e;
@@ -2042,6 +2070,10 @@ fn parseExportFormatFlag(
             cfg.loop_count = loop;
             break :blk true;
         } else |_| false,
+        .ffmpeg_fallback => if (video_exporter.FfmpegFallback.parse(value, .cli)) |policy| blk: {
+            cfg.ffmpeg_fallback = policy;
+            break :blk true;
+        } else false,
     };
     if (!ok) {
         try stderr.print("error: invalid {s} '{s}' (expected {s})\n", .{ arg, value, entry[2] });
@@ -2441,7 +2473,7 @@ test "cli zip inspect, export png/sequence e2e" {
         err_aw.clearRetainingCapacity();
     }
 
-    // 4. export timeseries video (MP4 or automatic png_sequence fallback)
+    // 4. export timeseries video (MP4, or png_sequence with `--ffmpeg-fallback png-seq`)
     {
         const argv = [_][]const u8{
             "p3",
@@ -2458,6 +2490,8 @@ test "cli zip inspect, export png/sequence e2e" {
             "--fps",
             "15",
             "--software",
+            "--ffmpeg-fallback",
+            "png-seq",
         };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
@@ -3430,6 +3464,83 @@ test "SC-010-6 (CLI, T023): APNG and Animated SVG print the sentence of the writ
     }
 }
 
+test "012 FR-028 (CLI, T049): a video into a folder without write permission fails with the EXP-020 sentence and starts no ffmpeg" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // `chmod` does not stop root.
+    if (std.os.linux.geteuid() == 0) {
+        std.debug.print("012 T049 CLI permission: 未確認（root では chmod が効かない）\n", .{});
+        return;
+    }
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cells.vtk", .data = test_vtk_cells_time });
+    _ = try tmp.dir.createDirPathStatus(io, "ro", .fromMode(0o555));
+
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const d = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const vtk_path = try std.fmt.allocPrint(gpa, "{s}/cells.vtk", .{d});
+    defer gpa.free(vtk_path);
+    const fake = try std.fmt.allocPrint(gpa, "{s}/ffmpeg", .{d});
+    defer gpa.free(fake);
+    const mark = try std.fmt.allocPrint(gpa, "{s}/ffmpeg-started", .{d});
+    defer gpa.free(mark);
+    try video_exporter.writeMarkingFakeFfmpeg(io, gpa, fake, mark);
+
+    var out_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer out_aw.deinit();
+    var err_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer err_aw.deinit();
+    const common = [_][]const u8{ "--mode", "turntable", "--frames", "2", "--width", "64", "--height", "64", "--software", "--ffmpeg", fake };
+
+    // Default (`fail`) and `png-seq`: the same sentence, no PNG sequence instead,
+    // nothing written, ffmpeg never started (not even `-encoders`).
+    const Case = struct { name: []const u8, extra: []const []const u8 };
+    for ([_]Case{
+        .{ .name = "a.mp4", .extra = &.{} },
+        .{ .name = "a.mp4", .extra = &.{ "--ffmpeg-fallback", "png-seq" } },
+        .{ .name = "a.webm", .extra = &.{} },
+        .{ .name = "a.mkv", .extra = &.{ "--ffmpeg-fallback", "png-seq" } },
+    }) |case| {
+        const out = try std.fmt.allocPrint(gpa, "{s}/ro/{s}", .{ d, case.name });
+        defer gpa.free(out);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "p3", "export", vtk_path, "-o", out });
+        try argv.appendSlice(gpa, &common);
+        try argv.appendSlice(gpa, case.extra);
+        const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
+        errdefer std.debug.print("{s} {d}: exit {d}: {s}\n", .{ case.name, case.extra.len, rc, err_aw.written() });
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try expectSentenceWithName(err_aw.written(), "error: export failed: 保存先に書き込む権限がありません: ", out, &permission_error_names, "）\n");
+        try std.testing.expectEqualStrings("", out_aw.written());
+        try std.testing.expect(!testPathExists(io, out));
+        const frames = try video_exporter.resolveSequenceDirAlloc(gpa, out);
+        defer gpa.free(frames);
+        try std.testing.expect(!testPathExists(io, frames));
+        try std.testing.expect(!testPathExists(io, mark));
+        out_aw.clearRetainingCapacity();
+        err_aw.clearRetainingCapacity();
+    }
+
+    // The fake does leave its mark when the folder is writable.
+    {
+        const out = try std.fmt.allocPrint(gpa, "{s}/ok.mp4", .{d});
+        defer gpa.free(out);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "p3", "export", vtk_path, "-o", out });
+        try argv.appendSlice(gpa, &common);
+        const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
+        if (rc != 0) std.debug.print("ok.mp4: exit {d}: {s}\n", .{ rc, err_aw.written() });
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        try std.testing.expect(testPathExists(io, out));
+        try std.testing.expect(testPathExists(io, mark));
+    }
+}
+
 test "SC-009-8 (CLI): --svg-mode vector over the limit warns once on stderr and keeps the vector SVG" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3519,8 +3630,9 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
     defer out_aw.deinit();
     var err_aw: std.Io.Writer.Allocating = .init(gpa);
     defer err_aw.deinit();
-    // A missing ffmpeg sends a video to `<name>_frames` quickly.
-    const common = [_][]const u8{ "--width", "64", "--height", "64", "--software", "--ffmpeg", "p3-no-such-ffmpeg-binary-for-test" };
+    // A missing ffmpeg sends a video to `<name>_frames` quickly with
+    // `--ffmpeg-fallback png-seq` (012 FR-005a); the flag does nothing for other formats.
+    const common = [_][]const u8{ "--width", "64", "--height", "64", "--software", "--ffmpeg", "p3-no-such-ffmpeg-binary-for-test", "--ffmpeg-fallback", "png-seq" };
 
     const Case = struct {
         /// Name under the temp folder; a trailing `/` stays.
@@ -3597,6 +3709,98 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
         const bytes = try tmp.dir.readFileAlloc(io, "fmt.xyz", gpa, .limited(4 * 1024 * 1024));
         defer gpa.free(bytes);
         try std.testing.expectEqualSlices(u8, "\x89PNG\r\n\x1a\n", bytes[0..8]);
+    }
+
+    // 012 FR-005a: without `--ffmpeg-fallback` (or with `fail`), a video that
+    // ffmpeg cannot write fails with the three lines of `contracts/cli-and-mcp.md`
+    // 1.1 and writes neither the video nor `<name>_frames`.
+    for ([_][]const []const u8{ &.{}, &.{ "--ffmpeg-fallback", "fail" }, &.{ "--ffmpeg-fallback", "FAIL" } }) |extra| {
+        const out = try std.fmt.allocPrint(gpa, "{s}/nofb.mp4", .{d});
+        defer gpa.free(out);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "p3", "export", ten, "-o", out });
+        try argv.appendSlice(gpa, extra);
+        try argv.appendSlice(gpa, common[0 .. common.len - 2]);
+        try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
+        const want = try std.fmt.allocPrint(gpa,
+            \\error: export failed: ffmpeg not found
+            \\tried ffmpeg: option p3-no-such-ffmpeg-binary-for-test
+            \\hint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}/nofb_frames) instead
+            \\
+        , .{d});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, err_aw.written());
+        try std.testing.expectEqualStrings("", out_aw.written());
+        try std.testing.expect(!testPathExists(io, out));
+        const frames = try std.fmt.allocPrint(gpa, "{s}/nofb_frames", .{d});
+        defer gpa.free(frames);
+        try std.testing.expect(!testPathExists(io, frames));
+        out_aw.clearRetainingCapacity();
+        err_aw.clearRetainingCapacity();
+    }
+    // The other two reasons, with a fake ffmpeg (a `/bin/sh` script): one that
+    // lists no libx265 (`--codec h265`), and one that exits 1 while encoding. The
+    // video it started is removed, and the reason wins over the write failure
+    // recorded for it.
+    if (builtin.os.tag == .linux) {
+        const fake_ok = try std.fmt.allocPrint(gpa, "{s}/ffmpeg-no-x265", .{d});
+        defer gpa.free(fake_ok);
+        try video_exporter.writeFakeFfmpeg(io, fake_ok, "cat > \"$out\"");
+        const fake_fail = try std.fmt.allocPrint(gpa, "{s}/ffmpeg-fails", .{d});
+        defer gpa.free(fake_fail);
+        try video_exporter.writeFakeFfmpeg(io, fake_fail, ": > \"$out\"\nhead -c 100000 > /dev/null\nexit 1");
+        const FakeCase = struct { ffmpeg: []const u8, extra: []const []const u8, reason: []const u8 };
+        for ([_]FakeCase{
+            .{ .ffmpeg = fake_ok, .extra = &.{ "--codec", "h265" }, .reason = "ffmpeg has no encoder for h265" },
+            .{ .ffmpeg = fake_fail, .extra = &.{}, .reason = "ffmpeg failed while encoding" },
+        }) |case| {
+            const out = try std.fmt.allocPrint(gpa, "{s}/nofb2.mp4", .{d});
+            defer gpa.free(out);
+            var argv: std.ArrayList([]const u8) = .empty;
+            defer argv.deinit(gpa);
+            try argv.appendSlice(gpa, &.{ "p3", "export", ten, "-o", out, "--width", "64", "--height", "64", "--software", "--ffmpeg", case.ffmpeg });
+            try argv.appendSlice(gpa, case.extra);
+            try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
+            const want = try std.fmt.allocPrint(gpa, "error: export failed: {s}\ntried ffmpeg: option {s}\nhint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}/nofb2_frames) instead\n", .{ case.reason, case.ffmpeg, d });
+            defer gpa.free(want);
+            // `--codec h265` adds the `EXP-016` warning line first.
+            if (!std.mem.endsWith(u8, err_aw.written(), want)) {
+                std.debug.print("{s}: got:\n{s}\nwant (end):\n{s}\n", .{ case.reason, err_aw.written(), want });
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(@as(usize, if (case.extra.len > 0) 4 else 3), std.mem.count(u8, err_aw.written(), "\n"));
+            try std.testing.expectEqualStrings("", out_aw.written());
+            try std.testing.expect(!testPathExists(io, out));
+            const frames = try std.fmt.allocPrint(gpa, "{s}/nofb2_frames", .{d});
+            defer gpa.free(frames);
+            try std.testing.expect(!testPathExists(io, frames));
+            out_aw.clearRetainingCapacity();
+            err_aw.clearRetainingCapacity();
+        }
+    }
+    // The usage names the flag once, on the `export` line with `--ffmpeg <path>`.
+    {
+        var usage_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer usage_aw.deinit();
+        try printUsage(&usage_aw.writer);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, usage_aw.written(), "[--ffmpeg <path>]" ++ sc012_usage_ffmpeg_fallback ++ "\n"));
+    }
+    // An unknown `--ffmpeg-fallback` value is an argument error (exit 2), even
+    // for a format that is not a video; `png_sequence` is the MCP spelling only.
+    for ([_][]const u8{ "nofb.mp4", "nofb.gif" }) |name| {
+        for ([_][]const u8{ "png_sequence", "maybe", "" }) |value| {
+            const out = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ d, name });
+            defer gpa.free(out);
+            const argv = [_][]const u8{ "p3", "export", ten, "-o", out, "--software", "--ffmpeg-fallback", value };
+            try std.testing.expectEqual(@as(u8, 2), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
+            const want = try std.fmt.allocPrint(gpa, "error: invalid --ffmpeg-fallback '{s}' (expected fail or png-seq)\n", .{value});
+            defer gpa.free(want);
+            try std.testing.expectEqualStrings(want, err_aw.written());
+            try std.testing.expect(!testPathExists(io, out));
+            out_aw.clearRetainingCapacity();
+            err_aw.clearRetainingCapacity();
+        }
     }
 
     // SC-009-11: an unknown extension, or no extension on a path that is not a
@@ -3755,11 +3959,23 @@ const sc011_3_export_png: u64 = 0x23cbd51da403c386;
 /// The usage line 011 adds after the display flags of `view` and `export`.
 const sc011_3_usage_line = "           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]\n";
 
-/// Drops the usage line 011 adds, writes `<tmp>` for `tmp_dir`, and masks the
+/// The flag 012 adds to the `export` usage (`contracts/cli-and-mcp.md` 1);
+/// `sc011_3NormalizeAlloc` drops it as well, so the 010 constants still hold.
+const sc012_usage_ffmpeg_fallback = " [--ffmpeg-fallback <fail|png-seq>]";
+
+/// The `--preset` choice 012 adds to the `export` usage (`contracts/cli-and-mcp.md`
+/// 2); `sc011_3NormalizeAlloc` writes the 010 form back.
+const sc012_usage_preset_fit = "[--preset <isometric|front|top|side|fit>]";
+const sc010_usage_preset = "[--preset <isometric|front|top|side>]";
+
+/// Drops the usage line 011 adds and the flag 012 adds, writes the `--preset`
+/// choices back to the 010 form, writes `<tmp>` for `tmp_dir`, and masks the
 /// values of `device:` and `elapsed_ms:` (the label stays, so the lines and
 /// their order are still compared).
 fn sc011_3NormalizeAlloc(arena: std.mem.Allocator, text: []const u8, tmp_dir: []const u8) ![]u8 {
-    const no_usage = try std.mem.replaceOwned(u8, arena, text, sc011_3_usage_line, "");
+    const no_fit = try std.mem.replaceOwned(u8, arena, text, sc012_usage_preset_fit, sc010_usage_preset);
+    const no_012 = try std.mem.replaceOwned(u8, arena, no_fit, sc012_usage_ffmpeg_fallback, "");
+    const no_usage = try std.mem.replaceOwned(u8, arena, no_012, sc011_3_usage_line, "");
     const no_tmp = try std.mem.replaceOwned(u8, arena, no_usage, tmp_dir, "<tmp>");
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, no_tmp, '\n');
@@ -4284,6 +4500,121 @@ test "T052 (green in T054a): p3 view --headless at 720x1280 with yaw 0 and pitch
     const vtk_path = try std.fmt.allocPrint(arena, "{s}/wide.vtk", .{tmp_dir});
     const out = try std.fmt.allocPrint(arena, "{s}/view.ppm", .{tmp_dir});
     try t052RunEdge(io, gpa, arena, tmp, "p3 view --headless", &.{ "p3", "view", vtk_path, "--headless", "--software", "--width", "720", "--height", "1280", "--yaw", "0", "--pitch", "0", "--out", out }, "view.ppm");
+}
+
+/// Runs one MCP tool call on `server` and returns its `result` object (T036).
+fn t036McpCall(server: *mcp_server.McpServer, arena: std.mem.Allocator, id: u32, name: []const u8, args_json: []const u8) !std.json.ObjectMap {
+    const line = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ id, name, args_json });
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try server.handleLine(line, &aw.writer);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, aw.written(), .{});
+    const result = root.object.get("result").?.object;
+    if (result.get("isError")) |v| if (v == .bool and v.bool) {
+        std.debug.print("T036 {s}: {s}\n", .{ name, aw.written() });
+        return error.TestUnexpectedResult;
+    };
+    return result;
+}
+
+test "T036: --preset fit frames like MCP p3_set_camera preset fit and draws the same pixels (FR-016, SC-001a)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `fit` is its own preset now, not `isometric` (any case, like the others).
+    try std.testing.expectEqual(camera.CameraPreset.fit, try parsePreset("fit"));
+    try std.testing.expectEqual(camera.CameraPreset.fit, try parsePreset("FIT"));
+    try std.testing.expectEqual(camera.CameraPreset.isometric, try parsePreset("isometric"));
+    var usage_aw: std.Io.Writer.Allocating = .init(arena);
+    try printUsage(&usage_aw.writer);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, usage_aw.written(), sc012_usage_preset_fit));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wide.vtk", .data = try t052WidePlateVtk(arena) });
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const vtk_path = try std.fmt.allocPrint(arena, "{s}/wide.vtk", .{tmp_dir});
+
+    var server = mcp_server.McpServer.init(io, gpa, gen_interface_ttf, true);
+    defer server.deinit();
+    var vtk_json: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(vtk_path, .{}, &vtk_json.writer);
+    _ = try t036McpCall(&server, arena, 1, "p3_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_json.written()}));
+
+    const Case = struct { w: u32, h: u32, yaw: ?f32, pitch: ?f32 };
+    // The first case keeps the orientation after loading (the default one).
+    const cases = [_]Case{
+        .{ .w = 640, .h = 360, .yaw = null, .pitch = null },
+        .{ .w = 640, .h = 360, .yaw = 30.0, .pitch = 10.0 },
+        .{ .w = 360, .h = 640, .yaw = -50.0, .pitch = 25.0 },
+    };
+    var mismatch = false;
+    for (cases, 0..) |c, n| {
+        const id: u32 = @intCast(10 + 10 * n);
+        const size = [_][]const u8{ "--width", try std.fmt.allocPrint(arena, "{d}", .{c.w}), "--height", try std.fmt.allocPrint(arena, "{d}", .{c.h}) };
+        var angles: std.ArrayList([]const u8) = .empty;
+        var mcp_angles: []const u8 = "";
+        if (c.yaw) |y| {
+            try angles.appendSlice(arena, &.{ "--yaw", try std.fmt.allocPrint(arena, "{d}", .{y}), "--pitch", try std.fmt.allocPrint(arena, "{d}", .{c.pitch.?}) });
+            mcp_angles = try std.fmt.allocPrint(arena, ",\"yaw_deg\":{d},\"pitch_deg\":{d}", .{ y, c.pitch.? });
+        }
+
+        // MCP: `p3_set_camera {preset: "fit"}`, then draw.
+        _ = try t036McpCall(&server, arena, id, "p3_set_camera", try std.fmt.allocPrint(arena, "{{\"preset\":\"fit\"{s}}}", .{mcp_angles}));
+        const mcp_sub = try std.fmt.allocPrint(arena, "mcp{d}.ppm", .{n});
+        var mcp_out: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(try std.fmt.allocPrint(arena, "{s}/{s}", .{ tmp_dir, mcp_sub }), .{}, &mcp_out.writer);
+        _ = try t036McpCall(&server, arena, id + 1, "p3_export_media", try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":{d},\"height\":{d},\"mode\":\"snapshot\",\"show_hud\":false}}", .{ mcp_out.written(), c.w, c.h }));
+
+        // CLI: `--preset fit`, and `--preset isometric` (what `fit` meant before 012).
+        var ppm: [2][]const u8 = undefined;
+        for ([_][]const u8{ "fit", "isometric" }, 0..) |preset, k| {
+            const sub = try std.fmt.allocPrint(arena, "cli{d}_{s}.ppm", .{ n, preset });
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(arena, &.{ "p3", "export", vtk_path, "-o", try std.fmt.allocPrint(arena, "{s}/{s}", .{ tmp_dir, sub }), "--software", "--no-hud", "--preset", preset });
+            try argv.appendSlice(arena, &size);
+            try argv.appendSlice(arena, angles.items);
+            var out_aw: std.Io.Writer.Allocating = .init(arena);
+            var err_aw: std.Io.Writer.Allocating = .init(arena);
+            const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
+            if (rc != 0) std.debug.print("T036 p3 export --preset {s}: {s}\n", .{ preset, err_aw.written() });
+            try std.testing.expectEqual(@as(u8, 0), rc);
+            ppm[k] = try tmp.dir.readFileAlloc(io, sub, arena, .limited(64 * 1024 * 1024));
+        }
+        const mcp_ppm = try tmp.dir.readFileAlloc(io, mcp_sub, arena, .limited(64 * 1024 * 1024));
+
+        // The camera: what the CLI export starts from with `--preset fit`, and the
+        // MCP camera after `preset: "fit"` as MCP draws it (`server.cam` with the
+        // distance multiplied by `fitScale`, like `drawCamera`; 1 at a landscape size).
+        const cli_cfg: video_exporter.ExportConfig = .{ .width = c.w, .height = c.h, .preset = .fit, .yaw_deg = c.yaw, .pitch_deg = c.pitch };
+        const aspect = @as(f32, @floatFromInt(c.w)) / @as(f32, @floatFromInt(c.h));
+        const cli_cam = video_exporter.exportBaseCamera(cli_cfg, server.mesh_bbox, aspect, null);
+        var mcp_cam = server.cam;
+        const k = camera.fitScale(aspect, mcp_cam.fov_y_rad);
+        if (k != 1.0) mcp_cam.distance = std.math.clamp(mcp_cam.distance * k, mcp_cam.min_dist, mcp_cam.max_dist);
+        mcp_cam.clampState();
+        for (0..3) |a| try std.testing.expectApproxEqAbs(mcp_cam.target[a], cli_cam.target[a], 1e-6);
+        try std.testing.expectApproxEqRel(mcp_cam.distance, cli_cam.distance, 1e-6);
+        try std.testing.expectApproxEqAbs(mcp_cam.yaw_rad, cli_cam.yaw_rad, 1e-6);
+        try std.testing.expectApproxEqAbs(mcp_cam.pitch_rad, cli_cam.pitch_rad, 1e-6);
+
+        // The pixels: CLI `fit` against MCP `fit` (SC-001a) and against the
+        // CLI `isometric` (the old CLI `fit`).
+        var diff_mcp: usize = 0;
+        var diff_iso: usize = 0;
+        if (ppm[0].len != mcp_ppm.len or ppm[0].len != ppm[1].len) return error.TestUnexpectedResult;
+        for (ppm[0], mcp_ppm, ppm[1]) |a, b, i| {
+            diff_mcp += @intFromBool(a != b);
+            diff_iso += @intFromBool(a != i);
+        }
+        std.debug.print("T036 {d}x{d} yaw {?d} pitch {?d}: camera target {any} distance {d} yaw {d} pitch {d}; bytes differing from MCP fit {d}, from CLI isometric {d} (of {d})\n", .{ c.w, c.h, c.yaw, c.pitch, cli_cam.target, cli_cam.distance, cli_cam.yaw_rad, cli_cam.pitch_rad, diff_mcp, diff_iso, ppm[0].len });
+        if (diff_mcp != 0 or diff_iso != 0) mismatch = true;
+    }
+    try std.testing.expect(!mismatch);
+    try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 }
 
 test "pin (refactor step 6): setProcessEnviron stores the given map" {

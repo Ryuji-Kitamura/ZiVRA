@@ -1028,6 +1028,52 @@ fn skipLookupTable(reader: *Reader, format: Format, lut_size: u64) ParseError!vo
     }
 }
 
+/// The dataset-level `FIELD` time read from the head of a legacy VTK file
+/// only (`013` FR-034): the `FIELD` block must come before the mesh (only
+/// `DIMENSIONS` / `ORIGIN` / `SPACING` may come first); the mesh is not
+/// parsed. `null` when the head has no time, the block comes later, or `data`
+/// (possibly a cut prefix) ends before the value. The name is an entry of
+/// `time_array_names`, as `LegacyParseResult.time_variable_name`.
+pub fn peekVtkLegacyTime(gpa: std.mem.Allocator, data: []const u8) ParseError!?struct { value: f64, name: []const u8 } {
+    var reader = Reader{ .data = data };
+    const line1 = reader.nextLine() orelse return null;
+    if (!std.mem.startsWith(u8, line1, "# vtk DataFile Version")) return error.InvalidHeader;
+    _ = reader.nextLine() orelse return null;
+    const fmt_line = std.mem.trim(u8, reader.nextLine() orelse return null, " \t\r");
+    const format: Format = if (std.ascii.eqlIgnoreCase(fmt_line, "ASCII"))
+        .ascii
+    else if (std.ascii.eqlIgnoreCase(fmt_line, "BINARY"))
+        .binary
+    else
+        return error.UnsupportedFormat;
+    const dataset_line = reader.nextNonEmptyLine() orelse return null;
+    if (!std.ascii.startsWithIgnoreCase(dataset_line, "DATASET")) return error.InvalidHeader;
+
+    while (reader.nextNonEmptyLine()) |line| {
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const kw = toks.next() orelse continue;
+        if (std.ascii.eqlIgnoreCase(kw, "DIMENSIONS") or std.ascii.eqlIgnoreCase(kw, "ORIGIN") or
+            std.ascii.eqlIgnoreCase(kw, "SPACING") or std.ascii.eqlIgnoreCase(kw, "ASPECT_RATIO")) continue;
+        if (!std.ascii.eqlIgnoreCase(kw, "FIELD")) return null;
+        _ = toks.next() orelse return null; // field name
+        const num_arrays = parseCount64(toks.next() orelse return null) catch return null;
+        if (num_arrays > 1024) return error.InvalidCount;
+        // Dataset level: nothing is added to the mesh.
+        var mesh: soa.SoaMesh = .empty;
+        defer mesh.deinit(gpa);
+        var time: TimeInfo = .{};
+        parseFieldArrays(gpa, &reader, format, num_arrays, .none, 0, &mesh, &time) catch |err| switch (err) {
+            error.TruncatedFile => if (time.value == null) return null,
+            else => return err,
+        };
+        const value = time.value orelse return null;
+        // At the end of a cut prefix the last number may be cut too.
+        if (reader.pos >= data.len) return null;
+        return .{ .value = value, .name = time.name.? };
+    }
+    return null;
+}
+
 /// Parses the `<name> <numComponents> <numTuples> <dataType>` arrays of a `FIELD` block.
 ///
 /// - Dataset level (`domain == .none`): the first finite value of the first array named
@@ -2163,4 +2209,46 @@ fn fuzzVtkLegacyWithHeader(_: void, smith: *std.testing.Smith) !void {
 
 test "fuzz vtk legacy parser with valid headers for every dataset type" {
     try std.testing.fuzz({}, fuzzVtkLegacyWithHeader, .{});
+}
+
+test "013 FR-034: peekVtkLegacyTime reads a FIELD time before the mesh (ascii and binary) as the whole parse does, without parsing the mesh" {
+    const gpa = std.testing.allocator;
+    const hdr = "# vtk DataFile Version 3.0\nt\n";
+    const ascii = hdr ++ "ASCII\nDATASET POLYDATA\nFIELD FieldData 2\nCYCLE 1 1 int\n7\nTIME 1 1 double\n0.25\nPOINTS 1 float\n0 0 0\n";
+    const head = (try peekVtkLegacyTime(gpa, ascii)) orelse return error.TestNoHeadTime;
+    var whole = try parseVtkLegacyDetailed(gpa, ascii);
+    defer whole.deinit(gpa);
+    try std.testing.expectEqual(whole.time_value.?, head.value);
+    try std.testing.expectEqualStrings(whole.time_variable_name.?, head.name);
+
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(gpa);
+    try bin.appendSlice(gpa, hdr ++ "BINARY\nDATASET POLYDATA\nFIELD FieldData 1\nTimeValue 1 1 double\n");
+    try appendBigF64(&bin, gpa, 1.5);
+    try bin.appendSlice(gpa, "\nPOINTS 1 float\n");
+    for (0..3) |_| try appendBigF32(&bin, gpa, 0.0);
+    try bin.appendSlice(gpa, "\n");
+    const bhead = (try peekVtkLegacyTime(gpa, bin.items)) orelse return error.TestNoHeadTime;
+    try std.testing.expectEqual(@as(f64, 1.5), bhead.value);
+    try std.testing.expectEqualStrings("TimeValue", bhead.name);
+
+    // A broken mesh after the head: the whole parse fails, the head reads the time.
+    const broken = hdr ++ "ASCII\nDATASET POLYDATA\nFIELD FieldData 1\nTIME 1 1 double\n0.25\nPOINTS 2 float\n0 0 0\n";
+    try std.testing.expect(std.meta.isError(parseVtkLegacyDetailed(gpa, broken)));
+    try std.testing.expectEqual(@as(f64, 0.25), (try peekVtkLegacyTime(gpa, broken)).?.value);
+}
+
+test "013 FR-034: peekVtkLegacyTime is unknown (null) for a FIELD after the mesh, no FIELD, or a head cut before the value" {
+    const gpa = std.testing.allocator;
+    const hdr = "# vtk DataFile Version 3.0\nt\nASCII\nDATASET POLYDATA\n";
+    const after = hdr ++ "POINTS 1 float\n0 0 0\nFIELD FieldData 1\nTIME 1 1 double\n0.25\n";
+    var whole = try parseVtkLegacyDetailed(gpa, after);
+    defer whole.deinit(gpa);
+    try std.testing.expectEqual(@as(?f64, 0.25), whole.time_value);
+    try std.testing.expect((try peekVtkLegacyTime(gpa, after)) == null);
+    try std.testing.expect((try peekVtkLegacyTime(gpa, hdr ++ "POINTS 1 float\n0 0 0\n")) == null);
+    const before = hdr ++ "FIELD FieldData 1\nTIME 1 1 double\n0.25\n";
+    try std.testing.expect((try peekVtkLegacyTime(gpa, before[0 .. before.len - 6])) == null);
+    // Cut in the middle of the number: not 0.2.
+    try std.testing.expect((try peekVtkLegacyTime(gpa, before[0 .. before.len - 3])) == null);
 }

@@ -24,6 +24,7 @@ pub const pvd_parser = @import("parse").pvd_parser;
 pub const plane_slice = @import("mesh").plane_slice;
 pub const job_queue = @import("sync").job_queue;
 pub const playback_controller = @import("mesh").playback_controller;
+pub const reload = @import("mesh").reload;
 pub const camera = @import("render").camera;
 pub const scene_guides = @import("render").scene_guides;
 pub const vk_context = @import("render").vk_context;

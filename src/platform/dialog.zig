@@ -297,6 +297,112 @@ fn openFileFailureResult(ext_err: u32) ?Result {
     };
 }
 
+/// COM declarations for the Explorer style folder dialog (`IFileOpenDialog`
+/// with `FOS_PICKFOLDERS`, FR-006). Types and constants only (no extern
+/// functions), so the vtable layout tests run on every OS. The vtable order
+/// follows `shobjidl_core.h`; a wrong order only shows up on real Windows,
+/// so the tests pin the entry counts and the GUID values.
+const win32_com = struct {
+    const HRESULT = i32;
+
+    const GUID = extern struct {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [8]u8,
+    };
+
+    /// {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    const CLSID_FileOpenDialog: GUID = .{
+        .data1 = 0xDC1C5A9C,
+        .data2 = 0xE88A,
+        .data3 = 0x4DDE,
+        .data4 = .{ 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7 },
+    };
+    /// {D57C7288-D4AD-4768-BE02-9D969532D960}
+    const IID_IFileOpenDialog: GUID = .{
+        .data1 = 0xD57C7288,
+        .data2 = 0xD4AD,
+        .data3 = 0x4768,
+        .data4 = .{ 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60 },
+    };
+    /// {43826D1E-E718-42EE-BC55-A1E261C37BFE}
+    const IID_IShellItem: GUID = .{
+        .data1 = 0x43826D1E,
+        .data2 = 0xE718,
+        .data3 = 0x42EE,
+        .data4 = .{ 0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE },
+    };
+
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const FOS_PICKFOLDERS: u32 = 0x20;
+    const FOS_FORCEFILESYSTEM: u32 = 0x40;
+    const FOS_PATHMUSTEXIST: u32 = 0x800;
+    const SIGDN_FILESYSPATH: u32 = 0x80058000;
+    /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`: `Show` closed without a choice.
+    const HRESULT_CANCELLED: HRESULT = @bitCast(@as(u32, 0x800704C7));
+
+    /// Vtable entry this code never calls; kept so the later entries line up.
+    const Unused = ?*const anyopaque;
+
+    const IShellItem = extern struct {
+        vtbl: *const Vtbl,
+
+        const Vtbl = extern struct {
+            // IUnknown
+            QueryInterface: Unused,
+            AddRef: Unused,
+            Release: *const fn (self: *IShellItem) callconv(.c) u32,
+            // IShellItem
+            BindToHandler: Unused,
+            GetParent: Unused,
+            GetDisplayName: *const fn (self: *IShellItem, sigdn: u32, name: *?[*:0]u16) callconv(.c) HRESULT,
+            GetAttributes: Unused,
+            Compare: Unused,
+        };
+    };
+
+    const IFileOpenDialog = extern struct {
+        vtbl: *const Vtbl,
+
+        const Vtbl = extern struct {
+            // IUnknown
+            QueryInterface: Unused,
+            AddRef: Unused,
+            Release: *const fn (self: *IFileOpenDialog) callconv(.c) u32,
+            // IModalWindow
+            Show: *const fn (self: *IFileOpenDialog, owner: ?*anyopaque) callconv(.c) HRESULT,
+            // IFileDialog
+            SetFileTypes: Unused,
+            SetFileTypeIndex: Unused,
+            GetFileTypeIndex: Unused,
+            Advise: Unused,
+            Unadvise: Unused,
+            SetOptions: *const fn (self: *IFileOpenDialog, fos: u32) callconv(.c) HRESULT,
+            GetOptions: *const fn (self: *IFileOpenDialog, fos: *u32) callconv(.c) HRESULT,
+            SetDefaultFolder: Unused,
+            SetFolder: *const fn (self: *IFileOpenDialog, item: *IShellItem) callconv(.c) HRESULT,
+            GetFolder: Unused,
+            GetCurrentSelection: Unused,
+            SetFileName: Unused,
+            GetFileName: Unused,
+            SetTitle: *const fn (self: *IFileOpenDialog, title: [*:0]const u16) callconv(.c) HRESULT,
+            SetOkButtonLabel: Unused,
+            SetFileNameLabel: Unused,
+            GetResult: *const fn (self: *IFileOpenDialog, item: *?*IShellItem) callconv(.c) HRESULT,
+            AddPlace: Unused,
+            SetDefaultExtension: Unused,
+            Close: Unused,
+            SetClientGuid: Unused,
+            ClearClientData: Unused,
+            SetFilter: Unused,
+            // IFileOpenDialog
+            GetResults: Unused,
+            GetSelectedItems: Unused,
+        };
+    };
+};
+
 /// Only referenced behind `native_os == .windows`, so nothing here is analyzed
 /// (or linked) for the other targets.
 const win32_dialog = struct {
@@ -365,6 +471,19 @@ const win32_dialog = struct {
     const PFN_CoInitializeEx = *const fn (reserved: ?*anyopaque, coinit: u32) callconv(.c) HRESULT;
     const PFN_CoUninitialize = *const fn () callconv(.c) void;
     const PFN_SendMessageW = *const fn (hwnd: ?*anyopaque, msg: u32, wparam: usize, lparam: isize) callconv(.c) isize;
+    const PFN_CoCreateInstance = *const fn (
+        clsid: *const win32_com.GUID,
+        outer: ?*anyopaque,
+        cls_context: u32,
+        iid: *const win32_com.GUID,
+        out: *?*anyopaque,
+    ) callconv(.c) HRESULT;
+    const PFN_SHCreateItemFromParsingName = *const fn (
+        path: [*:0]const u16,
+        bind_ctx: ?*anyopaque,
+        iid: *const win32_com.GUID,
+        out: *?*anyopaque,
+    ) callconv(.c) HRESULT;
 
     extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.c) ?*anyopaque;
     extern "kernel32" fn GetProcAddress(module: ?*anyopaque, name: [*:0]const u8) callconv(.c) ?*anyopaque;
@@ -469,16 +588,103 @@ const win32_dialog = struct {
         return 0;
     }
 
+    /// Folder dialog order: Explorer style `IFileOpenDialog` (FR-006), then
+    /// the tree style `SHBrowseForFolderW` when the former cannot be shown
+    /// (FR-007). `null` = neither could run; `show` then tries PowerShell.
     fn chooseFolder(gpa: std.mem.Allocator, req: Request) error{OutOfMemory}!?Result {
         const shell = Lib.open("shell32.dll") orelse return null;
         defer shell.close();
-        const browse = shell.lookup(PFN_SHBrowseForFolderW, "SHBrowseForFolderW") orelse return null;
-        const get_path = shell.lookup(PFN_SHGetPathFromIDListW, "SHGetPathFromIDListW") orelse return null;
         const ole = Lib.open("ole32.dll") orelse return null;
         defer ole.close();
         const task_mem_free = ole.lookup(PFN_CoTaskMemFree, "CoTaskMemFree") orelse return null;
         const uninit = comInit(ole);
         defer if (uninit) |f| f();
+
+        // `IFileDialog` needs an STA thread, so only try it when `comInit`
+        // set one up here.
+        if (uninit != null) {
+            if (try pickFolderExplorer(gpa, req, shell, ole, task_mem_free)) |result| return result;
+        }
+        return browseFolderTree(gpa, req, shell, task_mem_free);
+    }
+
+    /// Shows `IFileOpenDialog` in folder mode. Returns `null` when anything
+    /// before or in `Show` fails (other than the user cancelling), so the
+    /// caller falls back to the tree style dialog. Every COM object obtained
+    /// here is released before returning.
+    fn pickFolderExplorer(
+        gpa: std.mem.Allocator,
+        req: Request,
+        shell: Lib,
+        ole: Lib,
+        task_mem_free: PFN_CoTaskMemFree,
+    ) error{OutOfMemory}!?Result {
+        const com = win32_com;
+        const create_instance = ole.lookup(PFN_CoCreateInstance, "CoCreateInstance") orelse return null;
+
+        var dialog_raw: ?*anyopaque = null;
+        if (create_instance(
+            &com.CLSID_FileOpenDialog,
+            null,
+            com.CLSCTX_INPROC_SERVER,
+            &com.IID_IFileOpenDialog,
+            &dialog_raw,
+        ) < 0) return null;
+        const dialog: *com.IFileOpenDialog = @ptrCast(@alignCast(dialog_raw orelse return null));
+        defer _ = dialog.vtbl.Release(dialog);
+
+        var options: u32 = 0;
+        if (dialog.vtbl.GetOptions(dialog, &options) < 0) return null;
+        options |= com.FOS_PICKFOLDERS | com.FOS_FORCEFILESYSTEM | com.FOS_PATHMUSTEXIST;
+        if (dialog.vtbl.SetOptions(dialog, options) < 0) return null;
+
+        // The title and the start folder are optional: the dialog still
+        // works when either cannot be set.
+        const title16 = try utf8ToUtf16AllocZ(gpa, req.title);
+        defer gpa.free(title16);
+        _ = dialog.vtbl.SetTitle(dialog, title16.ptr);
+        if (req.start_dir) |dir| start: {
+            const create_item = shell.lookup(PFN_SHCreateItemFromParsingName, "SHCreateItemFromParsingName") orelse break :start;
+            const dir16 = try utf8ToUtf16AllocZ(gpa, dir);
+            defer gpa.free(dir16);
+            var item_raw: ?*anyopaque = null;
+            if (create_item(dir16.ptr, null, &com.IID_IShellItem, &item_raw) < 0) break :start;
+            const item: *com.IShellItem = @ptrCast(@alignCast(item_raw orelse break :start));
+            defer _ = item.vtbl.Release(item);
+            _ = dialog.vtbl.SetFolder(dialog, item);
+        }
+
+        // Owner window: none, the same as the other dialogs in this file.
+        const shown = dialog.vtbl.Show(dialog, null);
+        if (shown == com.HRESULT_CANCELLED) return .cancelled;
+        if (shown < 0) return null;
+
+        // From here the user has chosen: a failure reads as a cancel (the
+        // same as the tree style dialog), not as a reason for a second dialog.
+        var result_item: ?*com.IShellItem = null;
+        if (dialog.vtbl.GetResult(dialog, &result_item) < 0) return .cancelled;
+        const item = result_item orelse return .cancelled;
+        defer _ = item.vtbl.Release(item);
+
+        var name: ?[*:0]u16 = null;
+        if (item.vtbl.GetDisplayName(item, com.SIGDN_FILESYSPATH, &name) < 0) return .cancelled;
+        const name16 = name orelse return .cancelled;
+        defer task_mem_free(@ptrCast(name16));
+        const name_slice = std.mem.span(name16);
+        if (name_slice.len == 0) return .cancelled;
+        const path = try utf16ToUtf8Alloc(gpa, name_slice);
+        return try singleSelection(gpa, path);
+    }
+
+    /// Tree style "Browse For Folder" dialog (the pre-012 folder dialog).
+    fn browseFolderTree(
+        gpa: std.mem.Allocator,
+        req: Request,
+        shell: Lib,
+        task_mem_free: PFN_CoTaskMemFree,
+    ) error{OutOfMemory}!?Result {
+        const browse = shell.lookup(PFN_SHBrowseForFolderW, "SHBrowseForFolderW") orelse return null;
+        const get_path = shell.lookup(PFN_SHGetPathFromIDListW, "SHGetPathFromIDListW") orelse return null;
         // Only needed to preselect `start_dir`; the dialog works without it.
         const user32 = Lib.open("user32.dll");
         defer if (user32) |lib| lib.close();
@@ -769,4 +975,41 @@ test "openFileFailureResult maps CommDlgExtendedError codes (FR-009)" {
     var r: Result = .too_many;
     r.deinit(std.testing.allocator);
     try std.testing.expectEqual(std.meta.Tag(Result).cancelled, std.meta.activeTag(r));
+}
+
+fn expectGuid(comptime expected: []const u8, guid: win32_com.GUID) !void {
+    var buf: [38]u8 = undefined;
+    const d = guid.data4;
+    const text = try std.fmt.bufPrint(
+        &buf,
+        "{{{X:0>8}-{X:0>4}-{X:0>4}-{X:0>2}{X:0>2}-{X:0>2}{X:0>2}{X:0>2}{X:0>2}{X:0>2}{X:0>2}}}",
+        .{ guid.data1, guid.data2, guid.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] },
+    );
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "IFileOpenDialog / IShellItem vtables and GUIDs match shobjidl_core.h (FR-006)" {
+    const dialog_vtbl = win32_com.IFileOpenDialog.Vtbl;
+    const item_vtbl = win32_com.IShellItem.Vtbl;
+    try std.testing.expectEqual(29, @typeInfo(dialog_vtbl).@"struct".field_names.len);
+    try std.testing.expectEqual(29 * @sizeOf(usize), @sizeOf(dialog_vtbl));
+    try std.testing.expectEqual(8, @typeInfo(item_vtbl).@"struct".field_names.len);
+    try std.testing.expectEqual(8 * @sizeOf(usize), @sizeOf(item_vtbl));
+    // Slots this file calls, counted from the start of the vtable.
+    try std.testing.expectEqual(2 * @sizeOf(usize), @offsetOf(dialog_vtbl, "Release"));
+    try std.testing.expectEqual(3 * @sizeOf(usize), @offsetOf(dialog_vtbl, "Show"));
+    try std.testing.expectEqual(9 * @sizeOf(usize), @offsetOf(dialog_vtbl, "SetOptions"));
+    try std.testing.expectEqual(10 * @sizeOf(usize), @offsetOf(dialog_vtbl, "GetOptions"));
+    try std.testing.expectEqual(12 * @sizeOf(usize), @offsetOf(dialog_vtbl, "SetFolder"));
+    try std.testing.expectEqual(17 * @sizeOf(usize), @offsetOf(dialog_vtbl, "SetTitle"));
+    try std.testing.expectEqual(20 * @sizeOf(usize), @offsetOf(dialog_vtbl, "GetResult"));
+    try std.testing.expectEqual(2 * @sizeOf(usize), @offsetOf(item_vtbl, "Release"));
+    try std.testing.expectEqual(5 * @sizeOf(usize), @offsetOf(item_vtbl, "GetDisplayName"));
+
+    try expectGuid("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}", win32_com.CLSID_FileOpenDialog);
+    try expectGuid("{D57C7288-D4AD-4768-BE02-9D969532D960}", win32_com.IID_IFileOpenDialog);
+    try expectGuid("{43826D1E-E718-42EE-BC55-A1E261C37BFE}", win32_com.IID_IShellItem);
+    try std.testing.expectEqual(16, @sizeOf(win32_com.GUID));
+
+    try std.testing.expectEqual(@as(u32, 0x800704C7), @as(u32, @bitCast(win32_com.HRESULT_CANCELLED)));
 }

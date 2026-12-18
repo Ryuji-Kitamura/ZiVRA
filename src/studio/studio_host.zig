@@ -11,11 +11,13 @@ const playback_controller = @import("mesh").playback_controller;
 const glyph_atlas = @import("font").glyph_atlas;
 const studio_overlay = @import("ui").studio_overlay;
 const video_exporter = @import("media").video_exporter;
+const ffmpeg_job = @import("media").ffmpeg_job;
 const ffmpeg_locator = @import("export").ffmpeg_locator;
 const window = @import("platform").window;
 const menu_model = @import("ui").menu_model;
 const dialog = @import("platform").dialog;
 const layer_manager = @import("mesh").layer_manager;
+const reload = @import("mesh").reload;
 const ui_scale = @import("base").ui_scale;
 const shell_layout = @import("base").shell_layout;
 const process_memory = @import("platform").process_memory;
@@ -174,6 +176,23 @@ const StudioLoader = struct {
     shape_time_count: u32 = 1,
     pending_scalar: ?[]const u8 = null,
     pending_time_var: ?[]const u8 = null,
+    /// Name of the time axis chosen in the 「時間変数」 list (`013` FR-032): the
+    /// worker gives it to every layer by name. Empty: the candidate at the
+    /// request's `time_axis_id`.
+    /// Owned and whole (not cut to `StudioCatalog.name_cap`).
+    time_axis_name: std.ArrayList(u8) = .empty,
+    /// The time axis found in the heads of the steps (`013` FR-034), used
+    /// while nothing is chosen. Owned.
+    default_time_axis_name: std.ArrayList(u8) = .empty,
+    /// Owns the time axis name a folder reload selects again after its scan
+    /// (`pending_time_var` points here; the old sequence is gone by then).
+    reload_time_var_buf: [StudioCatalog.name_cap * 2]u8 = undefined,
+    /// The pending scan was started by a folder reload: its 「時間変数の候補」
+    /// toast would hide the reload toast, so it is not shown.
+    scan_quiet: bool = false,
+    /// A folder reload replaced the file lists and its first result has not
+    /// been taken yet: a shape reset that result brings keeps playback (`012` T048).
+    reload_shape_pending: bool = false,
     /// `--auto-space-x`: the worker runs `autoSpaceLayersX` once after the first
     /// step has filled each layer's `raw_bbox`.
     pending_auto_space_x: bool = false,
@@ -183,6 +202,36 @@ const StudioLoader = struct {
         defer self.mutex.unlock(self.io);
         self.gpu_keys.deinit(self.gpa);
         self.layers.deinit(self.gpa);
+        self.time_axis_name.deinit(self.gpa);
+        self.default_time_axis_name.deinit(self.gpa);
+    }
+
+    /// The time axis name chosen in the list, or `null` (`013` FR-032).
+    fn chosenTimeAxisName(self: *const StudioLoader) ?[]const u8 {
+        return if (self.time_axis_name.items.len > 0) self.time_axis_name.items else null;
+    }
+
+    /// The axis every layer gets by name: the chosen one, else the one found
+    /// in the heads (`013` FR-034), else `null`.
+    fn shownTimeAxisName(self: *const StudioLoader) ?[]const u8 {
+        if (self.chosenTimeAxisName()) |name| return name;
+        return if (self.default_time_axis_name.items.len > 0) self.default_time_axis_name.items else null;
+    }
+
+    /// Reads the heads of the layers opened, added or reloaded since the last
+    /// pass (`013` FR-034); the first time found becomes the default axis.
+    /// Caller holds `mutex` (the worker).
+    fn scanLayerHeadsLocked(self: *StudioLoader) void {
+        for (self.layers.layers.items) |*layer| {
+            if (layer.seq.head_scanned) continue;
+            const found = layer.seq.scanHeadTimeSources(self.io) catch false;
+            if (!found or self.default_time_axis_name.items.len > 0) continue;
+            for (layer.seq.timeAxis().available_sources) |src| {
+                if (src.kind != .field_time_value) continue;
+                self.default_time_axis_name.appendSlice(self.gpa, src.name) catch self.default_time_axis_name.clearRetainingCapacity();
+                break;
+            }
+        }
     }
 
     fn hasDataset(self: *StudioLoader) bool {
@@ -228,6 +277,66 @@ const StudioLoader = struct {
         self.time_scanned = false;
         self.pending_scalar = null;
         self.pending_time_var = null;
+        self.scan_quiet = false;
+        self.reload_shape_pending = false;
+    }
+
+    /// Keeps the name of time axis candidate `id` as the chosen one (`013`
+    /// FR-032). An `id` past the candidates keeps nothing. Caller holds `mutex`.
+    fn chooseTimeAxisLocked(self: *StudioLoader, id: u32) void {
+        var buf: [StudioCatalog.max_items]layer_manager.TimeAxisCandidate = undefined;
+        const cands = buf[0..self.layers.timeAxisCandidates(&buf)];
+        if (id >= cands.len) return;
+        self.time_axis_name.clearRetainingCapacity();
+        // Without memory nothing is chosen: the request's id still applies.
+        self.time_axis_name.appendSlice(self.gpa, cands[id].name) catch self.time_axis_name.clearRetainingCapacity();
+    }
+
+    /// Number of time axis candidates (`StudioCatalog.time_axis_count`, `013`
+    /// FR-032). Caller holds `mutex`.
+    fn timeAxisCandidateCountLocked(self: *const StudioLoader) u32 {
+        var buf: [StudioCatalog.max_items]layer_manager.TimeAxisCandidate = undefined;
+        return @intCast(@max(self.layers.timeAxisCandidates(&buf), 1));
+    }
+
+    /// Index of the candidate named `name` (case-insensitive), or `null`.
+    /// Caller holds `mutex`.
+    fn timeAxisCandidateIndexLocked(self: *const StudioLoader, name: []const u8) ?u32 {
+        var buf: [StudioCatalog.max_items]layer_manager.TimeAxisCandidate = undefined;
+        for (buf[0..self.layers.timeAxisCandidates(&buf)], 0..) |cand, i| {
+            if (std.ascii.eqlIgnoreCase(cand.name, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Candidate index of the CLI-style time variable `spec` (`findTimeAxis` on
+    /// layer 0 first, so `index` and axis numbers work as before; then the
+    /// candidate names of every visible layer, `013` FR-032). Caller holds `mutex`.
+    fn timeAxisSpecIndexLocked(self: *const StudioLoader, spec: []const u8) ?u32 {
+        if (self.layers.layerCount() > 0) {
+            const seq0 = &self.layers.layers.items[0].seq;
+            if (seq0.findTimeAxis(spec)) |id| {
+                if (self.timeAxisCandidateIndexLocked(seq0.timeAxis().available_sources[id].name)) |i| return i;
+            }
+        }
+        return self.timeAxisCandidateIndexLocked(spec);
+    }
+
+    /// Gives every layer the chosen time axis by name, or the candidate at `id`
+    /// when none was chosen (`013` FR-032). Caller holds `mutex`.
+    fn applyTimeAxisLocked(self: *StudioLoader, id: u32) void {
+        if (self.shownTimeAxisName()) |name| {
+            // While no visible layer has it, the step order; the name is kept
+            // for when one is shown again (`013` FR-032).
+            self.layers.applyTimeAxisByName(if (self.timeAxisCandidateIndexLocked(name) != null) name else dataset_sequence.sequence_index_name);
+            return;
+        }
+        var buf: [StudioCatalog.max_items]layer_manager.TimeAxisCandidate = undefined;
+        const cands = buf[0..self.layers.timeAxisCandidates(&buf)];
+        if (cands.len == 0) return;
+        // The name is borrowed from a sequence; `selectTimeAxis` keeps its
+        // candidates.
+        self.layers.applyTimeAxisByName(cands[@min(id, cands.len - 1)].name);
     }
 
     fn loadDatasetPath(
@@ -268,11 +377,14 @@ const StudioLoader = struct {
 
         const prev_cmp = self.layers.comparison;
         self.resetPrimaryCacheLocked();
+        // New data: nothing chosen, nothing found yet (`013` FR-032, FR-034).
+        self.time_axis_name.clearRetainingCapacity();
+        self.default_time_axis_name.clearRetainingCapacity();
         self.layers.deinit(self.gpa);
         self.layers = new_layers;
         self.layers.comparison = prev_cmp;
         self.shape_scalar_count = 0;
-        self.shape_time_count = self.primarySeq().?.timeAxisCount();
+        self.shape_time_count = self.timeAxisCandidateCountLocked();
         const representation = ctrl.latestParams().representation;
         _ = ctrl.resetDatasetShape(.{
             .total_steps = self.layers.globalTotalSteps(),
@@ -373,8 +485,8 @@ const StudioLoader = struct {
         self.resetPrimaryCacheLocked();
         self.shape_scalar_count = 0;
         const latest = ctrl.latestParams();
-        if (self.primarySeq()) |seq| {
-            self.shape_time_count = seq.timeAxisCount();
+        if (self.primarySeq() != null) {
+            self.shape_time_count = self.timeAxisCandidateCountLocked();
             _ = ctrl.resetDatasetShape(.{
                 .total_steps = self.layers.globalTotalSteps(),
                 .scalar_field_count = 0,
@@ -471,14 +583,16 @@ const StudioCatalog = struct {
         self.time_len = 0;
         self.time_axis_count = 1;
         self.scanned = loader.time_scanned;
-        if (loader.primarySeq()) |seq| {
+        if (loader.primarySeq() != null) {
             // Shared timeline of every layer (`globalTotalSteps`).
             self.total_steps = loader.layers.globalTotalSteps();
-            self.time_axis_count = seq.timeAxisCount();
-            for (seq.timeAxis().available_sources) |src| {
-                if (self.time_len >= max_items) break;
-                const name = copyName(&self.time_names[self.time_len], src.name);
-                self.time_items[self.time_len] = .{ .kind = src.kind, .name = name };
+            // The names of the visible layers, each once (`013` FR-032).
+            var buf: [max_items]layer_manager.TimeAxisCandidate = undefined;
+            const cands = buf[0..loader.layers.timeAxisCandidates(&buf)];
+            self.time_axis_count = @intCast(@max(cands.len, 1));
+            for (cands) |cand| {
+                const name = copyName(&self.time_names[self.time_len], cand.name);
+                self.time_items[self.time_len] = .{ .kind = cand.kind, .name = name };
                 self.time_len += 1;
             }
         }
@@ -518,192 +632,225 @@ fn applyStudioStartupComparison(loader: *StudioLoader, opts: StudioWindowOptions
     loader.pending_auto_space_x = opts.initial_auto_space_x;
 }
 
+/// `view --repr` (`013` FR-009, `research.md` 1.3): the representation the
+/// caller preset in `vk.display` becomes the first layer's own, and the global
+/// default goes back to `.auto`, so layers added later start in `.auto`.
+/// Without a layer (the welcome screen) the value is dropped.
+fn applyStudioStartupRepresentation(vk: *VkContext, loader: *StudioLoader) void {
+    const mode = vk.display.representation;
+    vk.display.representation = .auto;
+    if (mode == .auto) return;
+    loader.mutex.lockUncancelable(loader.io);
+    defer loader.mutex.unlock(loader.io);
+    loader.layers.setRepresentation(0, mode) catch return;
+    // Before the first upload, so that the wireframe edges are built with it.
+    vk.ensureSlotCount(1) catch return;
+    _ = vk.setSlotRepresentation(0, mode) catch {};
+}
+
 const StudioWorkerCtx = struct {
     ctrl: *StudioCtrl,
     loader: *StudioLoader,
 };
 
 fn studioWorkerMain(ctx: *const StudioWorkerCtx) void {
-    const CancelCtx = struct {
-        ctrl: *StudioCtrl,
-        epoch: u64,
-        fn isCancelled(ptr: *const anyopaque) bool {
-            const c_ctx: *const @This() = @ptrCast(@alignCast(ptr));
-            return c_ctx.ctrl.workerShouldAbort(c_ctx.epoch);
-        }
-    };
+    while (ctx.ctrl.workerWaitAndStart()) |req| studioWorkerRun(ctx, req);
+}
 
-    while (ctx.ctrl.workerWaitAndStart()) |req| {
+/// Cancels a slice when the worker's request is no longer the latest.
+const StudioWorkerCancelCtx = struct {
+    ctrl: *StudioCtrl,
+    epoch: u64,
+    fn isCancelled(ptr: *const anyopaque) bool {
+        const c_ctx: *const @This() = @ptrCast(@alignCast(ptr));
+        return c_ctx.ctrl.workerShouldAbort(c_ctx.epoch);
+    }
+};
+
+/// Loads and commits one claimed request `req` (one pass of `studioWorkerMain`).
+/// Tests claim a request with `workerTryStart` and run this in their own thread.
+fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest) void {
+    const CancelCtx = StudioWorkerCancelCtx;
+    if (ctx.ctrl.workerShouldAbort(req.epoch)) {
+        ctx.ctrl.workerAbortStale();
+        return;
+    }
+
+    ctx.loader.mutex.lockUncancelable(ctx.loader.io);
+    const n_layers = ctx.loader.layers.layerCount();
+    const maybe_seq = ctx.loader.primarySeq();
+    if (n_layers == 0 or maybe_seq == null or maybe_seq.?.stepCount() == 0) {
+        ctx.loader.mutex.unlock(ctx.loader.io);
+        ctx.ctrl.workerAbortStale();
+        return;
+    }
+
+    // Before a whole scan, so that only what the heads have becomes the default.
+    ctx.loader.scanLayerHeadsLocked();
+    if (ctx.loader.scan_requested) {
+        ctx.loader.scan_requested = false;
+        // Every layer (`013` FR-032).
+        for (ctx.loader.layers.layers.items) |*layer| layer.seq.scanTimeSources(ctx.loader.io) catch {};
+        ctx.loader.time_scanned = true;
+        ctx.loader.scan_done = true;
+    }
+    ctx.loader.applyTimeAxisLocked(req.time_axis_id);
+
+    // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
+    ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
+    ctx.loader.layers.setGlobalStep(req.step);
+
+    // Pass 1: Ensure every visible layer's clamped local step is parsed in its
+    // per-layer `LayerStepCache` (0 disk reads / 0 `.gz` inflations on cache hit!).
+    var load_failed: [StudioCatalog.max_items]bool = @splat(false);
+    var aborted = false;
+    for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
         if (ctx.ctrl.workerShouldAbort(req.epoch)) {
-            ctx.ctrl.workerAbortStale();
-            continue;
+            aborted = true;
+            break;
         }
-
-        ctx.loader.mutex.lockUncancelable(ctx.loader.io);
-        const n_layers = ctx.loader.layers.layerCount();
-        const maybe_seq = ctx.loader.primarySeq();
-        if (n_layers == 0 or maybe_seq == null or maybe_seq.?.stepCount() == 0) {
-            ctx.loader.mutex.unlock(ctx.loader.io);
-            ctx.ctrl.workerAbortStale();
-            continue;
-        }
-
-        const seq0 = maybe_seq.?;
-        if (ctx.loader.scan_requested) {
-            ctx.loader.scan_requested = false;
-            seq0.scanTimeSources(ctx.loader.io) catch {};
-            ctx.loader.time_scanned = true;
-            ctx.loader.scan_done = true;
-        }
-        if (req.time_axis_id != seq0.activeTimeAxis()) {
-            seq0.selectTimeAxis(req.time_axis_id) catch {};
-        }
-
-        // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
-        ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
-        ctx.loader.layers.setGlobalStep(req.step);
-
-        // Pass 1: Ensure every visible layer's clamped local step is parsed in its
-        // per-layer `LayerStepCache` (0 disk reads / 0 `.gz` inflations on cache hit!).
-        var load_failed: [StudioCatalog.max_items]bool = @splat(false);
-        var aborted = false;
-        for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
-            if (ctx.ctrl.workerShouldAbort(req.epoch)) {
-                aborted = true;
-                break;
-            }
-            if (!layer.visible) continue;
-            const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
-            _ = layer.step_cache.ensureStepLoaded(
-                ctx.loader.io,
-                ctx.loader.gpa,
-                &layer.seq,
-                local_step,
-                layer.active_scalar_idx,
-            ) catch {
-                if (i < load_failed.len) load_failed[i] = true;
-                continue;
-            };
-            layer.raw_bbox = layer.step_cache.raw_bbox;
-            layer.stats = layer.step_cache.stats;
-        }
-
-        if (aborted or ctx.ctrl.workerShouldAbort(req.epoch)) {
-            ctx.loader.mutex.unlock(ctx.loader.io);
-            ctx.ctrl.workerAbortStale();
-            continue;
-        }
-
-        if (ctx.loader.pending_auto_space_x) {
-            ctx.loader.pending_auto_space_x = false;
-            ctx.loader.layers.autoSpaceLayersX();
-        }
-
-        // Shared world-space slice reference across all visible offset-shifted layers (`planSlotSync`).
-        const union_bbox = ctx.loader.layers.unionVisibleShiftedBBox();
-        var world_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
-        if (req.slice.enabled and union_bbox.isValid()) {
-            const ax_idx: usize = switch (req.slice.axis) {
-                .x => 0,
-                .y => 1,
-                .z => 2,
-            };
-            const min_v = union_bbox.min[ax_idx];
-            const max_v = union_bbox.max[ax_idx];
-            const world_pos = if (max_v > min_v)
-                min_v + (max_v - min_v) * req.slice.normalized_pos
-            else
-                0.0;
-            const pl = plane_slice.Plane.fromAxisPos(req.slice.axis, world_pos);
-            world_plane = .{ pl.a, pl.b, pl.c, pl.d };
-        }
-
-        const entries = ctx.loader.gpa.alloc(LayerCommitEntry, n_layers) catch {
-            ctx.loader.mutex.unlock(ctx.loader.io);
-            ctx.ctrl.workerAbortStale();
+        if (!layer.visible) continue;
+        const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
+        _ = layer.step_cache.ensureStepLoaded(
+            ctx.loader.io,
+            ctx.loader.gpa,
+            &layer.seq,
+            local_step,
+            layer.active_scalar_idx,
+        ) catch {
+            if (i < load_failed.len) load_failed[i] = true;
             continue;
         };
-        for (entries) |*e| e.* = .{ .layer_id = 0 };
+        layer.raw_bbox = layer.step_cache.raw_bbox;
+        layer.stats = layer.step_cache.stats;
+        layer.stats.step_time_missing = layer.time_axis_missing;
+    }
 
-        for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
-            entries[i].layer_id = layer.id;
-            entries[i].visible = layer.visible;
-            entries[i].stats = layer.stats;
+    if (aborted or ctx.ctrl.workerShouldAbort(req.epoch)) {
+        ctx.loader.mutex.unlock(ctx.loader.io);
+        ctx.ctrl.workerAbortStale();
+        return;
+    }
 
-            if (ctx.ctrl.workerShouldAbort(req.epoch)) {
-                aborted = true;
-                break;
-            }
-            if (!layer.visible) continue;
-            if ((i < load_failed.len and load_failed[i]) or layer.step_cache.mesh == null) {
-                entries[i].failed = true;
-                continue;
-            }
+    if (ctx.loader.pending_auto_space_x) {
+        ctx.loader.pending_auto_space_x = false;
+        ctx.loader.layers.autoSpaceLayersX();
+    }
 
-            const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
-            const local_pl = layer_manager.localSlicePlane(world_plane, layer.appearance.offset);
-            const next_key = WorkerGpuKey{
-                .local_step = local_step,
-                .slice_enabled = req.slice.enabled,
-                .local_plane = if (req.slice.enabled) local_pl else .{ 0, 0, 0, 0 },
-                .scalar_idx = layer.active_scalar_idx,
-            };
-            entries[i].local_step = local_step;
-            entries[i].key = next_key;
+    // Shared world-space slice reference across all visible offset-shifted layers (`planSlotSync`).
+    const union_bbox = ctx.loader.layers.unionVisibleShiftedBBox();
+    var world_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
+    if (req.slice.enabled and union_bbox.isValid()) {
+        const ax_idx: usize = switch (req.slice.axis) {
+            .x => 0,
+            .y => 1,
+            .z => 2,
+        };
+        const min_v = union_bbox.min[ax_idx];
+        const max_v = union_bbox.max[ax_idx];
+        const world_pos = if (max_v > min_v)
+            min_v + (max_v - min_v) * req.slice.normalized_pos
+        else
+            0.0;
+        const pl = plane_slice.Plane.fromAxisPos(req.slice.axis, world_pos);
+        world_plane = .{ pl.a, pl.b, pl.c, pl.d };
+    }
 
-            // Skip CPU cloning/slicing AND GPU buffer recreation if this exact mesh key is already on the GPU!
-            if (layer.uploaded_step != null) {
-                if (ctx.loader.gpu_keys.get(layer.id)) |confirmed| {
-                    if (WorkerGpuKey.eql(confirmed, next_key)) {
-                        entries[i].already_on_gpu = true;
-                        continue;
-                    }
+    const entries = ctx.loader.gpa.alloc(LayerCommitEntry, n_layers) catch {
+        ctx.loader.mutex.unlock(ctx.loader.io);
+        ctx.ctrl.workerAbortStale();
+        return;
+    };
+    for (entries) |*e| e.* = .{ .layer_id = 0 };
+
+    for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
+        entries[i].layer_id = layer.id;
+        entries[i].visible = layer.visible;
+        entries[i].stats = layer.stats;
+
+        if (ctx.ctrl.workerShouldAbort(req.epoch)) {
+            aborted = true;
+            break;
+        }
+        if (!layer.visible) continue;
+        if ((i < load_failed.len and load_failed[i]) or layer.step_cache.mesh == null) {
+            entries[i].failed = true;
+            continue;
+        }
+
+        const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
+        const local_pl = layer_manager.localSlicePlane(world_plane, layer.appearance.offset);
+        const next_key = WorkerGpuKey{
+            .local_step = local_step,
+            .slice_enabled = req.slice.enabled,
+            .local_plane = if (req.slice.enabled) local_pl else .{ 0, 0, 0, 0 },
+            .scalar_idx = layer.active_scalar_idx,
+        };
+        entries[i].local_step = local_step;
+        entries[i].key = next_key;
+
+        // Skip CPU cloning/slicing AND GPU buffer recreation if this exact mesh key is already on the GPU!
+        if (layer.uploaded_step != null) {
+            if (ctx.loader.gpu_keys.get(layer.id)) |confirmed| {
+                if (WorkerGpuKey.eql(confirmed, next_key)) {
+                    entries[i].already_on_gpu = true;
+                    continue;
                 }
             }
-
-            const src_mesh = &layer.step_cache.mesh.?;
-            if (req.slice.enabled) {
-                const cancel_ctx = CancelCtx{ .ctrl = ctx.ctrl, .epoch = req.epoch };
-                var sliced = plane_slice.sliceMesh(
-                    ctx.loader.gpa,
-                    src_mesh,
-                    .{ .a = local_pl[0], .b = local_pl[1], .c = local_pl[2], .d = local_pl[3] },
-                    .{
-                        .cancel_ctx = &cancel_ctx,
-                        .is_cancelled = CancelCtx.isCancelled,
-                        .active_scalar = layer.active_scalar_idx,
-                    },
-                ) catch {
-                    aborted = true;
-                    break;
-                };
-                entries[i].mesh = sliced.mesh;
-                entries[i].has_mesh = true;
-                // `ensureStepLoaded` boxed this mesh when it parsed it (pass 1).
-                entries[i].guide_bbox = layer.step_cache.raw_bbox;
-                sliced.mesh = .empty;
-            } else {
-                entries[i].mesh = cloneSoaMesh(ctx.loader.gpa, src_mesh) catch {
-                    aborted = true;
-                    break;
-                };
-                entries[i].has_mesh = true;
-            }
         }
-        ctx.loader.mutex.unlock(ctx.loader.io);
 
-        var payload = StudioStepPayload{
-            .entries = entries,
-            .union_shifted_bbox = union_bbox,
-            .slice_plane_world = world_plane,
-            .slice_enabled = req.slice.enabled,
-            .gpa = ctx.loader.gpa,
-        };
-        if (aborted or !ctx.ctrl.workerFinishCommit(req, payload)) {
-            payload.deinit();
-            if (aborted) ctx.ctrl.workerAbortStale();
+        const src_mesh = &layer.step_cache.mesh.?;
+        if (req.slice.enabled) {
+            const cancel_ctx = CancelCtx{ .ctrl = ctx.ctrl, .epoch = req.epoch };
+            var sliced = plane_slice.sliceMesh(
+                ctx.loader.gpa,
+                src_mesh,
+                .{ .a = local_pl[0], .b = local_pl[1], .c = local_pl[2], .d = local_pl[3] },
+                .{
+                    .cancel_ctx = &cancel_ctx,
+                    .is_cancelled = CancelCtx.isCancelled,
+                    .active_scalar = layer.active_scalar_idx,
+                },
+            ) catch {
+                aborted = true;
+                break;
+            };
+            entries[i].mesh = sliced.mesh;
+            entries[i].has_mesh = true;
+            // `ensureStepLoaded` boxed this mesh when it parsed it (pass 1).
+            entries[i].guide_bbox = layer.step_cache.raw_bbox;
+            sliced.mesh = .empty;
+        } else {
+            entries[i].mesh = cloneSoaMesh(ctx.loader.gpa, src_mesh) catch {
+                aborted = true;
+                break;
+            };
+            entries[i].has_mesh = true;
         }
     }
+    ctx.loader.mutex.unlock(ctx.loader.io);
+
+    const payload = StudioStepPayload{
+        .entries = entries,
+        .union_shifted_bbox = union_bbox,
+        .slice_plane_world = world_plane,
+        .slice_enabled = req.slice.enabled,
+        .gpa = ctx.loader.gpa,
+    };
+    studioWorkerCommit(ctx.ctrl, req, payload, aborted);
+}
+
+/// Hands the meshes of one worker pass to `ctrl`, or frees them when the pass
+/// was `aborted`. A stale result is freed by `workerFinishCommit` itself
+/// (`StudioStepPayload.deinitFn`), so it is not freed here again.
+fn studioWorkerCommit(ctrl: *StudioCtrl, req: StudioCtrl.ViewportRequest, payload: StudioStepPayload, aborted: bool) void {
+    if (aborted) {
+        var p = payload;
+        p.deinit();
+        ctrl.workerAbortStale();
+        return;
+    }
+    _ = ctrl.workerFinishCommit(req, payload);
 }
 
 fn cloneSoaMesh(gpa: std.mem.Allocator, src: *const soa.SoaMesh) !soa.SoaMesh {
@@ -1141,7 +1288,7 @@ fn studioEscapeTarget(
     file_picker_open: bool,
     export_modal_open: bool,
 ) StudioEscapeTarget {
-    if (phase == .completed or phase == .failed) return .export_result;
+    if (phase == .completed or phase == .failed or phase == .confirm_fallback) return .export_result;
     // The progress card cannot be dismissed.
     if (phase == .exporting_progress) return .nothing;
     if (fps_popup_open) return .fps_popup;
@@ -1232,11 +1379,13 @@ fn studioSidePanelsToggled(view: studio_overlay.ShellView) [2]bool {
 }
 
 /// A modal is open (spec: the in-app picker, the export settings, and the
-/// exporting / completed / failed cards). Menus, popups and cards are not.
+/// exporting / completed / failed cards; `013` the preferences). Menus,
+/// popups and cards are not.
 fn studioModalOpen(overlay: *const studio_overlay.StudioOverlay) bool {
     // `isExportModalOpen` is false on the exporting / completed / failed
     // cards, so the phase covers those.
-    return overlay.isFilePickerOpen() or overlay.isExportModalOpen() or overlay.exportModalPhase() != .closed;
+    return overlay.isFilePickerOpen() or overlay.isExportModalOpen() or overlay.exportModalPhase() != .closed or
+        overlay.isPreferencesOpen();
 }
 
 /// Result of `studioMemoryPoll`.
@@ -1335,11 +1484,17 @@ fn studioProgressRenderParams(overlay: *const studio_overlay.StudioOverlay, scal
 /// Aspect (`w / h`) the camera fit uses for the area `rect` (`data-model.md`
 /// 10): the smallest pane's in a side-by-side comparison of two or more
 /// visible layers, otherwise `rect`'s. A GUI export passes its size as `rect`.
+/// Only the tests call it; the Studio uses `studioFitAspectSplit` (`013` FR-030).
 fn studioFitAspect(rect: shell_layout.PixelRect, side_by_side: bool, visible_count: usize) f32 {
+    return studioFitAspectSplit(rect, side_by_side, visible_count, .{});
+}
+
+/// `studioFitAspect` with the column widths `split` (`013` FR-030).
+fn studioFitAspectSplit(rect: shell_layout.PixelRect, side_by_side: bool, visible_count: usize, split: layer_manager.PaneSplit) f32 {
     const w: f32 = @floatFromInt(@max(rect.w, 1));
     const h: f32 = @floatFromInt(@max(rect.h, 1));
     if (!side_by_side or visible_count < 2) return w / h;
-    const grid = layer_manager.computeComparisonPanes(w, h, visible_count);
+    const grid = layer_manager.computeComparisonPanesSplit(w, h, visible_count, split);
     var smallest: f32 = std.math.inf(f32);
     for (grid.slice()) |pane| smallest = @min(smallest, @max(pane.rect.w, 1.0) / @max(pane.rect.h, 1.0));
     return smallest;
@@ -1347,7 +1502,8 @@ fn studioFitAspect(rect: shell_layout.PixelRect, side_by_side: bool, visible_cou
 
 /// Physical rect of the 3D scene area of the screen `state` (`sceneRectPx`,
 /// `FR-001`): the viewport, scissor, aspect, panes, pan height, and the
-/// 「3D 表示の大きさ」 export size all use it. Only the left panel moves it.
+/// 「3D 表示の大きさ」 export size all use it. Each open panel narrows it
+/// (`013` FR-024).
 /// The overlay's `shellLayout` is the one place the regions are computed
 /// (plan Design 1).
 fn studioSceneRect(overlay: *const studio_overlay.StudioOverlay, state: studio_overlay.UiSnapshotState) shell_layout.PixelRect {
@@ -1366,9 +1522,17 @@ fn studioPanViewportH(window_h: u32, scene_rect: ?shell_layout.PixelRect) f32 {
 /// `fitScale(export aspect) / fitScale(fit_aspect)` at the camera's
 /// `fov_y_rad`; 1.0 for a camera never fitted (`fit_aspect == null`), and
 /// when both aspects are 0.9626 or wider.
+/// Only the tests call it; the Studio uses `studioExportFitFactorSplit`
+/// (`013` FR-030).
 fn studioExportFitFactor(export_w: u32, export_h: u32, side_by_side: bool, visible_count: usize, fit_aspect: ?f32, fov: f32) f32 {
+    return studioExportFitFactorSplit(export_w, export_h, side_by_side, visible_count, .{}, fit_aspect, fov);
+}
+
+/// `studioExportFitFactor` with the column widths `split` of the screen,
+/// which the GUI export keeps (`013` FR-031).
+fn studioExportFitFactorSplit(export_w: u32, export_h: u32, side_by_side: bool, visible_count: usize, split: layer_manager.PaneSplit, fit_aspect: ?f32, fov: f32) f32 {
     const fitted = fit_aspect orelse return 1.0;
-    const export_aspect = studioFitAspect(.{ .x = 0, .y = 0, .w = export_w, .h = export_h }, side_by_side, visible_count);
+    const export_aspect = studioFitAspectSplit(.{ .x = 0, .y = 0, .w = export_w, .h = export_h }, side_by_side, visible_count, split);
     return camera.fitScale(export_aspect, fov) / camera.fitScale(fitted, fov);
 }
 
@@ -1377,7 +1541,7 @@ fn studioExportFitFactor(export_w: u32, export_h: u32, side_by_side: bool, visib
 /// distance) before the first frame.
 fn studioHostFitAspect(host: *const StudioHost, lm: *const layer_manager.LayerManager) f32 {
     const rect = host.scene_rect orelse return 1.0;
-    return studioFitAspect(rect, lm.comparison.layout == .side_by_side, lm.visibleLayerCount());
+    return studioFitAspectSplit(rect, lm.comparison.layout == .side_by_side, lm.visibleLayerCount(), lm.comparison.pane_split);
 }
 
 /// Camera fitted when data was opened (011 `T087`・`T090`, FR-032): layer 0's
@@ -1386,7 +1550,6 @@ fn studioHostFitAspect(host: *const StudioHost, lm: *const layer_manager.LayerMa
 /// `studioHostFitAspect`, which becomes `host.fit_aspect`.
 fn studioFitOpened(vk: *const VkContext, lm: *const layer_manager.LayerManager, src: soa.BoundingBox, host: *StudioHost) camera.OrbitCamera {
     const aspect = studioHostFitAspect(host, lm);
-    host.fit_aspect = aspect;
     var fit_box = src;
     if (lm.layerCount() >= 2) {
         if (vk.unionVisibleBBox()) |u| {
@@ -1394,7 +1557,59 @@ fn studioFitOpened(vk: *const VkContext, lm: *const layer_manager.LayerManager, 
             fit_box.include(u.max[0], u.max[1], u.max[2]);
         }
     }
-    return camera.OrbitCamera.fitToBoundsAspect(fit_box, .isometric, aspect);
+    const fitted = camera.OrbitCamera.fitToBoundsAspect(fit_box, .isometric, aspect);
+    studioRememberFit(host, &fitted, aspect);
+    return fitted;
+}
+
+/// The zoom the user last set (`013` FR-033): the distance and the aspect it
+/// was set at, by the wheel, a fit (［全体表示］, 「視点を初期に戻す」, the view
+/// buttons, opening data, ［X方向に自動配置］ and ［位置をリセット］).
+const StudioViewRef = struct {
+    distance: f32,
+    aspect: f32,
+};
+
+/// A fit at `aspect` (`fitToBoundsAspect` and the like): `cam`'s distance
+/// becomes the reference of `studioFollowAspect`, and `aspect` the
+/// `fit_aspect` of the GUI export.
+fn studioRememberFit(host: *StudioHost, cam: *const camera.OrbitCamera, aspect: f32) void {
+    host.fit_aspect = aspect;
+    host.view_ref = .{ .distance = cam.distance, .aspect = aspect };
+}
+
+/// The wheel (`013` FR-033): zooms, and the new distance is the reference at
+/// the aspect the distance was last set for (`fit_aspect`). Before any fit
+/// nothing is remembered.
+fn studioWheelZoom(host: *StudioHost, cam: *camera.OrbitCamera, steps: f32) void {
+    cam.zoomWheel(steps);
+    if (host.fit_aspect) |aspect| host.view_ref = .{ .distance = cam.distance, .aspect = aspect };
+}
+
+/// `013` FR-033: called each frame after `host.scene_rect` is set and before
+/// the frame is drawn. The distance is the reference distance x k(now) /
+/// k(reference) (`camera.fitScale` of `studioHostFitAspect`), clamped; it is
+/// computed from the reference every time, so a clamp does not stay and
+/// nothing multiplies up. Target and angles stay. `fit_aspect` becomes the
+/// aspect of now, so that the GUI export does not multiply the factor twice.
+/// Nothing without data or before the first fit.
+fn studioFollowAspect(host: *StudioHost, lm: *const layer_manager.LayerManager, cam: *camera.OrbitCamera, has_dataset: bool) void {
+    if (!has_dataset) return;
+    const ref = host.view_ref orelse return;
+    const now = studioHostFitAspect(host, lm);
+    cam.distance = ref.distance * (camera.fitScale(now, cam.fov_y_rad) / camera.fitScale(ref.aspect, cam.fov_y_rad));
+    cam.clampState();
+    host.fit_aspect = now;
+}
+
+/// The candidate the 「時間変数」 list shows for the axis every layer has by
+/// name (`StudioLoader.shownTimeAxisName`); the step order while no visible
+/// layer has it (`013` FR-032). `null` when no name is in effect. Caller
+/// holds `loader.mutex`.
+fn studioShownTimeAxisIdLocked(loader: *const StudioLoader) ?u32 {
+    const name = loader.shownTimeAxisName() orelse return null;
+    return loader.timeAxisCandidateIndexLocked(name) orelse
+        loader.timeAxisCandidateIndexLocked(dataset_sequence.sequence_index_name);
 }
 
 /// UI-thread state the Studio action helpers share with the event loop
@@ -1412,9 +1627,18 @@ const StudioHost = struct {
     /// Aspect the screen camera was last fitted to (`data-model.md` 10);
     /// `null` = never fitted: a GUI export keeps the distance (factor 1).
     fit_aspect: ?f32 = null,
+    /// `studioFollowAspect`'s reference (`013` FR-033); `null` before the first fit.
+    view_ref: ?StudioViewRef = null,
     /// Export request waiting until one frame showing 「書き出し中...」 has been
     /// presented. Its slices stay valid while the overlay is in `exporting_progress`.
     pending_export: ?studio_overlay.ExportRequest = null,
+    /// Video request kept while the `confirm_fallback` modal asks about a PNG
+    /// sequence (`012` FR-002, FR-004); ［連番PNG で書き出す］ exports it as one.
+    /// Borrows like `pending_export` (the overlay keeps the folder and the name
+    /// in `confirm_fallback`). Left stale after ［やめる］; replaced by the next prompt.
+    pending_fallback: ?studio_overlay.ExportRequest = null,
+    /// Where GUI video exports look for ffmpeg (`StudioOptions.ffmpeg_candidates`).
+    ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
     /// The in-app picker is the fallback of ［+ ファイル追加］ / ［+ フォルダ追加］:
     /// its next `load_path` adds a layer instead of replacing the layers.
     /// Cleared when the picker closes.
@@ -1622,6 +1846,7 @@ fn detachLayerInto(
 ) !void {
     if (index >= lm.layers.items.len) return error.IndexOutOfBounds;
     try stash.layers.ensureUnusedCapacity(gpa, 1);
+    const visible_before = lm.visibleLayerCount();
     stash.layers.appendAssumeCapacity(lm.layers.orderedRemove(index));
     const len = lm.layers.items.len;
     if (len == 0) {
@@ -1632,6 +1857,7 @@ fn detachLayerInto(
         lm.active_layer_index = len - 1;
     }
     lm.setGlobalStep(lm.global_step);
+    lm.resetPaneSplitIfCountChanged(visible_before);
 }
 
 /// Inverse of `detachLayerInto`: moves the layer held by `stash` back into
@@ -1649,6 +1875,7 @@ fn reinsertStashedLayer(
     const layer = stash.layers.pop().?;
     const was_empty = lm.layers.items.len == 0;
     const pos = @min(index, lm.layers.items.len);
+    const visible_before = lm.visibleLayerCount();
     lm.layers.insertAssumeCapacity(pos, layer);
     if (make_active or was_empty) {
         lm.active_layer_index = pos;
@@ -1656,6 +1883,7 @@ fn reinsertStashedLayer(
         lm.active_layer_index += 1;
     }
     lm.setGlobalStep(lm.global_step);
+    lm.resetPaneSplitIfCountChanged(visible_before);
     return pos;
 }
 
@@ -1730,6 +1958,303 @@ fn interceptFolderPicker(io: std.Io, gpa: std.mem.Allocator, overlay: *studio_ov
     }
 }
 
+/// A dataset shape change the Studio loop found after taking a result.
+const StudioShapeSync = struct {
+    shape: ?StudioCtrl.DatasetShape = null,
+    /// The change came with the first result of a folder reload: playback
+    /// that was on goes on (`012` T048).
+    keep_playing: bool = false,
+};
+
+/// The Studio loop's shape check after `catalog.refreshLocked`: layer 0's
+/// scalar field or time axis count changed, so the controller's shape is reset.
+/// Caller holds `loader.mutex`.
+fn studioShapeSyncLocked(loader: *StudioLoader, catalog: *const StudioCatalog) StudioShapeSync {
+    // Only the first result after a reload: later shape changes (the user's
+    // own choices) stop playback as before.
+    var out: StudioShapeSync = .{ .keep_playing = loader.reload_shape_pending };
+    loader.reload_shape_pending = false;
+    if (loader.primarySeq() != null and (loader.shape_scalar_count != catalog.primary_scalar_count or
+        loader.shape_time_count != catalog.time_axis_count))
+    {
+        // Only the time axis candidates changed (a layer shown or hidden, `013`
+        // FR-032): not a new dataset, so playback goes on.
+        if (loader.shape_scalar_count == catalog.primary_scalar_count) out.keep_playing = true;
+        loader.shape_scalar_count = catalog.primary_scalar_count;
+        loader.shape_time_count = catalog.time_axis_count;
+        out.shape = .{
+            .total_steps = catalog.total_steps,
+            .scalar_field_count = catalog.primary_scalar_count,
+            .time_axis_count = catalog.time_axis_count,
+        };
+    }
+    return out;
+}
+
+/// Resets the controller to `sync.shape`, keeping step / slice /
+/// representation / selections. Playback stops, unless `sync.keep_playing`
+/// and it was on.
+fn applyStudioShapeSync(ctrl: *StudioCtrl, sync: StudioShapeSync) void {
+    const shape = sync.shape orelse return;
+    const playing = ctrl.playbackSnapshot().is_playing;
+    _ = ctrl.resetDatasetShape(shape, ctrl.latestParams());
+    if (sync.keep_playing and playing) ctrl.setPlaying(true);
+}
+
+/// Toast of a folder reload (`contracts/gui-behavior.md` 5): one sentence per
+/// layer joined by 「 / 」, cut on a UTF-8 boundary to the toast buffer.
+const ReloadToast = struct {
+    const cap = 160;
+
+    buf: [cap]u8 = undefined,
+    len: usize = 0,
+    full: bool = false,
+
+    fn add(self: *ReloadToast, comptime fmt: []const u8, args: anytype) void {
+        if (self.full) return;
+        var tmp: [cap + 4]u8 = undefined;
+        const part = std.fmt.bufPrint(&tmp, fmt, args) catch tmp[0..];
+        var n = @min(part.len, cap - self.len);
+        if (n < part.len) {
+            self.full = true;
+            while (n > 0 and (part[n] & 0xC0) == 0x80) n -= 1;
+        }
+        @memcpy(self.buf[self.len..][0..n], part[0..n]);
+        self.len += n;
+    }
+
+    fn text(self: *const ReloadToast) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// What `reloadFolderLayers` did. `null` from it = nothing at all (export).
+const FolderReload = struct {
+    /// Layer 0 got a new file list.
+    primary_replaced: bool = false,
+    /// Layers that got a new file list.
+    replaced: usize = 0,
+    toast: ReloadToast = .{},
+};
+
+/// One layer opened from a folder, as `reloadFolderLayers` saw it.
+const FolderReloadTarget = struct {
+    id: u32,
+    /// Owned copies: the old sequence is released by `replaceSeq`.
+    path: []u8,
+    shown: []u8,
+    /// The layer showed `global step` itself, not its clamped last step.
+    in_range: bool,
+    is_active: bool,
+    new_seq: ?dataset_sequence.DatasetSequence = null,
+    failure: enum { none, no_data, cannot_open } = .none,
+    /// Files lost and added (`reload.countMissing`), and the new local step
+    /// of the file shown (`reload.findStepByName`).
+    missing: usize = 0,
+    added: usize = 0,
+    local: u32 = 0,
+
+    fn deinit(self: *FolderReloadTarget, gpa: std.mem.Allocator) void {
+        if (self.new_seq) |*sq| sq.deinit();
+        self.new_seq = null;
+        gpa.free(self.path);
+        gpa.free(self.shown);
+    }
+};
+
+/// 「再読み込み」 / F5 (`012` US5, FR-019..FR-026, `plan.md` Design 6): builds the
+/// file list of every layer opened from a folder again. Opening runs outside
+/// `loader.mutex`; the swap (`replaceSeq`, the layer's GPU key dropped) and
+/// `resetDatasetShape` (new total, the result of the old lists dropped by a new
+/// epoch) run inside it, so the worker never loads a step of the old list into
+/// the new one (`reload.qnt` `staleResultInv`, `cacheGenInv`). The step shown
+/// is kept by file name (`reload.findStepByName`, `reselectInv`); playback goes
+/// on. Layers held by the Undo stash are not in `loader.layers` and are left
+/// alone. Does nothing while an export runs or asks about its fallback (FR-025).
+fn reloadFolderLayers(
+    loader: *StudioLoader,
+    ctrl: *StudioCtrl,
+    export_phase: studio_overlay.ExportModalPhase,
+) !?FolderReload {
+    if (export_phase == .exporting_progress or export_phase == .confirm_fallback) return null;
+    const io = loader.io;
+    const gpa = loader.gpa;
+    var out: FolderReload = .{};
+
+    var targets: std.ArrayList(FolderReloadTarget) = .empty;
+    defer {
+        for (targets.items) |*t| t.deinit(gpa);
+        targets.deinit(gpa);
+    }
+
+    // 2. What each folder layer shows now (`latest.step`, clamped per layer).
+    const latest = ctrl.latestParams();
+    {
+        loader.mutex.lockUncancelable(io);
+        defer loader.mutex.unlock(io);
+        const lm = &loader.layers;
+        for (lm.layers.items, 0..) |*layer, i| {
+            if (!layer.seq.opened_from_directory) continue;
+            const count = layer.seq.stepCount();
+            if (count == 0) continue;
+            const local = layer_manager.clampLocalStep(latest.step, count);
+            const path = try gpa.dupe(u8, layer.source_path);
+            errdefer gpa.free(path);
+            const shown = try gpa.dupe(u8, layer.seq.entries[local].label);
+            errdefer gpa.free(shown);
+            try targets.append(gpa, .{
+                .id = layer.id,
+                .path = path,
+                .shown = shown,
+                .in_range = latest.step < count,
+                .is_active = i == lm.active_layer_index,
+            });
+        }
+    }
+    if (targets.items.len == 0) {
+        out.toast.add("再読み込みできるのは、フォルダで開いたデータだけです", .{});
+        return out;
+    }
+
+    // 3. Open outside the lock. A failed layer keeps its old list (FR-023).
+    for (targets.items) |*t| {
+        var seq = dataset_sequence.DatasetSequence.open(io, gpa, t.path) catch |err| {
+            t.failure = if (err == error.NoSupportedDatasets) .no_data else .cannot_open;
+            continue;
+        };
+        // The folder became a file of the same name: not a folder any more.
+        if (!seq.opened_from_directory) {
+            seq.deinit();
+            t.failure = .cannot_open;
+            continue;
+        }
+        t.new_seq = seq;
+    }
+
+    // 4..6. Swap under the lock, choose the step, and reset the timeline.
+    loader.mutex.lockUncancelable(io);
+    defer loader.mutex.unlock(io);
+    const lm = &loader.layers;
+
+    // Everything that can fail comes first, before any layer is changed.
+    for (targets.items) |*t| {
+        const new_seq = if (t.new_seq) |*sq| sq else continue;
+        const idx = lm.findIndexById(t.id) orelse continue;
+        const old_labels = try stepLabelsAlloc(gpa, &lm.layers.items[idx].seq);
+        defer gpa.free(old_labels);
+        const new_labels = try stepLabelsAlloc(gpa, new_seq);
+        defer gpa.free(new_labels);
+        t.missing = reload.countMissing(old_labels, new_labels);
+        t.added = reload.countMissing(new_labels, old_labels);
+        t.local = @intCast(reload.findStepByName(new_labels, t.shown));
+    }
+
+    var step: ?u32 = null;
+    var step_from_active = false;
+    var time_name: ?[]const u8 = null;
+    for (targets.items) |*t| {
+        const base = std.fs.path.basename(t.path);
+        if (out.toast.len > 0) out.toast.add(" / ", .{});
+        switch (t.failure) {
+            .none => {},
+            .no_data => {
+                out.toast.add("フォルダにデータがありません: {s}", .{base});
+                continue;
+            },
+            .cannot_open => {
+                out.toast.add("フォルダを開けません: {s}", .{base});
+                continue;
+            },
+        }
+        // Only the UI thread adds or removes layers, and it is here.
+        const idx = lm.findIndexById(t.id) orelse continue;
+
+        if (idx == 0) {
+            // The chosen name, also when layer 0 does not have it (`013` FR-032).
+            const axis_name = loader.chosenTimeAxisName() orelse lm.layers.items[0].seq.timeAxis().name;
+            if (axis_name.len <= loader.reload_time_var_buf.len) {
+                @memcpy(loader.reload_time_var_buf[0..axis_name.len], axis_name);
+                time_name = loader.reload_time_var_buf[0..axis_name.len];
+            }
+        }
+
+        _ = loader.gpu_keys.remove(t.id);
+        // The scalar field count is known only after a step is parsed: layer 0
+        // follows the controller's shape, the others draw the default scalar
+        // when their index is out of range.
+        lm.replaceSeq(gpa, idx, t.new_seq.?, null) catch unreachable;
+        t.new_seq = null;
+        out.replaced += 1;
+        if (idx == 0) out.primary_replaced = true;
+
+        // The global step follows the active layer, else the first layer, that
+        // showed the global step itself (not its clamped last step).
+        if (t.in_range and (step == null or (t.is_active and !step_from_active))) {
+            step = t.local;
+            step_from_active = t.is_active;
+        }
+
+        out.toast.add("再読み込みしました（{d} ステップ）", .{lm.layers.items[idx].seq.stepCount()});
+        if (t.added > 0) out.toast.add("、{d} 個のファイルが増えました", .{t.added});
+        if (t.missing > 0) out.toast.add("、{d} 個のファイルが見つからなくなりました", .{t.missing});
+    }
+    if (out.replaced == 0) return out;
+
+    var params = latest;
+    params.step = step orelse latest.step;
+    if (out.primary_replaced) {
+        // Time candidates hold one value per step (`TimeSourceOption.values`):
+        // a scanned list is scanned again and its axis chosen by name after the
+        // scan (`pending_time_var`); until then axis 0. An unscanned list keeps
+        // its base candidates (`findTimeAxis` as at startup).
+        if (loader.time_scanned) {
+            loader.time_scanned = false;
+            loader.scan_requested = true;
+            loader.scan_quiet = true;
+            loader.pending_time_var = time_name;
+            params.time_axis_id = 0;
+        } else {
+            params.time_axis_id = if (time_name) |name| loader.timeAxisSpecIndexLocked(name) orelse 0 else 0;
+            loader.shape_time_count = loader.timeAxisCandidateCountLocked();
+        }
+    }
+    const was_playing = ctrl.playbackSnapshot().is_playing;
+    // Always a new epoch, even with the same total (FR-026: same names, new content).
+    _ = ctrl.resetDatasetShape(.{
+        .total_steps = lm.globalTotalSteps(),
+        .scalar_field_count = loader.shape_scalar_count,
+        .time_axis_count = loader.shape_time_count,
+    }, params);
+    if (was_playing) ctrl.setPlaying(true);
+    loader.reload_shape_pending = true;
+    return out;
+}
+
+/// The step labels of `seq` in step order (natural filename order for a folder).
+fn stepLabelsAlloc(gpa: std.mem.Allocator, seq: *const dataset_sequence.DatasetSequence) ![]const []const u8 {
+    const labels = try gpa.alloc([]const u8, seq.entries.len);
+    for (seq.entries, labels) |entry, *label| label.* = entry.label;
+    return labels;
+}
+
+/// 「再読み込み」 on the UI thread: `reloadFolderLayers`, then the host state
+/// that follows layer 0 and the toast.
+fn runFolderReload(
+    export_phase: studio_overlay.ExportModalPhase,
+    ctrl: *StudioCtrl,
+    loader: *StudioLoader,
+    host: *StudioHost,
+    text: StudioText,
+) void {
+    const res = reloadFolderLayers(loader, ctrl, export_phase) catch |err| {
+        text.toast("再読み込みできませんでした: {s}", .{@errorName(err)});
+        return;
+    } orelse return;
+    if (res.primary_replaced) host.slot0_key = null;
+    if (res.replaced > 0) host.catalog_dirty = true;
+    text.toast("{s}", .{res.toast.text()});
+}
+
 fn handleStudioUiAction(
     vk: *VkContext,
     io: std.Io,
@@ -1759,11 +2284,13 @@ fn handleStudioUiAction(
                 };
                 const aspect = studioHostFitAspect(host, &loader.layers);
                 cam.* = camera.OrbitCamera.fitToBoundsAspect(fit_box, .isometric, aspect);
-                host.fit_aspect = aspect;
+                studioRememberFit(host, cam, aspect);
             },
             // FR-014: the screen and the GUI export draw with `vk.display`.
             .toggle_grid_floor => vk.display.show_grid_floor = !vk.display.show_grid_floor,
             .toggle_bounds_box => vk.display.show_bounds_box = !vk.display.show_bounds_box,
+            // `012` FR-019..FR-026: the folder layers' file lists, read again.
+            .reload => runFolderReload(overlay.exportModalPhase(), ctrl, loader, host, text),
             // Full screen needs the window: the event loop runs it
             // (`studioToggleFullscreen`). The rest are the overlay's.
             .toggle_fullscreen,
@@ -1777,6 +2304,7 @@ fn handleStudioUiAction(
             .toggle_side_panels,
             .toggle_gizmo,
             .toggle_colorbar,
+            .toggle_compare_hud,
             .open_background,
             .show_shortcuts,
             .show_about,
@@ -1843,7 +2371,7 @@ fn handleStudioUiAction(
             };
             const aspect = studioHostFitAspect(host, &loader.layers);
             cam.applyPresetAspect(fit_box, preset, aspect);
-            host.fit_aspect = aspect;
+            studioRememberFit(host, cam, aspect);
         },
         .fit_camera => {
             // ［全体表示］: same bounds as ［等角］, but the view angles stay (`FR-006`).
@@ -1855,7 +2383,7 @@ fn handleStudioUiAction(
             if (fit_box.isValid()) {
                 const aspect = studioHostFitAspect(host, &loader.layers);
                 cam.fitBoundsKeepOrientationAspect(fit_box, aspect);
-                host.fit_aspect = aspect;
+                studioRememberFit(host, cam, aspect);
             }
         },
         .toggle_slice => {
@@ -1889,13 +2417,6 @@ fn handleStudioUiAction(
             // Also the FPS popup choice (5 - 120 fps).
             ctrl.setFps(fps);
         },
-        .set_representation => |mode| {
-            // The worker re-commits the current step for the new request; that
-            // upload builds the wireframe edge buffer when needed. Extra layers in
-            // `.auto` are uploaded again by `syncExtraLayers` when they need edges.
-            vk.display.representation = mode;
-            _ = ctrl.setRepresentation(mode);
-        },
         .set_background_preset => |preset| {
             vk.display.setBackgroundPreset(preset);
         },
@@ -1925,7 +2446,12 @@ fn handleStudioUiAction(
             }
         },
         .set_time_axis => |id| {
-            // The worker calls `selectTimeAxis` for the new request.
+            // Chosen by name; the worker gives it to every layer (`013` FR-032).
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                loader.chooseTimeAxisLocked(id);
+            }
             _ = ctrl.setTimeAxis(id);
         },
         .scan_time_sources => {
@@ -1934,6 +2460,8 @@ fn handleStudioUiAction(
                 defer loader.mutex.unlock(io);
                 const present = loader.primarySeq() != null;
                 if (present) loader.scan_requested = true;
+                // The user asked for this scan: its candidates toast is shown.
+                loader.scan_quiet = false;
                 break :blk present;
             };
             if (has_seq) {
@@ -1957,13 +2485,45 @@ fn handleStudioUiAction(
             overlay.openExportModal(.video);
         },
         .export_media => |req| {
+            // `012` FR-028: a video file that cannot be made fails first, with
+            // its EXP-020 sentence; no ffmpeg is asked and nothing is rendered.
+            if (studioVideoOutputCheck(io, gpa, req, overlay, text)) return;
+            // `012` FR-001: a video whose ffmpeg cannot encode it asks first;
+            // nothing is rendered or written.
+            if (studioVideoPrecheck(io, gpa, req.settings, host.ffmpeg_candidates)) |prompt| {
+                overlay.showExportFallbackPrompt(prompt);
+                host.pending_fallback = req;
+                // `ffmpeg -encoders` ran (blocking).
+                host.blocked = true;
+                return;
+            }
             // Not exported in this frame: the event loop first presents one frame
             // showing 「書き出し中...」 (`exportProgressFlushInv`), then runs it.
             if (overlay.exportModalPhase() != .exporting_progress) overlay.beginExportProgress();
             host.pending_export = req;
         },
+        .export_fallback_accept => {
+            // The kept video request, as a PNG sequence (`<名前>_frames`).
+            var req = host.pending_fallback orelse {
+                reportExportFailure(overlay, text, "書き出しの設定が見つかりません", .{});
+                return;
+            };
+            host.pending_fallback = null;
+            req.settings.setFormat(.png_sequence);
+            if (overlay.exportModalPhase() != .exporting_progress) overlay.beginExportProgress();
+            host.pending_export = req;
+        },
+        // `012` US3: declared only.
+        .toggle_compare_hud_collapsed => {},
         .toggle_layer_panel => {
             // The overlay has already flipped the panel; only a redraw is needed.
+        },
+        // `013`: the overlay has already opened the modal, category, or list;
+        // only a redraw is needed.
+        .open_preferences, .prefs_select_category, .open_dropdown => {},
+        // `013` FR-030: the screen and the GUI export draw the panes with it.
+        .set_pane_split => |split| {
+            loader.layers.comparison.pane_split = split;
         },
         .layer_add_files => {
             var res = showNativeDialog(io, gpa, .{ .kind = .open_file, .title = "レイヤーに追加するファイル" });
@@ -2008,7 +2568,14 @@ fn handleStudioUiAction(
             if (index < vk.slotCount()) vk.setSlotVisible(index, visible) catch {};
             syncLiveSlotAppearances(vk, lm);
             host.catalog_dirty = true;
-            if (visible or ctrl.latestParams().slice.enabled) {
+            // `013` FR-032: hiding the layers that have the axis puts the others
+            // on the step order, which only the worker does.
+            const time_axis_named = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                break :blk loader.shownTimeAxisName() != null;
+            };
+            if (visible or ctrl.latestParams().slice.enabled or time_axis_named) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
@@ -2114,7 +2681,7 @@ fn handleStudioUiAction(
             if (vk.unionVisibleBBox()) |ub| {
                 const aspect = studioHostFitAspect(host, &loader.layers);
                 cam.applyPresetAspect(ub, .isometric, aspect);
-                host.fit_aspect = aspect;
+                studioRememberFit(host, cam, aspect);
             }
             if (ctrl.latestParams().slice.enabled) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
@@ -2126,7 +2693,7 @@ fn handleStudioUiAction(
             if (vk.unionVisibleBBox()) |ub| {
                 const aspect = studioHostFitAspect(host, &loader.layers);
                 cam.applyPresetAspect(ub, .isometric, aspect);
-                host.fit_aspect = aspect;
+                studioRememberFit(host, cam, aspect);
             }
             if (ctrl.latestParams().slice.enabled) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
@@ -2141,7 +2708,7 @@ fn handleStudioUiAction(
         .layer_set_tint => |req_tint| {
             const lm = &loader.layers;
             const index = lm.findIndexById(req_tint.id) orelse return;
-            lm.setTintPaletteIndex(index, req_tint.palette_index) catch {};
+            lm.setTintSwatchIndex(index, req_tint.palette_index) catch {};
             // Choosing a swatch also selects solid tint mode, so the color shows at once.
             lm.setColorMode(index, .solid_tint) catch {};
             syncLiveSlotAppearances(vk, lm);
@@ -2167,6 +2734,68 @@ fn handleStudioUiAction(
     }
 }
 
+/// `012` FR-028: shows the failure modal with the EXP-020 sentence and returns
+/// true when `req` is a video whose output file cannot be made (the same path
+/// the export would use, `exportFromStudioModalFitted`). A missing folder is
+/// left to the export, which makes it first.
+fn studioVideoOutputCheck(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    req: studio_overlay.ExportRequest,
+    overlay: *studio_overlay.StudioOverlay,
+    text: StudioText,
+) bool {
+    if (req.settings.format.kind() != .video) return false;
+    const desired_path = video_exporter.buildOutputPathAlloc(gpa, req.dir, req.file_name, req.settings.format) catch return false;
+    defer gpa.free(desired_path);
+    const output_path = video_exporter.resolveNonClobberPathAlloc(io, gpa, desired_path) catch return false;
+    defer gpa.free(output_path);
+    var failure: video_exporter.WriteFailure = .{};
+    video_exporter.checkVideoOutputWritable(io, output_path, &failure) catch |err| {
+        if (err == error.FileNotFound) return false;
+        var reason_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
+        if (video_exporter.formatWriteFailure(&reason_buf, err, &failure)) |reason| {
+            overlay.finishExportFailed(reason) catch text.toast("{s}", .{reason});
+        } else {
+            reportExportFailure(overlay, text, "書き出しに失敗しました: {s}", .{@errorName(err)});
+        }
+        return true;
+    };
+    return false;
+}
+
+/// `012` FR-001: the `confirm_fallback` prompt when `settings` is a video that
+/// no ffmpeg in `candidates` can encode (the same choice as the export,
+/// `ffmpeg_job.checkVideoFfmpeg`), else `null` (not a video, usable, or a
+/// container / codec error the export reports itself).
+fn studioVideoPrecheck(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    settings: studio_overlay.ExportSettings,
+    candidates: []const ffmpeg_locator.Candidate,
+) ?studio_overlay.FallbackPrompt {
+    if (settings.format.kind() != .video) return null;
+    const codec = video_exporter.resolveVideoCodec(settings.format, settings.video_codec) catch return null;
+    const check = ffmpeg_job.checkVideoFfmpeg(candidates, codec, ffmpeg_job.ProbeCtx{ .io = io, .gpa = gpa }, ffmpeg_job.probeWithCtx);
+    if (check.usable()) return null;
+    return studio_overlay.FallbackPrompt.init(check.reason, codec, check.tried);
+}
+
+/// The `confirm_fallback` prompt for a video export that returned `reason`
+/// (`012` FR-004; the exporter has already deleted the partial file). The
+/// places are checked again to list the ones tried.
+fn studioFallbackPromptAfter(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    reason: video_exporter.FallbackReason,
+    settings: studio_overlay.ExportSettings,
+    candidates: []const ffmpeg_locator.Candidate,
+) ?studio_overlay.FallbackPrompt {
+    const codec = video_exporter.resolveVideoCodec(settings.format, settings.video_codec) catch return null;
+    const check = ffmpeg_job.checkVideoFfmpeg(candidates, codec, ffmpeg_job.ProbeCtx{ .io = io, .gpa = gpa }, ffmpeg_job.probeWithCtx);
+    return studio_overlay.FallbackPrompt.init(reason, codec, check.tried);
+}
+
 /// Shows the export failure modal with `fmt`, or a toast if that runs out of memory.
 fn reportExportFailure(
     overlay: *studio_overlay.StudioOverlay,
@@ -2185,6 +2814,9 @@ fn reportExportFailure(
 const StudioExportExit = struct {
     /// The window was asked to close during the export (`closeDeferredInv`).
     close_requested: bool = false,
+    /// The video could not be encoded: the overlay is in `confirm_fallback`
+    /// and the caller keeps the request (`StudioHost.pending_fallback`).
+    fallback_prompt: bool = false,
 };
 
 /// Export modal ［書き出し］: renders with the modal settings into the chosen
@@ -2193,7 +2825,8 @@ const StudioExportExit = struct {
 /// leaves `exporting_progress`: the completion modal shows the full saved path
 /// (and any PNG-sequence fallback, or the vector SVG over-limit warning), and
 /// every failure shows the failure modal (a failed write as its
-/// `formatWriteFailure` sentence alone). Size, motion, and frame count come
+/// `formatWriteFailure` sentence alone), except a video ffmpeg could not
+/// encode, which asks about a PNG sequence (`confirm_fallback`, `012` FR-004). Size, motion, and frame count come
 /// from `studio_overlay.resolveGuiExport`; `win_w` x `win_h` matters only for
 /// 「3D 表示の大きさ」 (the w and h of `studioSceneRect`), and
 /// the progress card stays at the swapchain size whatever the export size
@@ -2265,6 +2898,9 @@ fn exportFromStudioModalFitted(
     const multi_layer = lm.layerCount() >= 2;
 
     const pb = ctrl.playbackSnapshot();
+    // The time axis of the screen on every layer, by name; `pb.time_axis_id`
+    // is a candidate, not an axis of layer 0 (`013` FR-032).
+    loader.applyTimeAxisLocked(pb.time_axis_id);
     const sc = ctrl.debugState().latest_req.slice;
     // The shared timeline (`globalTotalSteps()` with two or more layers), the
     // same count the modal shows.
@@ -2290,10 +2926,12 @@ fn exportFromStudioModalFitted(
         .show_hud = true,
         // The latest selection, even if the worker has not rendered it yet.
         .active_scalar_idx = pb.active_scalar_idx,
-        .time_axis_id = pb.time_axis_id,
+        .time_axis_id = seq_ptr.activeTimeAxis(),
         .ffmpeg_candidates = ffmpeg_candidates,
     };
     var cfg = req.settings.applyTo(base_cfg);
+    // `012` FR-002: never switch to a PNG sequence silently; a failure asks.
+    cfg.ffmpeg_fallback = .fail;
     // Use the layered comparison export path whenever multiple layers are present
     // or the single layer uses non-default comparison appearance (opacity / tint / offset).
     cfg.layers = if (multi_layer or hasCustomLayerComparison(lm)) lm else null;
@@ -2302,7 +2940,7 @@ fn exportFromStudioModalFitted(
     // The screen's distance carries k(fit_aspect); the export's size wants
     // k(its aspect) (FR-032, plan Design 1.1).
     var export_cam = cam.*;
-    export_cam.distance *= studioExportFitFactor(plan.width, plan.height, lm.comparison.layout == .side_by_side, lm.visibleLayerCount(), fit_aspect, cam.fov_y_rad);
+    export_cam.distance *= studioExportFitFactorSplit(plan.width, plan.height, lm.comparison.layout == .side_by_side, lm.visibleLayerCount(), lm.comparison.pane_split, fit_aspect, cam.fov_y_rad);
     const exported = video_exporter.exportMedia(
         io,
         gpa,
@@ -2316,8 +2954,23 @@ fn exportFromStudioModalFitted(
     // Success shows 「total / total」 before the completion modal (SC-008-1).
     if (exported) |r| presenter.finish(r.frames_written) else |_| {}
     // Clicks and keys still queued must not reach the result modal (`noStaleInputInv`).
-    const exit: StudioExportExit = .{ .close_requested = presenter.leave() };
+    var exit: StudioExportExit = .{ .close_requested = presenter.leave() };
     var res = exported catch |err| {
+        // `012` FR-004: ffmpeg failed (or vanished since the check): ask
+        // whether to write a PNG sequence instead.
+        const fallback_reason: ?video_exporter.FallbackReason = switch (err) {
+            error.FfmpegFailed => .ffmpeg_failed,
+            error.FfmpegNotFound => .ffmpeg_not_found,
+            error.FfmpegEncoderUnavailable => .encoder_unavailable,
+            else => null,
+        };
+        if (fallback_reason) |reason| {
+            if (studioFallbackPromptAfter(io, gpa, reason, req.settings, ffmpeg_candidates)) |prompt| {
+                overlay.showExportFallbackPrompt(prompt);
+                exit.fallback_prompt = true;
+                return exit;
+            }
+        }
         var reason_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
         if (video_exporter.formatWriteFailure(&reason_buf, err, &failure)) |reason| {
             overlay.finishExportFailed(reason) catch text.toast("{s}", .{reason});
@@ -2353,6 +3006,10 @@ const StudioHudFields = struct {
     vertex_count: usize,
     cell_count: usize,
     step_time: f64,
+    /// `step_time` is a widened f32 (`LayerStats.step_time_float32`, 013 FR-025).
+    step_time_float32: bool = false,
+    /// The layer has no time axis of the chosen name (`LayerStats.step_time_missing`, `013` FR-032).
+    step_time_missing: bool = false,
 };
 
 /// HUD fields of the active row of `rows` when two or more layers are loaded,
@@ -2372,6 +3029,8 @@ fn activeLayerHudFields(
             .vertex_count = row.stats.vertex_count,
             .cell_count = row.stats.cell_count,
             .step_time = row.stats.step_time,
+            .step_time_float32 = row.stats.step_time_float32,
+            .step_time_missing = row.stats.step_time_missing,
         };
     }
     return primary;
@@ -4324,6 +4983,198 @@ test "T089: 「グリッド床を表示」 and 「境界ボックスを表示」
     try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
 }
 
+test "013 T030: 「表示」→「比較サマリを表示」 turns comparison.show_compare_hud off and on through the host (FR-018)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+
+    try std.testing.expect(env.loader.layers.comparison.show_compare_hud);
+    for ([_]bool{ false, true }) |want| {
+        var rows: StudioLayerRows = .{};
+        rows.refresh(&env.loader.layers);
+        var st = testUiState(1280, 720, .{}, 1.0);
+        st.has_dataset = true;
+        st.layers = rows.view();
+        st.layer_count = rows.count;
+        st.comparison = env.loader.layers.comparison;
+        // Open 「表示」 and press the item, as the pointer does.
+        const view_r = env.overlay.uiControlRect(st, .{ .menu = .view }).?;
+        _ = env.overlay.handlePointerDown(view_r.x + view_r.w * 0.5, view_r.y + view_r.h * 0.5, st);
+        _ = env.overlay.handlePointerUp(view_r.x + view_r.w * 0.5, view_r.y + view_r.h * 0.5, st);
+        const item_r = env.overlay.uiControlRect(st, .{ .command = .toggle_compare_hud }).?;
+        const down = env.overlay.handlePointerDown(item_r.x + item_r.w * 0.5, item_r.y + item_r.h * 0.5, st);
+        _ = env.overlay.handlePointerUp(item_r.x + item_r.w * 0.5, item_r.y + item_r.h * 0.5, st);
+        try std.testing.expectEqual(studio_overlay.UiAction.toggle_compare_hud, down.action);
+        try testT087Act(&env, &host, down.action);
+        try std.testing.expectEqual(want, env.loader.layers.comparison.show_compare_hud);
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "013 T032: the panels, the four kinds of preferences and both lists draw with no validation error at 800x600, 960x540 and 1280x720 by 1.0, 1.25, 1.5 and 2.0, scrolled to the start and to the end, on llvmpipe (FR-019, SC-011-2)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = 64,
+        .height = 64,
+    });
+    defer ctx.deinit();
+    const rows = [_]studio_overlay.LayerRowView{
+        .{ .id = 1, .name = "a.vtu", .visible = true, .representation = .auto, .step_count = 10, .active = true },
+        .{ .id = 2, .name = "b.vtu", .visible = true, .representation = .surface, .step_count = 10, .active = false },
+    };
+    // More choices than the rows shown, one name too long for its button.
+    var scalars: [10]studio_overlay.ScalarChoice = undefined;
+    var times: [10]studio_overlay.TimeAxisChoice = undefined;
+    const names = [_][]const u8{ "pressure_coefficient_time_averaged_over_last_cycle", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9" };
+    for (names, &scalars, &times) |name, *s, *t| {
+        s.* = .{ .domain = .point, .name = name };
+        t.* = .{ .kind = .csv_column, .name = name };
+    }
+    const sizes = [_][2]u32{ .{ 800, 600 }, .{ 960, 540 }, .{ 1280, 720 } };
+    const scales = [_]f32{ 1.0, 1.25, 1.5, 2.0 };
+    var frames: u32 = 0;
+    for (sizes) |size| for (scales) |scale| for (std.enums.values(studio_overlay.StudioOverlay.FitScene)) |scene| for ([_]bool{ false, true }) |to_end| {
+        errdefer std.debug.print("T032 {d}x{d}@{d} {t} to_end={}\n", .{ size[0], size[1], scale, scene, to_end });
+        const w: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(size[0])) * scale));
+        const h: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(size[1])) * scale));
+        var st = testUiState(w, h, ctx.display, scale);
+        st.total_steps = 10;
+        st.layers = &rows;
+        st.layer_count = rows.len;
+        st.scalar_choices = &scalars;
+        st.time_axis_choices = &times;
+        st.wide_lines_supported = ctx.supportsWideLines();
+        var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 1024);
+        defer overlay.deinit();
+        try std.testing.expect(try overlay.openFitScene(scene, st, to_end));
+        const verts = try overlay.buildVertices(st);
+        try ctx.ensureOffscreenExtent(w, h);
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), verts);
+        const frame = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = .{} });
+        gpa.free(frame);
+        try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+        frames += 1;
+    };
+    try std.testing.expectEqual(@as(u32, 3 * 4 * 7 * 2), frames);
+}
+
+test "013 T024: while the preferences are open, studioModalOpen is true and the menu shortcuts (Ctrl+O) do not run; Esc closes them (FR-014)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const steps = try testWriteGuiCubeSeries(io, gpa, root, 1);
+    defer testFreePaths(gpa, steps);
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+
+    var st = testUiState(1280, 720, .{}, 1.0);
+    st.has_dataset = true;
+    for ([_]menu_model.Command{ .open_settings, .open_background }) |cmd| {
+        errdefer std.debug.print("  ^ T024 {s}\n", .{@tagName(cmd)});
+        try std.testing.expect(!studioModalOpen(&env.overlay));
+        try std.testing.expectEqual(StudioKeyAction{ .command = .open_file }, testT064Key(.character, 'o', .{ .ctrl = true }, .linux, studioModalOpen(&env.overlay), false, false));
+        // Menu, gear and Ctrl+, : the overlay opens the screen itself.
+        const act = env.overlay.runKeyCommand(cmd, st);
+        try std.testing.expect(env.overlay.isPreferencesOpen());
+        try testT087Act(&env, &host, act);
+        try std.testing.expect(studioModalOpen(&env.overlay));
+        try std.testing.expect(testT064Key(.character, 'o', .{ .ctrl = true }, .linux, studioModalOpen(&env.overlay), false, false) != .command);
+        // Esc closes the screen and the shortcuts work again.
+        try std.testing.expect(env.overlay.handleEscape());
+        try std.testing.expect(!env.overlay.isPreferencesOpen());
+        try std.testing.expect(!studioModalOpen(&env.overlay));
+    }
+}
+
+/// Presses `control` of `env.overlay` (down, then up) the way the pointer
+/// does, and returns the action of the press (`.none` when neither gave one).
+fn test013Press(env: *GuiExportTestEnv, st: studio_overlay.UiSnapshotState, control: studio_overlay.UiControl) !studio_overlay.UiAction {
+    const r = env.overlay.uiControlRect(st, control) orelse return error.TestControlNotShown;
+    const x = r.x + r.w * 0.5;
+    const y = r.y + r.h * 0.5;
+    const down = env.overlay.handlePointerDown(x, y, st);
+    const up = env.overlay.handlePointerUp(x, y, st);
+    return if (down.action != .none) down.action else up.action;
+}
+
+/// The Studio loop's snapshot of `env` with its layers, playback and display.
+fn test013State(env: *GuiExportTestEnv, rows: *StudioLayerRows) studio_overlay.UiSnapshotState {
+    rows.refresh(&env.loader.layers);
+    const pb = env.ctrl.playbackSnapshot();
+    var st = testUiState(1280, 720, env.ctx.display, 1.0);
+    st.has_dataset = true;
+    st.layers = rows.view();
+    st.layer_count = rows.count;
+    st.comparison = env.loader.layers.comparison;
+    st.fps = pb.fps;
+    st.loop_enabled = pb.loop_enabled;
+    return st;
+}
+
+test "013 T024: the parts of the preferences reach the host: fps and loop to ctrl, the display switches to DisplayConfig and the comparison (FR-014, FR-015)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+    var rows: StudioLayerRows = .{};
+
+    // 再生: fps 5 (the first choice) and the loop switch.
+    try testT087Act(&env, &host, env.overlay.runKeyCommand(.open_settings, test013State(&env, &rows)));
+    try std.testing.expect(env.overlay.isPreferencesOpen());
+    _ = try test013Press(&env, test013State(&env, &rows), .{ .prefs = .{ .category = .playback } });
+    const fps_act = try test013Press(&env, test013State(&env, &rows), .{ .prefs = .{ .fps = 0 } });
+    try std.testing.expect(std.meta.eql(studio_overlay.UiAction{ .set_fps = studio_overlay.fps_popup_presets[0] }, fps_act));
+    try testT087Act(&env, &host, fps_act);
+    try std.testing.expectEqual(studio_overlay.fps_popup_presets[0], env.ctrl.playbackSnapshot().fps);
+    const loop_before = env.ctrl.playbackSnapshot().loop_enabled;
+    const loop_act = try test013Press(&env, test013State(&env, &rows), .{ .prefs = .{ .toggle = .loop } });
+    try std.testing.expectEqual(studio_overlay.UiAction.toggle_loop, loop_act);
+    try testT087Act(&env, &host, loop_act);
+    try std.testing.expectEqual(!loop_before, env.ctrl.playbackSnapshot().loop_enabled);
+
+    // 表示: grid floor, bounding box and the comparison summary.
+    _ = try test013Press(&env, test013State(&env, &rows), .{ .prefs = .{ .category = .display } });
+    try std.testing.expect(!env.ctx.display.show_grid_floor and !env.ctx.display.show_bounds_box);
+    for ([_]studio_overlay.UiControl{ .{ .prefs = .{ .toggle = .grid_floor } }, .{ .prefs = .{ .toggle = .bounds_box } } }) |control| {
+        const act = try test013Press(&env, test013State(&env, &rows), control);
+        try testT087Act(&env, &host, act);
+    }
+    try std.testing.expect(env.ctx.display.show_grid_floor and env.ctx.display.show_bounds_box);
+    try std.testing.expect(env.loader.layers.comparison.show_compare_hud);
+    const hud_act = try test013Press(&env, test013State(&env, &rows), .{ .prefs = .{ .toggle = .compare_hud } });
+    try std.testing.expectEqual(studio_overlay.UiAction.toggle_compare_hud, hud_act);
+    try testT087Act(&env, &host, hud_act);
+    try std.testing.expect(!env.loader.layers.comparison.show_compare_hud);
+    // The screen stays open through the presses.
+    try std.testing.expect(env.overlay.isPreferencesOpen());
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
 /// Wide plate x 0..4, y 0..1 at z = 0 (SC-011-12).
 const test_plate_box: soa.BoundingBox = .{ .min = .{ 0, 0, 0 }, .max = .{ 4, 1, 0 } };
 
@@ -4392,6 +5243,276 @@ fn testT087Act(env: *GuiExportTestEnv, host: *StudioHost, act: studio_overlay.Ui
     try handleStudioUiAction(&env.ctx, env.io, env.gpa, act, &env.overlay, &env.ctrl, &env.loader, &env.cam, host, env.text(), &has_dataset, &has_fitted_cam);
 }
 
+/// Runs the request `host.pending_export` the way the event loop does after
+/// the 「書き出し中...」 frame, keeping it as `pending_fallback` when the
+/// export ends in `confirm_fallback` (`012` FR-004).
+fn test012RunPending(env: *GuiExportTestEnv, host: *StudioHost) !StudioExportExit {
+    const req = host.pending_export orelse return error.TestExpectedPendingExport;
+    host.pending_export = null;
+    var clk: TestProgressClock = .{ .step_ns = 40_000_000 };
+    var screen: TestProgressScreen = .{ .gpa = env.gpa, .clock = &clk };
+    defer screen.deinit();
+    var p = screen.presenter();
+    const exit = exportFromStudioModal(&env.ctx, &p, env.io, env.gpa, req, &env.overlay, &env.ctrl, &env.loader, &env.cam, env.text(), 64, 64, host.ffmpeg_candidates);
+    if (exit.fallback_prompt) host.pending_fallback = req;
+    return exit;
+}
+
+/// ［書き出し］ in the export modal: the overlay shows 「書き出し中...」 and
+/// returns its request, which the host handles.
+fn test012Submit(env: *GuiExportTestEnv, host: *StudioHost) !void {
+    const req: studio_overlay.ExportRequest = .{
+        .settings = env.overlay.export_settings,
+        .dir = env.overlay.exportDir(),
+        .file_name = env.overlay.exportFileName(),
+    };
+    env.overlay.beginExportProgress();
+    try testT087Act(env, host, .{ .export_media = req });
+}
+
+/// Nothing named `name` (file or folder) is in `dir`.
+fn test012Absent(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
+    errdefer std.debug.print("{s} exists\n", .{name});
+    try std.testing.expectError(error.FileNotFound, dir.statFile(io, name, .{}));
+}
+
+test "GUI export asks before a video no ffmpeg can encode: PNG sequence, ［やめる］・Esc・scrim keep the settings, a failure in the middle asks again (012 T011, FR-001..FR-004, SC-001)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "out");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const out_dir = try std.fs.path.join(gpa, &.{ root, "out" });
+    defer gpa.free(out_dir);
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 3);
+    defer testFreePaths(gpa, steps);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+    const missing = [_]ffmpeg_locator.Candidate{
+        .{ .path = "/nonexistent/p3-012/ffmpeg", .source = .bundled },
+        .{ .path = "/nonexistent/p3-012/bin/ffmpeg", .source = .path },
+    };
+    var host: StudioHost = .{ .ffmpeg_candidates = &missing };
+    defer host.dropUndo(gpa);
+    const ui = testUiState(1280, 720, .{}, 1.0);
+
+    env.overlay.openExportModal(.video);
+    env.overlay.export_settings.setFormat(.mp4);
+    env.overlay.export_settings.crf = 30;
+    try env.overlay.setExportDir(out_dir);
+    try env.overlay.setExportFileName("clip");
+    const settings_before = env.overlay.export_settings;
+
+    // Not usable: asks; nothing is rendered (no export pending) or written.
+    try test012Submit(&env, &host);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.confirm_fallback, env.overlay.exportModalPhase());
+    try std.testing.expect(host.pending_export == null);
+    try std.testing.expect(host.pending_fallback != null);
+    const prompt = env.overlay.export_fallback.?;
+    try std.testing.expectEqual(video_exporter.FallbackReason.ffmpeg_not_found, prompt.reason);
+    try std.testing.expectEqual(@as(u8, 2), prompt.tried_count);
+    try std.testing.expectEqualStrings("/nonexistent/p3-012/bin/ffmpeg", prompt.tried[1].path);
+    try std.testing.expectEqual(settings_before.video_codec, prompt.codec);
+    try test012Absent(io, out, "clip.mp4");
+    try test012Absent(io, out, "clip_frames");
+    // A modal: shortcuts do not run (Ctrl+O), Esc goes to the prompt.
+    try std.testing.expect(studioModalOpen(&env.overlay));
+    try std.testing.expect(testT064Key(.character, 'o', .{ .ctrl = true }, .linux, studioModalOpen(&env.overlay), false, false) != .command);
+    try std.testing.expectEqual(StudioEscapeTarget.export_result, studioEscapeTarget(.confirm_fallback, false, false, false));
+
+    // ［やめる］, Esc, and the scrim: back to the settings, kept as they were.
+    const Cancel = enum { button, escape, scrim };
+    for (std.enums.values(Cancel)) |how| {
+        if (env.overlay.exportModalPhase() != .confirm_fallback) try test012Submit(&env, &host);
+        try std.testing.expectEqual(studio_overlay.ExportModalPhase.confirm_fallback, env.overlay.exportModalPhase());
+        const card = env.overlay.exportResultCard(env.overlay.computeLayout(ui));
+        switch (how) {
+            .button => {
+                const r = studio_overlay.StudioOverlay.pickerCloseRect(card);
+                const down = env.overlay.handlePointerDown(r.x + r.w * 0.5, r.y + r.h * 0.5, ui);
+                _ = env.overlay.handlePointerUp(r.x + r.w * 0.5, r.y + r.h * 0.5, ui);
+                try std.testing.expect(down.action == .none and down.visual_changed);
+            },
+            .escape => try std.testing.expect(env.overlay.handleEscape()),
+            .scrim => {
+                const down = env.overlay.handlePointerDown(4.0, 4.0, ui);
+                _ = env.overlay.handlePointerUp(4.0, 4.0, ui);
+                try std.testing.expect(down.action == .none and down.visual_changed);
+            },
+        }
+        errdefer std.debug.print("cancel by {t}\n", .{how});
+        try std.testing.expectEqual(studio_overlay.ExportModalPhase.configuring, env.overlay.exportModalPhase());
+        try std.testing.expect(env.overlay.isExportModalOpen());
+        try std.testing.expectEqual(settings_before, env.overlay.export_settings);
+        try std.testing.expectEqualStrings(out_dir, env.overlay.exportDir());
+        try std.testing.expectEqualStrings("clip", env.overlay.exportFileName());
+        try std.testing.expect(host.pending_export == null);
+        try test012Absent(io, out, "clip.mp4");
+        try test012Absent(io, out, "clip_frames");
+    }
+
+    // ［連番PNG で書き出す］: the same request as a PNG sequence, `clip_frames`.
+    try test012Submit(&env, &host);
+    {
+        const card = env.overlay.exportResultCard(env.overlay.computeLayout(ui));
+        const r = studio_overlay.StudioOverlay.exportFallbackAcceptRect(card);
+        const down = env.overlay.handlePointerDown(r.x + r.w * 0.5, r.y + r.h * 0.5, ui);
+        _ = env.overlay.handlePointerUp(r.x + r.w * 0.5, r.y + r.h * 0.5, ui);
+        try std.testing.expect(down.action == .export_fallback_accept);
+        try testT087Act(&env, &host, down.action);
+    }
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.exporting_progress, env.overlay.exportModalPhase());
+    try std.testing.expect(host.pending_fallback == null);
+    try std.testing.expectEqual(video_exporter.ExportFormat.png_sequence, host.pending_export.?.settings.format);
+    const seq_exit = try test012RunPending(&env, &host);
+    try std.testing.expect(!seq_exit.fallback_prompt);
+    const seq_path = try env.expectCompleted("accept");
+    try std.testing.expectEqualStrings("clip_frames", std.fs.path.basename(seq_path));
+    try std.testing.expect(testFrameExists(io, seq_path, 3, 0));
+    try test012Absent(io, out, "clip.mp4");
+    // The modal's own settings stay MP4.
+    try std.testing.expectEqual(video_exporter.ExportFormat.mp4, env.overlay.export_settings.format);
+    env.overlay.dismissExportResult();
+
+    if (builtin.os.tag != .linux) return;
+
+    // Usable: as before (no question, the video is written).
+    const fake_ok = try std.fs.path.join(gpa, &.{ root, "ffmpeg_ok" });
+    defer gpa.free(fake_ok);
+    try video_exporter.writeFakeFfmpeg(io, fake_ok, test_ffmpeg_keep_args);
+    const ok = [_]ffmpeg_locator.Candidate{.{ .path = fake_ok, .source = .option }};
+    host.ffmpeg_candidates = &ok;
+    env.overlay.openExportModal(.video);
+    try env.overlay.setExportFileName("good");
+    try test012Submit(&env, &host);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.exporting_progress, env.overlay.exportModalPhase());
+    try std.testing.expectEqual(video_exporter.ExportFormat.mp4, host.pending_export.?.settings.format);
+    _ = try test012RunPending(&env, &host);
+    const video = try env.expectCompleted("usable");
+    try std.testing.expectEqualStrings("good.mp4", std.fs.path.basename(video));
+    env.overlay.dismissExportResult();
+
+    // Usable but no H.265 encoder: encoder_unavailable, naming the codec.
+    env.overlay.openExportModal(.video);
+    try std.testing.expect(env.overlay.export_settings.setCodec(.h265));
+    try test012Submit(&env, &host);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.confirm_fallback, env.overlay.exportModalPhase());
+    try std.testing.expectEqual(video_exporter.FallbackReason.encoder_unavailable, env.overlay.export_fallback.?.reason);
+    try std.testing.expectEqual(video_exporter.VideoCodec.h265, env.overlay.export_fallback.?.codec);
+    try std.testing.expectEqual(@as(u8, 1), env.overlay.export_fallback.?.tried_count);
+    env.overlay.dismissExportResult();
+    try std.testing.expect(env.overlay.export_settings.setCodec(.av1));
+
+    // ffmpeg fails in the middle: asks again (ffmpeg_failed), the partial
+    // video is gone; ［連番PNG で書き直す］ writes `broken_frames`.
+    const fake_fail = try std.fs.path.join(gpa, &.{ root, "ffmpeg_fail" });
+    defer gpa.free(fake_fail);
+    try video_exporter.writeFakeFfmpeg(io, fake_fail, ": > \"$out\"\nhead -c 100000 > /dev/null\nexit 1");
+    const failing = [_]ffmpeg_locator.Candidate{.{ .path = fake_fail, .source = .env }};
+    host.ffmpeg_candidates = &failing;
+    try env.overlay.setExportFileName("broken");
+    try test012Submit(&env, &host);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.exporting_progress, env.overlay.exportModalPhase());
+    const fail_exit = try test012RunPending(&env, &host);
+    try std.testing.expect(fail_exit.fallback_prompt);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.confirm_fallback, env.overlay.exportModalPhase());
+    const failed_prompt = env.overlay.export_fallback.?;
+    try std.testing.expectEqual(video_exporter.FallbackReason.ffmpeg_failed, failed_prompt.reason);
+    try std.testing.expectEqual(@as(u8, 1), failed_prompt.tried_count);
+    try std.testing.expectEqualStrings(fake_fail, failed_prompt.tried[0].path);
+    try test012Absent(io, out, "broken.mp4");
+    try test012Absent(io, out, "broken_frames");
+    try testT087Act(&env, &host, .export_fallback_accept);
+    _ = try test012RunPending(&env, &host);
+    const rewritten = try env.expectCompleted("rewrite");
+    try std.testing.expectEqualStrings("broken_frames", std.fs.path.basename(rewritten));
+    try test012Absent(io, out, "broken.mp4");
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "GUI video into a folder without write permission shows the EXP-020 sentence, not the PNG-sequence prompt, and starts no ffmpeg (012 T049, FR-028)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // `chmod` does not stop root.
+    if (std.os.linux.geteuid() == 0) {
+        std.debug.print("012 T049 GUI permission: 未確認（root では chmod が効かない）\n", .{});
+        return;
+    }
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    _ = try tmp.dir.createDirPathStatus(io, "ro", .fromMode(0o555));
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const ro_dir = try std.fs.path.join(gpa, &.{ root, "ro" });
+    defer gpa.free(ro_dir);
+    var ro = try tmp.dir.openDir(io, "ro", .{});
+    defer ro.close(io);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 3);
+    defer testFreePaths(gpa, steps);
+    const fake = try std.fs.path.join(gpa, &.{ root, "ffmpeg" });
+    defer gpa.free(fake);
+    const mark = try std.fs.path.join(gpa, &.{ root, "ffmpeg-started" });
+    defer gpa.free(mark);
+    try video_exporter.writeMarkingFakeFfmpeg(io, gpa, fake, mark);
+    const candidates = [_]ffmpeg_locator.Candidate{.{ .path = fake, .source = .option }};
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+    var host: StudioHost = .{ .ffmpeg_candidates = &candidates };
+    defer host.dropUndo(gpa);
+
+    // ［書き出し］: the failure modal with the sentence, no prompt, no export.
+    env.overlay.openExportModal(.video);
+    env.overlay.export_settings.setFormat(.mp4);
+    try env.overlay.setExportDir(ro_dir);
+    try env.overlay.setExportFileName("clip");
+    try test012Submit(&env, &host);
+    if (host.pending_export != null) _ = try test012RunPending(&env, &host);
+    {
+        errdefer std.debug.print("submit: {t}: {s}\n", .{ env.overlay.exportModalPhase(), env.overlay.export_result_text.items });
+        try std.testing.expectEqual(studio_overlay.ExportModalPhase.failed, env.overlay.exportModalPhase());
+        const want = try std.fmt.allocPrint(gpa, "保存先に書き込む権限がありません: {s}/clip.mp4（AccessDenied）", .{ro_dir});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, env.overlay.export_result_text.items);
+    }
+    try std.testing.expect(host.pending_fallback == null);
+    try std.testing.expect(env.overlay.export_fallback == null);
+    try test012Absent(io, ro, "clip.mp4");
+    try test012Absent(io, ro, "clip_frames");
+    try test012Absent(io, tmp.dir, "ffmpeg-started");
+    env.overlay.dismissExportResult();
+
+    // The export body alone (no check at ［書き出し］) fails the same way.
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.webm);
+    env.exportGui(settings, ro_dir, "body", 64, 64, &candidates);
+    {
+        errdefer std.debug.print("body: {t}: {s}\n", .{ env.overlay.exportModalPhase(), env.overlay.export_result_text.items });
+        try std.testing.expectEqual(studio_overlay.ExportModalPhase.failed, env.overlay.exportModalPhase());
+        const want = try std.fmt.allocPrint(gpa, "保存先に書き込む権限がありません: {s}/body.webm（AccessDenied）", .{ro_dir});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, env.overlay.export_result_text.items);
+    }
+    try test012Absent(io, ro, "body.webm");
+    try test012Absent(io, ro, "body_frames");
+    try test012Absent(io, tmp.dir, "ffmpeg-started");
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
 /// Every corner of `box` projects inside a view of `aspect` (|NDC x| and
 /// |NDC y| below 1): both ends of the plate are inside the pane.
 fn testBoxInsideView(cam: camera.OrbitCamera, box: soa.BoundingBox, aspect: f32) bool {
@@ -4443,7 +5564,7 @@ test "T087 (green in T090): the GUI export factor is fitScale(export aspect) / f
     try std.testing.expectApproxEqRel(k(export_pane, fov) / k(pane, fov), studioExportFitFactor(1280, 720, true, 2, pane, fov), tol);
 }
 
-test "T087 (green in T090): a wide plate keeps both ends inside the panes of a 1280 x 800 side-by-side window (510 x 704 with the left panel, 640 x 704 without) on opening data, the view buttons, ［全体表示］, and the layer offset buttons (SC-011-12, FR-032)" {
+test "T087 (green in T090): a wide plate keeps both ends inside the panes of a 1280 x 800 side-by-side window (380 x 704 with the left panel, 496 x 704 without; 013 FR-024, FR-029) on opening data, the view buttons, ［全体表示］, and the layer offset buttons (SC-011-12, FR-032)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4462,7 +5583,9 @@ test "T087 (green in T090): a wide plate keeps both ends inside the panes of a 1
         const rect = studioSceneRect(&env.overlay, testUiState(1280, 800, .{}, 1.0));
         host.scene_rect = rect;
         const aspect = studioFitAspect(rect, true, 2);
-        const want: f32 = (if (left_open) @as(f32, 510.0) else 640.0) / 704.0;
+        // The right panel is open: the panes split the area left of it (013
+        // FR-024); the closed left panel leaves its band of 28 (FR-029).
+        const want: f32 = (if (left_open) @as(f32, 380.0) else 496.0) / 704.0;
         try std.testing.expectApproxEqAbs(want, aspect, 2.0 / 704.0);
 
         // Opening data.
@@ -4491,7 +5614,7 @@ test "T087 (green in T090): a wide plate keeps both ends inside the panes of a 1
     try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
 }
 
-test "T087 (green in T090): 「視点を初期に戻す」 returns to the view of opening data at the aspect of the moment and sets fit_aspect; a later window or left panel change fits nothing again (FR-017, FR-032)" {
+test "T087 (green in T090): 「視点を初期に戻す」 returns to the view of opening data at the aspect of the moment and sets fit_aspect; a later left panel change makes the distance follow the aspect (FR-017, FR-032, 013 FR-033)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4523,16 +5646,20 @@ test "T087 (green in T090): 「視点を初期に戻す」 returns to the view o
     try std.testing.expectEqual(opened.pitch_rad, env.cam.pitch_rad);
     try std.testing.expectEqual(@as(?f32, aspect), host.fit_aspect);
 
-    // The left panel closes: the camera and fit_aspect stay as fitted.
+    // The left panel closes (013 FR-033, which replaced 「fits nothing
+    // again」): the distance follows the wider panes from the fit, and
+    // fit_aspect becomes their aspect; target and angles stay.
     const kept = env.cam;
     env.overlay.setLeftOpen(false);
     const wide_rect = studioSceneRect(&env.overlay, testUiState(1280, 800, .{}, 1.0));
     host.scene_rect = wide_rect;
-    try std.testing.expectEqual(@as(?f32, aspect), host.fit_aspect);
-    try std.testing.expectEqual(kept.distance, env.cam.distance);
+    const wide_aspect = studioFitAspect(wide_rect, true, 2);
+    studioFollowAspect(&host, &env.loader.layers, &env.cam, true);
+    try std.testing.expectEqual(@as(?f32, wide_aspect), host.fit_aspect);
+    try std.testing.expectApproxEqRel(kept.distance * camera.fitScale(wide_aspect, kept.fov_y_rad) / camera.fitScale(aspect, kept.fov_y_rad), env.cam.distance, 1e-6);
+    try std.testing.expectEqual(kept.target, env.cam.target);
 
     // 「視点を初期に戻す」 now fits at the wider panes, as opening data would.
-    const wide_aspect = studioFitAspect(wide_rect, true, 2);
     try std.testing.expect(wide_aspect != aspect);
     var probe_host: StudioHost = .{ .scene_rect = wide_rect };
     const reopened = studioFitOpened(&env.ctx, &env.loader.layers, test_plate_box, &probe_host);
@@ -5578,6 +6705,17 @@ test "new shortcuts run their command only with nothing modal and no typing (011
     }
 }
 
+test "012 T030 F5 is Command.reload only with nothing modal, no typing, and no export (FR-019, data-model.md 4.4)" {
+    for ([_]std.Target.Os.Tag{ .linux, .windows, .macos }) |os| {
+        try std.testing.expectEqualDeep(StudioKeyAction{ .command = .reload }, testT064Key(.f5, 0, .{}, os, false, false, false));
+        // Typing, a modal (with and without typing), an export.
+        for ([_][3]bool{ .{ false, true, false }, .{ true, false, false }, .{ true, true, false }, .{ false, false, true } }) |st| {
+            const got = testT064Key(.f5, 0, .{}, os, st[0], st[1], st[2]);
+            try std.testing.expect(got != .command);
+        }
+    }
+}
+
 test "quit: q alone never quits; Ctrl+Q only with nothing modal, no typing, no export (011 T064, green in T074)" {
     for ([_]std.Target.Os.Tag{ .linux, .windows, .macos }) |os| {
         const primary: window.Modifiers = if (os == .macos) .{ .super = true } else .{ .ctrl = true };
@@ -5619,35 +6757,325 @@ test "the window title stays P3 3D Studio (011 T064, FR-019)" {
     try std.testing.expectEqualStrings("P3 3D Studio", std.mem.span(opts.title));
 }
 
-test "studioSceneRect: the left panel moves the scene, the right panel does not (011 T065, FR-001)" {
+test "studioSceneRect: each open panel narrows the scene (011 T065, FR-001; 013 FR-024)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
     defer overlay.deinit();
 
-    // Logical 1280 x 720 with both panels open: 1020 x 624 (plan Design 1).
+    // Logical 1280 x 720 with both panels open: 760 x 624, up to the right
+    // panel's left edge (013 FR-024).
     const st = testUiState(1280, 720, .{}, 1.0);
-    const both: shell_layout.PixelRect = .{ .x = 260, .y = 72, .w = 1020, .h = 624 };
-    try std.testing.expectEqual(both, studioSceneRect(&overlay, st));
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 260, .y = 72, .w = 760, .h = 624 }, studioSceneRect(&overlay, st));
+    // A closed panel leaves its band (013 FR-029, `shell_layout.panel_band_w`).
     overlay.setRightOpen(false);
-    try std.testing.expectEqual(both, studioSceneRect(&overlay, st));
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 260, .y = 72, .w = 992, .h = 624 }, studioSceneRect(&overlay, st));
     overlay.setLeftOpen(false);
-    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 0, .y = 72, .w = 1280, .h = 624 }, studioSceneRect(&overlay, st));
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 28, .y = 72, .w = 1224, .h = 624 }, studioSceneRect(&overlay, st));
     overlay.setRightOpen(true);
-    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 0, .y = 72, .w = 1280, .h = 624 }, studioSceneRect(&overlay, st));
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 28, .y = 72, .w = 992, .h = 624 }, studioSceneRect(&overlay, st));
     overlay.setLeftOpen(true);
     // Scale 2: the same logical layout in physical pixels.
-    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 520, .y = 144, .w = 2040, .h = 1248 }, studioSceneRect(&overlay, testUiState(2560, 1440, .{}, 2.0)));
-    // The playback bar shows with data and 2 or more steps.
+    try std.testing.expectEqual(shell_layout.PixelRect{ .x = 520, .y = 144, .w = 1520, .h = 1248 }, studioSceneRect(&overlay, testUiState(2560, 1440, .{}, 2.0)));
+    // The playback bar shows with data; with one step it is the thin bar (013 T028).
     var timeline = st;
-    try std.testing.expect(overlay.shellLayout(timeline).timeline == null);
+    try std.testing.expectEqual(shell_layout.timeline_thin_h, overlay.shellLayout(timeline).timeline.?.h);
     timeline.total_steps = 3;
     try std.testing.expect(overlay.shellLayout(timeline).timeline != null);
     timeline.has_dataset = false;
     try std.testing.expect(overlay.shellLayout(timeline).timeline == null);
 }
 
-test "「3D 表示の大きさ」 exports at the scene rect of the export's start, whatever the right panel (011 T080, SC-011-11)" {
+test "013 T038: with the right panel open the 3D view ends at its left edge; the panes, the fit aspect, and the parts over the 3D view are in that area (FR-024)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 512);
+    defer overlay.deinit();
+
+    var rows = [_]studio_overlay.LayerRowView{
+        .{ .id = 1, .name = "run_a", .visible = true, .representation = .auto, .step_count = 3, .active = true },
+        .{ .id = 2, .name = "run_b", .visible = true, .representation = .auto, .step_count = 3, .active = false },
+    };
+    var st = testUiState(1280, 720, .{}, 1.0);
+    st.total_steps = 3;
+    st.layers = &rows;
+    st.layer_count = rows.len;
+    st.comparison.layout = .side_by_side;
+    st.comparison.show_compare_hud = true;
+
+    for ([_]bool{ true, false }) |right_open| {
+        overlay.setRightOpen(right_open);
+        const shell = overlay.shellLayout(st);
+        const scene = studioSceneRect(&overlay, st);
+        if (right_open) {
+            // The right edge of the 3D view is the right panel's left edge.
+            const panel = shell.right_panel orelse return error.TestUnexpectedNull;
+            try std.testing.expectEqual(@as(u32, @intFromFloat(panel.x)), scene.x + scene.w);
+            try std.testing.expectEqual(shell_layout.PixelRect{ .x = 260, .y = 72, .w = 760, .h = 624 }, scene);
+        } else {
+            // Up to the band of the closed right panel (013 FR-029).
+            try std.testing.expectEqual(shell_layout.PixelRect{ .x = 260, .y = 72, .w = 992, .h = 624 }, scene);
+        }
+        // The two panes split that area: the fit aspect is half its width over its height.
+        const half_w: f32 = @as(f32, @floatFromInt(scene.w)) * 0.5;
+        try std.testing.expectApproxEqAbs(half_w / @as(f32, @floatFromInt(scene.h)), studioFitAspect(scene, true, 2), 1.0 / 624.0);
+        // 「3D 表示の大きさ」 is that area's size.
+        var label_buf: [64]u8 = undefined;
+        var want_buf: [64]u8 = undefined;
+        const want_label = try std.fmt.bufPrint(&want_buf, "3D 表示の大きさ（{d} × {d}）", .{ scene.w, scene.h });
+        try std.testing.expectEqualStrings(want_label, overlay.exportSizeChoiceText(&label_buf, .window, st));
+
+        // The pane labels, the gizmo, the comparison summary, and the color bar
+        // are inside the 3D view (logical = physical at scale 1).
+        _ = try overlay.buildVertices(st);
+        const area: studio_overlay.Rect = .{
+            .x = @floatFromInt(scene.x),
+            .y = @floatFromInt(scene.y),
+            .w = @floatFromInt(scene.w),
+            .h = @floatFromInt(scene.h),
+        };
+        const parts = [_]studio_overlay.UiRegion{ .{ .pane_label = 0 }, .{ .pane_label = 1 }, .gizmo, .compare_table, .legend };
+        for (parts) |part| {
+            errdefer std.debug.print("  ^ 013 T038 {s} right_open={}\n", .{ @tagName(part), right_open });
+            const r = overlay.uiRegionRect(st, part) orelse return error.TestUnexpectedNull;
+            try std.testing.expect(r.x >= area.x - 0.5 and r.y >= area.y - 0.5);
+            try std.testing.expect(r.x + r.w <= area.x + area.w + 0.5 and r.y + r.h <= area.y + area.h + 0.5);
+        }
+    }
+}
+
+test "013 T047 (FR-033): a divider drag narrows the pane and the distance follows its aspect, with no 全体表示; a double click (equal again) brings the first distance back" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{ .scene_rect = .{ .x = 0, .y = 72, .w = 800, .h = 600 } };
+    defer host.dropUndo(gpa);
+    const fov = env.cam.fov_y_rad;
+
+    try testT087Act(&env, &host, .fit_camera);
+    const equal_dist = env.cam.distance;
+    // Away from the fit: the view the user set stays as it is (no 全体表示).
+    env.cam.panDrag(30.0, 10.0, 600.0);
+    const moved = env.cam;
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0 / 600.0), host.fit_aspect.?, 1e-4);
+    // The drag sends the widths; the next frame follows the narrow pane.
+    try testT087Act(&env, &host, .{ .set_pane_split = .{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } } });
+    studioFollowAspect(&host, &env.loader.layers, &env.cam, true);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0 / 600.0), host.fit_aspect.?, 1e-4);
+    try std.testing.expectApproxEqRel(equal_dist * camera.fitScale(host.fit_aspect.?, fov) / camera.fitScale(400.0 / 600.0, fov), env.cam.distance, 1e-5);
+    try std.testing.expectEqual(moved.target, env.cam.target);
+    // A double click: equal again, the first distance.
+    try testT087Act(&env, &host, .{ .set_pane_split = .{} });
+    studioFollowAspect(&host, &env.loader.layers, &env.cam, true);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0 / 600.0), host.fit_aspect.?, 1e-4);
+    try std.testing.expectEqual(equal_dist, env.cam.distance);
+    try std.testing.expectEqual(moved.target, env.cam.target);
+}
+
+test "013 T053: when the aspect of the 3D area changes, the distance is the reference distance x k(now) / k(reference), clamped; target and angles stay; back to the first area gives the first distance (FR-033)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    const lm = &env.loader.layers;
+    const wide: shell_layout.PixelRect = .{ .x = 0, .y = 72, .w = 800, .h = 600 };
+    const narrow: shell_layout.PixelRect = .{ .x = 0, .y = 72, .w = 400, .h = 600 };
+    var host: StudioHost = .{ .scene_rect = wide };
+    defer host.dropUndo(gpa);
+    const fov = env.cam.fov_y_rad;
+    const k = struct {
+        fn of(rect: shell_layout.PixelRect, f: f32) f32 {
+            return camera.fitScale(studioFitAspect(rect, true, 2), f);
+        }
+    };
+
+    // Nothing set yet: nothing follows.
+    const untouched = env.cam;
+    host.scene_rect = narrow;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectEqual(untouched.distance, env.cam.distance);
+    host.scene_rect = wide;
+
+    try testT087Act(&env, &host, .fit_camera);
+    env.cam.orbitDrag(40.0, 10.0);
+    env.cam.panDrag(30.0, 10.0, 600.0);
+    const ref = env.cam;
+
+    // Narrower: farther by the ratio; target and angles as they were.
+    host.scene_rect = narrow;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    const narrow_dist = env.cam.distance;
+    try std.testing.expectApproxEqRel(ref.distance * k.of(narrow, fov) / k.of(wide, fov), narrow_dist, 1e-6);
+    try std.testing.expectEqual(ref.target, env.cam.target);
+    try std.testing.expectEqual(ref.yaw_rad, env.cam.yaw_rad);
+    try std.testing.expectEqual(ref.pitch_rad, env.cam.pitch_rad);
+    try std.testing.expectEqual(studioFitAspect(narrow, true, 2), host.fit_aspect.?);
+    // Every frame computes from the reference: the same area, the same bits.
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectEqual(narrow_dist, env.cam.distance);
+    // Back: the first distance.
+    host.scene_rect = wide;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectEqual(ref.distance, env.cam.distance);
+
+    // Stopped at the upper limit, then back: the first distance again.
+    env.cam.max_dist = ref.distance * 1.01;
+    host.scene_rect = narrow;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectEqual(env.cam.max_dist, env.cam.distance);
+    host.scene_rect = wide;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectEqual(ref.distance, env.cam.distance);
+    env.cam.max_dist = ref.max_dist;
+
+    // The wheel sets a new reference at the aspect it was used at.
+    host.scene_rect = narrow;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    studioWheelZoom(&host, &env.cam, 2.0);
+    const wheeled = env.cam.distance;
+    host.scene_rect = wide;
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectApproxEqRel(wheeled * k.of(wide, fov) / k.of(narrow, fov), env.cam.distance, 1e-6);
+
+    // No data: nothing follows.
+    const before_no_data = env.cam.distance;
+    host.scene_rect = narrow;
+    studioFollowAspect(&host, lm, &env.cam, false);
+    try std.testing.expectEqual(before_no_data, env.cam.distance);
+}
+
+test "013 T053: between two wide areas (k = 1) the distance does not change (FR-033)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    const lm = &env.loader.layers;
+    // Panes of 800 x 600 and 650 x 600: both wider than 0.9626.
+    var host: StudioHost = .{ .scene_rect = .{ .x = 0, .y = 72, .w = 1600, .h = 600 } };
+    defer host.dropUndo(gpa);
+    try testT087Act(&env, &host, .fit_camera);
+    const fitted = env.cam.distance;
+    host.scene_rect = .{ .x = 0, .y = 72, .w = 1300, .h = 600 };
+    studioFollowAspect(&host, lm, &env.cam, true);
+    try std.testing.expectEqual(fitted, env.cam.distance);
+}
+
+test "013 T053: a GUI export after the area got narrow shows the same range as one from the wide area (no factor twice, FR-033)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    const lm = &env.loader.layers;
+    var host: StudioHost = .{ .scene_rect = .{ .x = 0, .y = 72, .w = 800, .h = 600 } };
+    defer host.dropUndo(gpa);
+    const fov = env.cam.fov_y_rad;
+    try testT087Act(&env, &host, .fit_camera);
+    const sbs = lm.comparison.layout == .side_by_side;
+    const wide_export = env.cam.distance * studioExportFitFactorSplit(1280, 720, sbs, 2, lm.comparison.pane_split, host.fit_aspect, fov);
+    host.scene_rect = .{ .x = 0, .y = 72, .w = 400, .h = 600 };
+    studioFollowAspect(&host, lm, &env.cam, true);
+    const narrow_export = env.cam.distance * studioExportFitFactorSplit(1280, 720, sbs, 2, lm.comparison.pane_split, host.fit_aspect, fov);
+    try std.testing.expectApproxEqRel(wide_export, narrow_export, 1e-5);
+}
+
+test "013 T047: the camera fit and the GUI export use the column widths of the panes; a change of the visible layer count goes back to equal (FR-030, FR-031)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{ .scene_rect = .{ .x = 0, .y = 72, .w = 800, .h = 600 } };
+    defer host.dropUndo(gpa);
+    const lm = &env.loader.layers;
+    const fov = (camera.OrbitCamera{}).fov_y_rad;
+
+    // Equal: two 400 x 600 panes.
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0 / 600.0), studioHostFitAspect(&host, lm), 1e-4);
+    // 1 : 3: the narrow pane (200 x 600) decides the fit, and the export of
+    // 1280 x 720 keeps 1 : 3 (its narrow pane is 320 x 720).
+    lm.comparison.pane_split = .{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } };
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0 / 600.0), studioHostFitAspect(&host, lm), 1e-4);
+    const fitted = studioHostFitAspect(&host, lm);
+    try std.testing.expectApproxEqRel(
+        camera.fitScale(320.0 / 720.0, fov) / camera.fitScale(fitted, fov),
+        studioExportFitFactorSplit(1280, 720, true, 2, lm.comparison.pane_split, fitted, fov),
+        1e-4,
+    );
+    // Three visible layers: the split set for two does not apply (equal 2 x 2).
+    try std.testing.expect(!lm.comparison.pane_split.activeFor(3));
+    try std.testing.expectEqual(
+        studioFitAspect(host.scene_rect.?, true, 3),
+        studioFitAspectSplit(host.scene_rect.?, true, 3, lm.comparison.pane_split),
+    );
+    // Hiding a layer and showing it again (2 → 1 → 2) ends at equal, not 1 : 3.
+    try std.testing.expect(lm.comparison.pane_split.activeFor(2));
+    try lm.setVisible(1, false);
+    try lm.setVisible(1, true);
+    try std.testing.expectEqual(layer_manager.PaneSplit{}, lm.comparison.pane_split);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0 / 600.0), studioHostFitAspect(&host, lm), 1e-4);
+}
+
+test "013 FR-030: removing a layer and undoing it, or opening data again and adding a layer, ends at the equal split, not the old widths" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    const lm = &env.loader.layers;
+    const split: layer_manager.PaneSplit = .{ .visible_count = 2, .col_fracs = .{ 0.25, 0.75, 0.0 } };
+    const slice_cfg = env.ctrl.debugState().latest_req.slice;
+
+    // Removed with Undo kept (2 → 1), then undone (1 → 2).
+    var stash: layer_manager.LayerManager = .{};
+    defer stash.deinit(gpa);
+    lm.comparison.pane_split = split;
+    try env.loader.removeLayerAt(1, &env.ctrl, slice_cfg, &stash);
+    _ = try env.loader.restoreLayer(&stash, 1, false, &env.ctrl, slice_cfg);
+    try std.testing.expectEqual(@as(usize, 2), lm.visibleLayerCount());
+    try std.testing.expectEqual(layer_manager.PaneSplit{}, lm.comparison.pane_split);
+
+    // 「開く」 keeps the comparison settings, not the widths of the old layers.
+    const a = try std.fs.path.join(gpa, &.{ root, "a.vtk" });
+    defer gpa.free(a);
+    const b = try std.fs.path.join(gpa, &.{ root, "b.vtk" });
+    defer gpa.free(b);
+    lm.comparison.pane_split = split;
+    try env.loader.loadDatasetPaths(&.{a}, &env.ctrl, slice_cfg);
+    try std.testing.expectEqual(layer_manager.ComparisonLayoutMode.side_by_side, lm.comparison.layout);
+    _ = try env.loader.addLayerFromPaths(&.{b}, &env.ctrl);
+    try std.testing.expectEqual(layer_manager.PaneSplit{}, lm.comparison.pane_split);
+}
+
+test "「3D 表示の大きさ」 exports at the scene rect of the export's start, narrowed by each open panel (011 T080, SC-011-11; 013 FR-024)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5667,15 +7095,16 @@ test "「3D 表示の大きさ」 exports at the scene rect of the export's star
     const first: studio_overlay.ExportSettings = .{};
     try std.testing.expectEqual(studio_overlay.ExportSizeChoice.window, first.size_choice);
 
-    // Logical 1280 x 720, one step (no playback bar): the scene rect of
-    // plan Design 1, the right panel's part included (FR-001).
+    // Logical 1280 x 720, one step: the scene rect of plan Design 1, without
+    // the right panel's part when it is open (013 FR-024) and the band of
+    // 28 of each closed panel (FR-029).
     const st = testUiState(1280, 720, env.ctx.display, 1.0);
     const Case = struct { left: bool, right: bool, want: [2]u32 };
     const cases = [_]Case{
-        .{ .left = true, .right = true, .want = .{ 1020, 624 } },
-        .{ .left = true, .right = false, .want = .{ 1020, 624 } },
-        .{ .left = false, .right = true, .want = .{ 1280, 624 } },
-        .{ .left = false, .right = false, .want = .{ 1280, 624 } },
+        .{ .left = true, .right = true, .want = .{ 760, 624 } },
+        .{ .left = true, .right = false, .want = .{ 992, 624 } },
+        .{ .left = false, .right = true, .want = .{ 992, 624 } },
+        .{ .left = false, .right = false, .want = .{ 1224, 624 } },
     };
     for (cases, 0..) |c_, i| {
         env.overlay.setLeftOpen(c_.left);
@@ -5719,7 +7148,7 @@ test "「3D 表示の大きさ」 exports at the scene rect of the export's star
     var s2: studio_overlay.ExportSettings = .{};
     s2.setFormat(.png);
     const plan2 = studio_overlay.resolveGuiExport(s2, 1, scene2.w, scene2.h);
-    try std.testing.expectEqual([2]u32{ 2040, 1248 }, [2]u32{ plan2.width, plan2.height });
+    try std.testing.expectEqual([2]u32{ 1984, 1248 }, [2]u32{ plan2.width, plan2.height });
     try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
 }
 
@@ -5731,13 +7160,14 @@ test "the 「（W × H）」 of 「3D 表示の大きさ」 is the scene rect th
 
     const Case = struct { left: bool, right: bool, w: u32, h: u32, scale: f32, steps: u32, want: ?[2]u32 };
     const cases = [_]Case{
-        // Logical 1280 x 720, one step: the four panel states (plan Design 1).
-        .{ .left = true, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1020, 624 } },
-        .{ .left = true, .right = false, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1020, 624 } },
-        .{ .left = false, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1280, 624 } },
-        .{ .left = false, .right = false, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1280, 624 } },
+        // Logical 1280 x 720, one step: the four panel states (plan Design 1,
+        // 013 FR-024; a closed panel leaves its band of 28, FR-029).
+        .{ .left = true, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 760, 624 } },
+        .{ .left = true, .right = false, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 992, 624 } },
+        .{ .left = false, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 992, 624 } },
+        .{ .left = false, .right = false, .w = 1280, .h = 720, .scale = 1.0, .steps = 1, .want = .{ 1224, 624 } },
         // Scale 2: physical pixels.
-        .{ .left = true, .right = false, .w = 2560, .h = 1440, .scale = 2.0, .steps = 1, .want = .{ 2040, 1248 } },
+        .{ .left = true, .right = false, .w = 2560, .h = 1440, .scale = 2.0, .steps = 1, .want = .{ 1984, 1248 } },
         // With the playback bar (3 steps): whatever the scene rect is, both agree.
         .{ .left = true, .right = true, .w = 1280, .h = 720, .scale = 1.0, .steps = 3, .want = null },
     };
@@ -5953,6 +7383,82 @@ test "initial_auto_space_x: the worker spaces the layers along X without overlap
     }
 }
 
+test "013 T013: 「自動・面・線・点」 of the second layer changes only that layer; the global default stays .auto (FR-009, research.md 1.2)" {
+    const RepresentationMode = layer_manager.RepresentationMode;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var env: GuiExportTestEnv = undefined;
+    try testT087PlateLayers(&env, io, gpa, tmp.dir, root);
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+
+    const layers = env.loader.layers.layers.items;
+    for ([_]RepresentationMode{ .wireframe, .points, .surface, .auto }) |mode| {
+        try testT087Act(&env, &host, .{ .layer_set_representation = .{ .id = layers[1].id, .mode = mode } });
+        try std.testing.expectEqual(RepresentationMode.auto, layers[0].representation);
+        try std.testing.expectEqual(mode, layers[1].representation);
+        try std.testing.expectEqual(RepresentationMode.auto, env.ctx.display.representation);
+        try std.testing.expectEqual(RepresentationMode.auto, env.ctx.slotRepresentation(0));
+        try std.testing.expectEqual(mode, env.ctx.slotRepresentation(1));
+    }
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
+test "013 T013: `p3 view --repr wireframe` sets the first layer to wireframe, the global default stays .auto, and a later layer starts in .auto (FR-009, research.md 1.3)" {
+    const RepresentationMode = layer_manager.RepresentationMode;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try testWritePlateVtk(io, tmp.dir, "a.vtk");
+    try testWritePlateVtk(io, tmp.dir, "b.vtk");
+    const a = try std.fs.path.join(gpa, &.{ root, "a.vtk" });
+    defer gpa.free(a);
+    const b = try std.fs.path.join(gpa, &.{ root, "b.vtk" });
+    defer gpa.free(b);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &[_][]const u8{a});
+    defer env.deinit();
+    // `p3 view` presets the context's display (`commands.zig`, `setDisplayConfig`).
+    env.ctx.display.representation = .wireframe;
+    applyStudioStartupRepresentation(&env.ctx, &env.loader);
+
+    const lm = &env.loader.layers;
+    try std.testing.expectEqual(RepresentationMode.wireframe, lm.layers.items[0].representation);
+    try std.testing.expectEqual(RepresentationMode.auto, env.ctx.display.representation);
+    // Slot 0 has the mode before its first upload, and a frame drawn with the
+    // slot still empty (before the worker's first result) is valid.
+    try std.testing.expectEqual(RepresentationMode.wireframe, env.ctx.slotRepresentation(0));
+    const frame = try env.ctx.renderOffscreenFrame(gpa, .{});
+    gpa.free(frame);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+
+    // A layer added later starts in 「自動」 (decided by the kind of data).
+    _ = try env.loader.addLayerFromPaths(&[_][]const u8{b}, &env.ctrl);
+    try testRunStudioWorker(&env.ctrl, &env.loader);
+    try std.testing.expectEqual(RepresentationMode.auto, lm.layers.items[1].representation);
+    try env.ctx.ensureSlotCount(2);
+    for (lm.layers.items, 0..) |layer, i| _ = try env.ctx.setSlotRepresentation(i, layer.representation);
+    try std.testing.expectEqual(RepresentationMode.wireframe, env.ctx.slotRepresentation(0));
+    try std.testing.expectEqual(RepresentationMode.auto, env.ctx.slotRepresentation(1));
+
+    // The welcome screen (no data): the value has no layer to go to.
+    var empty = StudioLoader{ .io = io, .gpa = gpa };
+    defer empty.deinit();
+    env.ctx.display.representation = .points;
+    applyStudioStartupRepresentation(&env.ctx, &empty);
+    try std.testing.expectEqual(RepresentationMode.auto, env.ctx.display.representation);
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+}
+
 test "right HUD scalar list follows the active layer (005 FR-008)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -6026,6 +7532,1289 @@ test "toolbar ［フォルダを開く］ loads the chosen folder as one sequent
     try loader.loadDatasetPaths(&.{outcome.load}, &ctrl, ctrl.debugState().latest_req.slice);
     try std.testing.expectEqual(@as(usize, 1), loader.layers.layerCount());
     try std.testing.expectEqual(@as(usize, 3), loader.primarySeq().?.stepCount());
+}
+
+/// Writes `step_<k>.vtk`: one triangle at x = 10 k .. 10 k + 1 plus `x_shift`
+/// (a test tells the files apart by `raw_bbox`), with a dataset-level
+/// `TimeValue` of `k / 10` when `with_time`.
+fn test012WriteStep(io: std.Io, dir: std.Io.Dir, k: u32, x_shift: f32, with_time: bool) !void {
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "step_{d}.vtk", .{k});
+    const x0 = @as(f32, @floatFromInt(k)) * 10.0 + x_shift;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("# vtk DataFile Version 3.0\ntri\nASCII\nDATASET POLYDATA\n");
+    if (with_time) try w.print("FIELD FieldData 1\nTimeValue 1 1 double\n{d}\n", .{@as(f64, @floatFromInt(k)) / 10.0});
+    try w.print("POINTS 3 float\n{d} 0 0\n{d} 0 0\n{d} 1 0\nPOLYGONS 1 4\n3 0 1 2\n", .{ x0, x0 + 1.0, x0 + 0.5 });
+    try dir.writeFile(io, .{ .sub_path = name, .data = w.buffered() });
+}
+
+fn test012DeleteStep(io: std.Io, dir: std.Io.Dir, k: u32) !void {
+    var name_buf: [32]u8 = undefined;
+    try dir.deleteFile(io, try std.fmt.bufPrint(&name_buf, "step_{d}.vtk", .{k}));
+}
+
+/// Claims the latest request and runs one worker pass on this thread, as the
+/// worker thread would. Returns the committed result, if any.
+fn test012WorkerPass(ctrl: *StudioCtrl, loader: *StudioLoader) ?StudioCtrl.RenderedResult {
+    const req = ctrl.workerTryStart() orelse return null;
+    const ctx = StudioWorkerCtx{ .ctrl = ctrl, .loader = loader };
+    studioWorkerRun(&ctx, req);
+    return ctrl.takeRenderedResult();
+}
+
+/// The UI's part of a result without a GPU: every mesh counts as uploaded
+/// (`markUploaded`, `confirmGpuKey`), as in the Studio loop.
+fn test012Receive(loader: *StudioLoader, res: *StudioCtrl.RenderedResult) void {
+    defer res.payload.deinit();
+    for (res.payload.entries) |entry| {
+        const idx = loader.layers.findIndexById(entry.layer_id) orelse continue;
+        if (entry.has_mesh or entry.already_on_gpu) loader.layers.markUploaded(idx, entry.local_step) catch {};
+        if (entry.has_mesh) loader.confirmGpuKey(loader.io, entry.layer_id, entry.key);
+    }
+}
+
+/// Runs a worker pass and receives it; fails when nothing was committed.
+fn test012Show(ctrl: *StudioCtrl, loader: *StudioLoader) !void {
+    var res = test012WorkerPass(ctrl, loader) orelse return error.TestNothingCommitted;
+    test012Receive(loader, &res);
+}
+
+/// Label of the file layer `index` shows at the latest requested step.
+fn test012ShownLabel(ctrl: *StudioCtrl, loader: *StudioLoader, index: usize) []const u8 {
+    const seq = &loader.layers.layers.items[index].seq;
+    const local = layer_manager.clampLocalStep(ctrl.latestParams().step, seq.stepCount());
+    return seq.entries[local].label;
+}
+
+const Test012Env = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [4096]u8 = undefined,
+    root: []const u8 = "",
+    loader: StudioLoader,
+    ctrl: StudioCtrl,
+
+    fn init(self: *Test012Env) !void {
+        const io = std.testing.io;
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = self.root_buf[0..try self.tmp.dir.realPath(io, &self.root_buf)];
+        self.loader = .{ .io = io, .gpa = std.testing.allocator };
+        self.ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+    }
+
+    fn deinit(self: *Test012Env) void {
+        self.ctrl.deinit();
+        self.loader.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// `<root>/<sub>` with `step_<k>.vtk` for every `k` in `steps`.
+    fn makeFolder(self: *Test012Env, sub: []const u8, steps: []const u32, with_time: bool) !std.Io.Dir {
+        const io = std.testing.io;
+        try self.tmp.dir.createDirPath(io, sub);
+        const dir = try self.tmp.dir.openDir(io, sub, .{});
+        for (steps) |k| try test012WriteStep(io, dir, k, 0.0, with_time);
+        return dir;
+    }
+
+    fn path(self: *Test012Env, sub: []const u8) ![]u8 {
+        return std.fs.path.join(std.testing.allocator, &.{ self.root, sub });
+    }
+
+    fn reload(self: *Test012Env) !FolderReload {
+        return (try reloadFolderLayers(&self.loader, &self.ctrl, .closed)) orelse error.TestReloadSkipped;
+    }
+};
+
+test "012 T031 reload: added files keep the shown file by name; settings, order, and other layers stay (US5 1, 2, FR-020, FR-021, reselectInv, cacheGenInv)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run_a = try env.makeFolder("run_a", &.{ 1, 2, 3 }, false);
+    defer run_a.close(io);
+    var run_b = try env.makeFolder("run_b", &.{ 1, 2, 3 }, false);
+    defer run_b.close(io);
+    var single = try env.makeFolder("single", &.{7}, false);
+    defer single.close(io);
+
+    const a = try env.path("run_a");
+    defer gpa.free(a);
+    const b = try env.path("run_b");
+    defer gpa.free(b);
+    const f = try std.fs.path.join(gpa, &.{ env.root, "single", "step_7.vtk" });
+    defer gpa.free(f);
+    try env.loader.loadDatasetPaths(&.{a}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = try env.loader.addLayerFromPaths(&.{f}, &env.ctrl);
+    _ = try env.loader.addLayerFromPaths(&.{b}, &env.ctrl);
+    try env.loader.layers.setOpacity(0, 0.5);
+    try env.loader.layers.setTintPaletteIndex(2, 4);
+    const ids = [_]u32{ env.loader.layers.layers.items[0].id, env.loader.layers.layers.items[1].id, env.loader.layers.layers.items[2].id };
+    const app0 = env.loader.layers.layers.items[0].appearance;
+    const app2 = env.loader.layers.layers.items[2].appearance;
+
+    // Show step_2.vtk (index 1) and let the UI take it.
+    _ = env.ctrl.setStep(1);
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    const epoch_before = env.ctrl.debugState().latest_req.epoch;
+
+    // A file before and a file after: step_2.vtk moves to index 2.
+    try test012WriteStep(io, run_a, 0, 0.0, false);
+    try test012WriteStep(io, run_a, 4, 0.0, false);
+    const res = try env.reload();
+    try std.testing.expectEqualStrings("再読み込みしました（5 ステップ）、2 個のファイルが増えました / 再読み込みしました（3 ステップ）", res.toast.text());
+    try std.testing.expect(res.primary_replaced);
+    try std.testing.expectEqual(@as(usize, 2), res.replaced);
+
+    const st = env.ctrl.debugState();
+    try std.testing.expect(st.latest_req.epoch > epoch_before);
+    try std.testing.expectEqual(@as(u32, 5), st.total_steps);
+    try std.testing.expectEqual(@as(u32, 2), st.latest_req.step);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try std.testing.expectEqualStrings("step_3.vtk", test012ShownLabel(&env.ctrl, &env.loader, 2));
+    try env.ctrl.checkInvariants();
+
+    // Same ids, order, names, and appearance; the file layer was not read again.
+    const lm = &env.loader.layers;
+    for (ids, 0..) |id, i| try std.testing.expectEqual(id, lm.layers.items[i].id);
+    try std.testing.expectEqualStrings("run_a", lm.layers.items[0].name);
+    try std.testing.expectEqualStrings("step_7.vtk", lm.layers.items[1].name);
+    try std.testing.expectEqualStrings("run_b", lm.layers.items[2].name);
+    try std.testing.expectEqual(app0, lm.layers.items[0].appearance);
+    try std.testing.expectEqual(app2, lm.layers.items[2].appearance);
+    try std.testing.expect(lm.layers.items[0].seq.opened_from_directory);
+    try std.testing.expect(lm.layers.items[1].uploaded_step != null);
+    try std.testing.expect(env.loader.gpu_keys.get(ids[1]) != null);
+    try std.testing.expect(env.loader.gpu_keys.get(ids[0]) == null);
+
+    // The new index 2 is read from step_2.vtk, not from the cache of the old index.
+    var after = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer test012Receive(&env.loader, &after);
+    try std.testing.expect(after.payload.entries[0].has_mesh);
+    try std.testing.expectEqual(@as(u32, 2), after.payload.entries[0].local_step);
+    try std.testing.expectEqual(@as(f32, 20.0), lm.layers.items[0].raw_bbox.min[0]);
+    try std.testing.expect(after.payload.entries[1].already_on_gpu);
+}
+
+test "012 T031 reload: lost files are counted, a lost shown file moves to the one before it (US5 3, 4, FR-021, FR-022, staleResultInv, globalStepBoundsInv)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run = try env.makeFolder("run", &.{ 1, 2, 3, 4 }, false);
+    defer run.close(io);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = env.ctrl.setStep(1);
+    try test012Show(&env.ctrl, &env.loader);
+
+    // A file not shown is lost: one fewer step, the same file.
+    try test012DeleteStep(io, run, 4);
+    var res = try env.reload();
+    try std.testing.expectEqualStrings("再読み込みしました（3 ステップ）、1 個のファイルが見つからなくなりました", res.toast.text());
+    try std.testing.expectEqual(@as(u32, 3), env.ctrl.debugState().total_steps);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try test012Show(&env.ctrl, &env.loader);
+
+    // The shown file is lost: the one before it, read from its own file.
+    try test012DeleteStep(io, run, 2);
+    res = try env.reload();
+    try std.testing.expect(std.mem.endsWith(u8, res.toast.text(), "1 個のファイルが見つからなくなりました"));
+    try std.testing.expectEqualStrings("step_1.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try std.testing.expectEqual(@as(u32, 0), env.ctrl.debugState().latest_req.step);
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expectEqual(@as(f32, 10.0), env.loader.layers.layers.items[0].raw_bbox.min[0]);
+
+    // Nothing before it: the first file.
+    try test012WriteStep(io, run, 5, 0.0, false);
+    try test012DeleteStep(io, run, 1);
+    res = try env.reload();
+    try std.testing.expectEqualStrings("step_3.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try std.testing.expectEqual(@as(u32, 0), env.ctrl.debugState().latest_req.step);
+    try env.ctrl.checkInvariants();
+}
+
+test "012 T031 reload: an empty or missing folder keeps the old list; no folder layer does nothing (US5 5, 6, FR-023, FR-024)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    // Only a file layer: nothing is read again, and the epoch stays.
+    var single = try env.makeFolder("single", &.{1}, false);
+    defer single.close(io);
+    const f = try std.fs.path.join(gpa, &.{ env.root, "single", "step_1.vtk" });
+    defer gpa.free(f);
+    try env.loader.loadDatasetPaths(&.{f}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    var epoch = env.ctrl.debugState().latest_req.epoch;
+    var res = try env.reload();
+    try std.testing.expectEqualStrings("再読み込みできるのは、フォルダで開いたデータだけです", res.toast.text());
+    try std.testing.expectEqual(@as(usize, 0), res.replaced);
+    try std.testing.expectEqual(epoch, env.ctrl.debugState().latest_req.epoch);
+
+    var run = try env.makeFolder("run", &.{ 1, 2 }, false);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = env.ctrl.setStep(1);
+    try test012Show(&env.ctrl, &env.loader);
+
+    // No data left: the old list stays.
+    try test012DeleteStep(io, run, 1);
+    try test012DeleteStep(io, run, 2);
+    epoch = env.ctrl.debugState().latest_req.epoch;
+    res = try env.reload();
+    try std.testing.expectEqualStrings("フォルダにデータがありません: run", res.toast.text());
+    try std.testing.expectEqual(@as(usize, 0), res.replaced);
+    try std.testing.expectEqual(@as(u32, 2), env.loader.layers.layers.items[0].seq.stepCount());
+    try std.testing.expectEqual(epoch, env.ctrl.debugState().latest_req.epoch);
+    try std.testing.expect(env.loader.layers.layers.items[0].uploaded_step != null);
+
+    // The folder is gone.
+    run.close(io);
+    try env.tmp.dir.deleteTree(io, "run");
+    res = try env.reload();
+    try std.testing.expectEqualStrings("フォルダを開けません: run", res.toast.text());
+    try std.testing.expectEqual(@as(u32, 2), env.loader.layers.layers.items[0].seq.stepCount());
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+
+    // A file now has the folder's name: it is not opened as a folder.
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "run", .data = "x" });
+    res = try env.reload();
+    try std.testing.expectEqualStrings("フォルダを開けません: run", res.toast.text());
+    try std.testing.expect(env.loader.layers.layers.items[0].seq.opened_from_directory);
+}
+
+test "012 T031 reload: new content under the same names is read again, playback goes on, and exports block it (FR-025, FR-026, cacheGenInv)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run = try env.makeFolder("run", &.{ 1, 2 }, false);
+    defer run.close(io);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    try test012Show(&env.ctrl, &env.loader);
+
+    // Without a reload the same request is already on the GPU (the reload
+    // below must not be served from it).
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    {
+        var again = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+        defer test012Receive(&env.loader, &again);
+        try std.testing.expect(again.payload.entries[0].already_on_gpu);
+    }
+
+    // Same names, new content, while playing.
+    try test012WriteStep(io, run, 1, 5.0, false);
+    env.ctrl.setPlaying(true);
+    const epoch = env.ctrl.debugState().latest_req.epoch;
+    const res = try env.reload();
+    try std.testing.expectEqualStrings("再読み込みしました（2 ステップ）", res.toast.text());
+    const st = env.ctrl.debugState();
+    try std.testing.expect(st.latest_req.epoch > epoch);
+    try std.testing.expect(st.is_playing);
+    try std.testing.expectEqual(@as(u32, 0), st.latest_req.step);
+    var after = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer test012Receive(&env.loader, &after);
+    try std.testing.expect(after.payload.entries[0].has_mesh);
+    try std.testing.expect(!after.payload.entries[0].already_on_gpu);
+    try std.testing.expectEqual(@as(f32, 15.0), env.loader.layers.layers.items[0].raw_bbox.min[0]);
+
+    // During an export and its fallback question: nothing, not even a toast.
+    try test012WriteStep(io, run, 3, 0.0, false);
+    for ([_]studio_overlay.ExportModalPhase{ .exporting_progress, .confirm_fallback }) |phase| {
+        const e = env.ctrl.debugState().latest_req.epoch;
+        try std.testing.expect((try reloadFolderLayers(&env.loader, &env.ctrl, phase)) == null);
+        try std.testing.expectEqual(@as(u32, 2), env.loader.layers.layers.items[0].seq.stepCount());
+        try std.testing.expectEqual(e, env.ctrl.debugState().latest_req.epoch);
+    }
+}
+
+test "012 T031 reload while the worker holds a request of the old list: its result never reaches the UI (staleResultInv, globalStepBoundsInv)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run = try env.makeFolder("run", &.{ 1, 2, 3, 4 }, false);
+    defer run.close(io);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    try test012Show(&env.ctrl, &env.loader);
+
+    // A result of the old list committed but not yet taken: dropped.
+    _ = env.ctrl.setStep(1);
+    {
+        const req = env.ctrl.workerTryStart().?;
+        const ctx = StudioWorkerCtx{ .ctrl = &env.ctrl, .loader = &env.loader };
+        studioWorkerRun(&ctx, req);
+    }
+    try std.testing.expect(env.ctrl.debugState().has_pending_result);
+    try test012WriteStep(io, run, 0, 0.0, false);
+    _ = try env.reload();
+    try std.testing.expect(env.ctrl.takeRenderedResult() == null);
+
+    // The last step is being loaded when the list shrinks: the claimed request
+    // is aborted, every step index stays inside the new total.
+    _ = env.ctrl.setStep(4);
+    const req = env.ctrl.workerTryStart().?;
+    try std.testing.expectEqual(@as(u32, 4), req.step);
+    try test012DeleteStep(io, run, 4);
+    try test012DeleteStep(io, run, 3);
+    _ = try env.reload();
+    var st = env.ctrl.debugState();
+    try std.testing.expectEqual(@as(u32, 3), st.total_steps);
+    try std.testing.expect(st.active_req.step < st.total_steps);
+    try std.testing.expect(st.rendered_req.step < st.total_steps);
+    try std.testing.expectEqual(@as(u32, 2), st.latest_req.step);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try env.ctrl.checkInvariants();
+
+    // The old request finishes into nothing; the next one loads step_2.vtk.
+    const ctx = StudioWorkerCtx{ .ctrl = &env.ctrl, .loader = &env.loader };
+    studioWorkerRun(&ctx, req);
+    try std.testing.expect(env.ctrl.takeRenderedResult() == null);
+    try std.testing.expect(!env.ctrl.workerFinishCommit(req, .{ .entries = &.{}, .gpa = gpa }));
+    st = env.ctrl.debugState();
+    try std.testing.expectEqual(StudioCtrl.WorkerState.idle, st.worker_state);
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expectEqual(@as(f32, 20.0), env.loader.layers.layers.items[0].raw_bbox.min[0]);
+    try env.ctrl.checkInvariants();
+}
+
+/// Writes `dir` with two one-point VTU steps whose field array `field_name`
+/// holds `times` (Float64); `TimeValue` makes it a time (013 FR-032).
+fn test013WriteFieldFolder(env: *Test012Env, dir: []const u8, field_name: []const u8, times: [2]f64) ![]u8 {
+    return test034WriteFieldFolder(env, dir, field_name, times, false);
+}
+
+/// `test013WriteFieldFolder`, with `<FieldData>` after the piece when `late`
+/// (only a whole scan finds it, not the head scan; 013 FR-034).
+fn test034WriteFieldFolder(env: *Test012Env, dir: []const u8, field_name: []const u8, times: [2]f64, late: bool) ![]u8 {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try env.tmp.dir.createDirPath(io, dir);
+    for (times, 0..) |t, k| {
+        const xml = if (late)
+            try dataset_sequence.test034LateFieldVtuAlloc(gpa, field_name, t)
+        else
+            try dataset_sequence.test013FieldVtuAlloc(gpa, "Float64", field_name, t);
+        defer gpa.free(xml);
+        var name_buf: [64]u8 = undefined;
+        try env.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "{s}/s_{d}.vtu", .{ dir, k + 1 }), .data = xml });
+    }
+    return env.path(dir);
+}
+
+/// Opens `dirs` as layers (the first as the data, the rest added), runs
+/// 「時間変数を検出」 with one worker pass, and returns the catalog the loop
+/// builds after it.
+fn test013OpenScanned(env: *Test012Env, paths: []const []const u8, catalog: *StudioCatalog) !void {
+    try env.loader.loadDatasetPaths(&.{paths[0]}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    for (paths[1..]) |p| _ = try env.loader.addLayerFromPaths(&.{p}, &env.ctrl);
+    env.loader.scan_requested = true;
+    try test012Show(&env.ctrl, &env.loader);
+    env.loader.mutex.lockUncancelable(env.loader.io);
+    defer env.loader.mutex.unlock(env.loader.io);
+    catalog.refreshLocked(&env.loader, false);
+}
+
+/// Index of the candidate `name` in `catalog`, or an error.
+fn test013TimeChoice(catalog: *const StudioCatalog, name: []const u8) !u32 {
+    var found: ?u32 = null;
+    for (catalog.timeAxes(), 0..) |item, i| {
+        if (!std.ascii.eqlIgnoreCase(item.name, name)) continue;
+        // Each name once.
+        if (found != null) return error.TestDuplicateTimeChoice;
+        found = @intCast(i);
+    }
+    return found orelse error.TestNoTimeChoice;
+}
+
+/// Chooses candidate `id` as the Studio loop does and runs one worker pass;
+/// the caller frees the result.
+fn test013ChooseTime(env: *Test012Env, catalog: *const StudioCatalog, id: u32) !StudioCtrl.RenderedResult {
+    _ = env.ctrl.resetDatasetShape(.{ .total_steps = 2, .time_axis_count = catalog.time_axis_count }, env.ctrl.latestParams());
+    _ = env.ctrl.setTimeAxis(id);
+    return test012WorkerPass(&env.ctrl, &env.loader) orelse error.TestNothingCommitted;
+}
+
+test "013 T050: the chosen time axis goes by name to every layer; a layer without it keeps the step order and is marked missing; the scan covers every layer (FR-032)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    // After the piece: only ［時間の候補を探す］ finds them (013 FR-034).
+    const dir_b = try test034WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 }, true);
+    defer gpa.free(dir_b);
+    const dir_c = try test034WriteFieldFolder(&env, "c", "TimeValue", .{ 7.0, 8.0 }, true);
+    defer gpa.free(dir_c);
+    const dir_a = try test013WriteFieldFolder(&env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{ dir_b, dir_c, dir_a }, &catalog);
+
+    // ［時間の候補を探す］ looked at every layer.
+    for (env.loader.layers.layers.items[0..2]) |*layer| {
+        try std.testing.expect(layer.seq.findTimeAxis("TimeValue") != null);
+    }
+    var res = try test013ChooseTime(&env, &catalog, try test013TimeChoice(&catalog, "TimeValue"));
+    defer res.payload.deinit();
+    const want = [_]struct { t: f64, missing: bool }{
+        .{ .t = 5.0, .missing = false },
+        .{ .t = 7.0, .missing = false },
+        // No TimeValue: step 1 of the step order, marked for 「t=—」.
+        .{ .t = 0.0, .missing = true },
+    };
+    for (want, res.payload.entries, 0..) |w, e, i| {
+        errdefer std.debug.print("  ^ T050 layer {d}\n", .{i});
+        try std.testing.expectEqual(w.t, e.stats.step_time);
+        try std.testing.expectEqual(w.missing, e.stats.step_time_missing);
+    }
+    // The step order chosen by the user is not 「missing」.
+    var res_seq = try test013ChooseTime(&env, &catalog, try test013TimeChoice(&catalog, dataset_sequence.sequence_index_name));
+    defer res_seq.payload.deinit();
+    for (res_seq.payload.entries) |e| try std.testing.expect(!e.stats.step_time_missing);
+}
+
+test "013 T050: a time axis only a later layer has is a candidate, and choosing it times that layer and marks the first one missing (FR-032)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{ dir_a, dir_b }, &catalog);
+
+    var res = try test013ChooseTime(&env, &catalog, try test013TimeChoice(&catalog, "TimeValue"));
+    defer res.payload.deinit();
+    try std.testing.expect(res.payload.entries[0].stats.step_time_missing);
+    try std.testing.expectEqual(@as(f64, 0.0), res.payload.entries[0].stats.step_time);
+    try std.testing.expect(!res.payload.entries[1].stats.step_time_missing);
+    try std.testing.expectEqual(@as(f64, 5.0), res.payload.entries[1].stats.step_time);
+}
+
+test "013 T050: hiding every layer that has the chosen time axis shows the step order without 「t=—」; showing one again brings the axis back (FR-032)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{ dir_a, dir_b }, &catalog);
+    const id = try test013TimeChoice(&catalog, "TimeValue");
+    {
+        env.loader.mutex.lockUncancelable(env.loader.io);
+        defer env.loader.mutex.unlock(env.loader.io);
+        env.loader.chooseTimeAxisLocked(id);
+    }
+    var res = try test013ChooseTime(&env, &catalog, id);
+    res.payload.deinit();
+
+    try env.loader.layers.setVisible(1, false);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var hidden = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer hidden.payload.deinit();
+    try std.testing.expect(!hidden.payload.entries[0].stats.step_time_missing);
+    try std.testing.expectEqual(dataset_sequence.TimeVariableKind.sequence_index, env.loader.layers.layers.items[0].seq.timeAxis().kind);
+    {
+        env.loader.mutex.lockUncancelable(env.loader.io);
+        defer env.loader.mutex.unlock(env.loader.io);
+        catalog.refreshLocked(&env.loader, false);
+    }
+    try std.testing.expectError(error.TestNoTimeChoice, test013TimeChoice(&catalog, "TimeValue"));
+
+    try env.loader.layers.setVisible(1, true);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var shown = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer shown.payload.deinit();
+    try std.testing.expect(shown.payload.entries[0].stats.step_time_missing);
+    try std.testing.expect(!shown.payload.entries[1].stats.step_time_missing);
+    try std.testing.expectEqual(@as(f64, 5.0), shown.payload.entries[1].stats.step_time);
+}
+
+test "013 T050: a time axis whose name is longer than the list shows (65 bytes and more) is chosen and given by its whole name (FR-032)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const long = "physical_time_in_seconds_since_the_start_of_the_run_of_the_solver_x";
+    try std.testing.expect(long.len > StudioCatalog.name_cap);
+    try env.tmp.dir.createDirPath(io, "c");
+    for ([_][]const u8{ "0.5", "1.5" }, 0..) |t, k| {
+        var name_buf: [32]u8 = undefined;
+        var data_buf: [256]u8 = undefined;
+        try env.tmp.dir.writeFile(io, .{
+            .sub_path = try std.fmt.bufPrint(&name_buf, "c/p_{d}.csv", .{k + 1}),
+            .data = try std.fmt.bufPrint(&data_buf, "x,y,z,{s}\n0,0,0,{s}\n", .{ long, t }),
+        });
+    }
+    const dir_c = try env.path("c");
+    defer gpa.free(dir_c);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{dir_c}, &catalog);
+    var id: ?u32 = null;
+    for (catalog.timeAxes(), 0..) |item, i| {
+        if (std.mem.startsWith(u8, long, item.name) and item.name.len > 8) id = @intCast(i);
+    }
+    // Chosen by the list, and by the id alone (nothing chosen yet).
+    for ([_]bool{ false, true }) |choose| {
+        if (choose) {
+            env.loader.mutex.lockUncancelable(io);
+            defer env.loader.mutex.unlock(io);
+            env.loader.chooseTimeAxisLocked(id orelse return error.TestNoTimeChoice);
+        }
+        var res = try test013ChooseTime(&env, &catalog, id orelse return error.TestNoTimeChoice);
+        defer res.payload.deinit();
+        errdefer std.debug.print("T050 long name, chosen by the list: {}\n", .{choose});
+        try std.testing.expect(!res.payload.entries[0].stats.step_time_missing);
+        try std.testing.expectEqual(@as(f64, 0.5), res.payload.entries[0].stats.step_time);
+    }
+}
+
+test "013 T050: hiding a layer changes the time axis candidates without stopping playback (FR-032)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{ dir_a, dir_b }, &catalog);
+    const io = env.loader.io;
+    const Sync = struct {
+        fn run(e: *Test012Env, cat: *StudioCatalog) void {
+            e.loader.mutex.lockUncancelable(e.loader.io);
+            const sync = blk: {
+                defer e.loader.mutex.unlock(e.loader.io);
+                cat.refreshLocked(&e.loader, false);
+                break :blk studioShapeSyncLocked(&e.loader, cat);
+            };
+            applyStudioShapeSync(&e.ctrl, sync);
+        }
+    };
+    Sync.run(&env, &catalog);
+    const count_shown = catalog.time_axis_count;
+    env.ctrl.setPlaying(true);
+    try std.testing.expect(env.ctrl.playbackSnapshot().is_playing);
+
+    {
+        env.loader.mutex.lockUncancelable(io);
+        defer env.loader.mutex.unlock(io);
+        try env.loader.layers.setVisible(1, false);
+    }
+    Sync.run(&env, &catalog);
+    // The candidates did change (TimeValue is gone) ...
+    try std.testing.expect(catalog.time_axis_count < count_shown);
+    try std.testing.expectEqual(catalog.time_axis_count, env.loader.shape_time_count);
+    // ... and playback goes on.
+    try std.testing.expect(env.ctrl.playbackSnapshot().is_playing);
+}
+
+test "013 T050: removing layer 0 keeps the chosen time axis for the other layers (FR-032)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{ dir_a, dir_b }, &catalog);
+    {
+        env.loader.mutex.lockUncancelable(env.loader.io);
+        defer env.loader.mutex.unlock(env.loader.io);
+        env.loader.chooseTimeAxisLocked(try test013TimeChoice(&catalog, dataset_sequence.sequence_index_name));
+    }
+    var res = try test013ChooseTime(&env, &catalog, try test013TimeChoice(&catalog, dataset_sequence.sequence_index_name));
+    res.payload.deinit();
+
+    try env.loader.removeLayerAt(0, &env.ctrl, env.ctrl.debugState().latest_req.slice, null);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var after = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer after.payload.deinit();
+    // Still the step order the user chose, not the TimeValue found in the head.
+    try std.testing.expectEqual(@as(f64, 0.0), after.payload.entries[0].stats.step_time);
+}
+
+/// The worker's entry of layer `id` in `res`, or an error.
+fn test034Entry(res: *const StudioCtrl.RenderedResult, id: u32) !LayerCommitEntry {
+    for (res.payload.entries) |e| {
+        if (e.layer_id == id) return e;
+    }
+    return error.TestNoEntry;
+}
+
+test "013 T033: hiding the only layer with the time axis by its eye icon (the action, as on the screen) shows the step order on the other layer and the list points at it; showing it again brings the axis back (FR-032)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp_env: Test012Env = undefined;
+    try tmp_env.init();
+    defer tmp_env.deinit();
+    const dir_c = try test013WriteFieldFolder(&tmp_env, "c", "TimeValue", .{ 0.1, 0.35 });
+    defer gpa.free(dir_c);
+    const dir_b = try test013WriteFieldFolder(&tmp_env, "b", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_b);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{dir_c});
+    defer env.deinit();
+    _ = try env.loader.addLayerFromPaths(&.{dir_b}, &env.ctrl);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var opened = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    opened.payload.deinit();
+    const id_c = env.loader.layers.layers.items[0].id;
+    const id_b = env.loader.layers.layers.items[1].id;
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+    var catalog: StudioCatalog = .{};
+    const Sync = struct {
+        /// The part of the loop after a worker result: the list, the shape,
+        /// and the list's choice.
+        fn run(e: *GuiExportTestEnv, cat: *StudioCatalog) void {
+            e.loader.mutex.lockUncancelable(e.io);
+            var shown: ?u32 = null;
+            const sync = blk: {
+                defer e.loader.mutex.unlock(e.io);
+                cat.refreshLocked(&e.loader, false);
+                const sy = studioShapeSyncLocked(&e.loader, cat);
+                shown = studioShownTimeAxisIdLocked(&e.loader);
+                break :blk sy;
+            };
+            applyStudioShapeSync(&e.ctrl, sync);
+            if (shown) |id| _ = e.ctrl.setTimeAxis(id);
+            // The worker takes what this asked for, as it does at once on the screen.
+            if (test012WorkerPass(&e.ctrl, &e.loader)) |r| {
+                var res = r;
+                res.payload.deinit();
+            }
+        }
+    };
+    Sync.run(&env, &catalog);
+
+    // The eye icon of layer c: the screen asks the worker again.
+    try testT087Act(&env, &host, .{ .layer_toggle_visible = id_c });
+    var hidden = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer hidden.payload.deinit();
+    const b_hidden = try test034Entry(&hidden, id_b);
+    try std.testing.expect(!b_hidden.stats.step_time_missing);
+    try std.testing.expectEqual(@as(f64, 0.0), b_hidden.stats.step_time);
+    Sync.run(&env, &catalog);
+    // The list points at the step order, not past its end.
+    const shown_id = env.ctrl.latestParams().time_axis_id;
+    try std.testing.expect(shown_id < catalog.timeAxes().len);
+    try std.testing.expectEqualStrings(dataset_sequence.sequence_index_name, catalog.timeAxes()[shown_id].name);
+
+    // Shown again: TimeValue, and 「—」 on b.
+    try testT087Act(&env, &host, .{ .layer_toggle_visible = id_c });
+    var shown = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer shown.payload.deinit();
+    try std.testing.expectEqual(@as(f64, 0.1), (try test034Entry(&shown, id_c)).stats.step_time);
+    try std.testing.expect((try test034Entry(&shown, id_b)).stats.step_time_missing);
+    Sync.run(&env, &catalog);
+    try std.testing.expectEqualStrings("TimeValue", catalog.timeAxes()[env.ctrl.latestParams().time_axis_id].name);
+}
+
+test "013 T050: a folder reload of layer 0 keeps the chosen time axis even when layer 0 does not have it (FR-032)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    var catalog: StudioCatalog = .{};
+    try test013OpenScanned(&env, &.{ dir_a, dir_b }, &catalog);
+    const id = try test013TimeChoice(&catalog, "TimeValue");
+    {
+        env.loader.mutex.lockUncancelable(env.loader.io);
+        defer env.loader.mutex.unlock(env.loader.io);
+        env.loader.chooseTimeAxisLocked(id);
+    }
+    var res = try test013ChooseTime(&env, &catalog, id);
+    res.payload.deinit();
+
+    _ = try env.reload();
+    // After the scan the loop chooses this name again (`pending_time_var`).
+    try std.testing.expectEqualStrings("TimeValue", env.loader.pending_time_var.?);
+}
+
+test "013 T050: a GUI export after choosing a time axis only a later layer has times the layers as the screen does on llvmpipe (FR-032)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp_env: Test012Env = undefined;
+    try tmp_env.init();
+    defer tmp_env.deinit();
+    const dir_a = try test013WriteFieldFolder(&tmp_env, "a", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&tmp_env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    const out_dir = try tmp_env.path("out");
+    defer gpa.free(out_dir);
+    try tmp_env.tmp.dir.createDirPath(io, "out");
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{dir_a});
+    defer env.deinit();
+    _ = try env.loader.addLayerFromPaths(&.{dir_b}, &env.ctrl);
+    env.loader.scan_requested = true;
+    try test012Show(&env.ctrl, &env.loader);
+    var catalog: StudioCatalog = .{};
+    {
+        env.loader.mutex.lockUncancelable(io);
+        defer env.loader.mutex.unlock(io);
+        catalog.refreshLocked(&env.loader, false);
+    }
+    const id = try test013TimeChoice(&catalog, "TimeValue");
+    _ = env.ctrl.resetDatasetShape(.{ .total_steps = 2, .time_axis_count = catalog.time_axis_count }, env.ctrl.latestParams());
+    {
+        env.loader.mutex.lockUncancelable(io);
+        defer env.loader.mutex.unlock(io);
+        env.loader.chooseTimeAxisLocked(id);
+    }
+    _ = env.ctrl.setTimeAxis(id);
+    try test012Show(&env.ctrl, &env.loader);
+    env.loader.layers.comparison.show_compare_hud = true;
+    // The stats below come from the export, not from the screen.
+    for (env.loader.layers.layers.items) |*layer| layer.stats = .{};
+
+    var settings: studio_overlay.ExportSettings = .{};
+    settings.setFormat(.png);
+    settings.size_choice = .custom;
+    settings.custom_width = 64;
+    settings.custom_height = 64;
+    const unused_ffmpeg = [_]ffmpeg_locator.Candidate{.{ .path = "/nonexistent/ffmpeg", .source = .option }};
+    env.exportGui(settings, out_dir, "t050", 64, 64, &unused_ffmpeg);
+    _ = try env.expectCompleted("T050 export");
+    try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
+    // The rows of the comparison summary: layer 0 has no TimeValue (「t=—」),
+    // layer 1 is at its TimeValue 5, as on the screen.
+    const layers = env.loader.layers.layers.items;
+    try std.testing.expect(layers[0].stats.step_time_missing);
+    try std.testing.expect(!layers[1].stats.step_time_missing);
+    try std.testing.expectEqual(@as(f64, 5.0), layers[1].stats.step_time);
+
+    // The caption of the active layer 0 in an SVG reads 「t = —」.
+    try env.loader.layers.setActive(0);
+    var svg_settings: studio_overlay.ExportSettings = .{};
+    svg_settings.setFormat(.svg);
+    svg_settings.size_choice = .custom;
+    svg_settings.custom_width = 64;
+    svg_settings.custom_height = 64;
+    env.exportGui(svg_settings, out_dir, "t050", 64, 64, &unused_ffmpeg);
+    const svg_path = try env.expectCompleted("T050 SVG export");
+    const svg = try std.Io.Dir.cwd().readFileAlloc(io, svg_path, gpa, .limited(1 << 20));
+    defer gpa.free(svg);
+    errdefer std.debug.print("T050 SVG: {s}\n", .{svg_path});
+    try std.testing.expect(std.mem.indexOf(u8, svg, "t = \u{2014}<") != null);
+}
+
+test "013 T050: the playback bar and the step line take 「—」 from the active layer's row (activeLayerHudFields, FR-032)" {
+    var rows = [_]studio_overlay.LayerRowView{
+        .{ .id = 1, .name = "a", .visible = true, .representation = .auto, .step_count = 2, .active = true },
+        .{ .id = 2, .name = "b", .visible = true, .representation = .auto, .step_count = 2, .active = false },
+    };
+    rows[0].stats.step_time_missing = true;
+    const primary: StudioHudFields = .{ .dataset_label = "a", .vertex_count = 1, .cell_count = 1, .step_time = 0.0 };
+    try std.testing.expect(activeLayerHudFields(&rows, rows.len, primary).step_time_missing);
+    rows[0].active = false;
+    rows[1].active = true;
+    try std.testing.expect(!activeLayerHudFields(&rows, rows.len, primary).step_time_missing);
+}
+
+/// Opens `paths` as layers (the first as the data, the rest added) and runs
+/// one worker pass, with no ［時間の候補を探す］; the caller frees the result.
+fn test034Open(env: *Test012Env, paths: []const []const u8) !StudioCtrl.RenderedResult {
+    try env.loader.loadDatasetPaths(&.{paths[0]}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    for (paths[1..]) |p| _ = try env.loader.addLayerFromPaths(&.{p}, &env.ctrl);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    return test012WorkerPass(&env.ctrl, &env.loader) orelse error.TestNothingCommitted;
+}
+
+test "013 T055: opening data finds TimeValue in the heads and times every layer by it, without ［時間の候補を探す］; a layer whose time is not in the head shows 「t=—」 (FR-034)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "TimeValue", .{ 1.5, 2.5 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    const dir_late = try test034WriteFieldFolder(&env, "late", "TimeValue", .{ 7.0, 8.0 }, true);
+    defer gpa.free(dir_late);
+    var res = try test034Open(&env, &.{ dir_a, dir_b, dir_late });
+    defer res.payload.deinit();
+    try std.testing.expect(!env.loader.time_scanned);
+    const want = [_]struct { t: f64, missing: bool }{
+        .{ .t = 1.5, .missing = false },
+        .{ .t = 5.0, .missing = false },
+        // Not in the head: not read (「不明」), the step order.
+        .{ .t = 0.0, .missing = true },
+    };
+    for (want, res.payload.entries, 0..) |w, e, i| {
+        errdefer std.debug.print("  ^ T055 layer {d}\n", .{i});
+        try std.testing.expectEqual(w.t, e.stats.step_time);
+        try std.testing.expectEqual(w.missing, e.stats.step_time_missing);
+    }
+    var catalog: StudioCatalog = .{};
+    {
+        env.loader.mutex.lockUncancelable(env.loader.io);
+        defer env.loader.mutex.unlock(env.loader.io);
+        catalog.refreshLocked(&env.loader, false);
+    }
+    _ = try test013TimeChoice(&catalog, "TimeValue");
+}
+
+test "013 T055: data whose heads have no time and nothing chosen shows the step order as it is, not 「t=—」 (FR-034)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_late = try test034WriteFieldFolder(&env, "late", "TimeValue", .{ 7.0, 8.0 }, true);
+    defer gpa.free(dir_late);
+    const dir_none = try test013WriteFieldFolder(&env, "none", "Other", .{ 1.0, 2.0 });
+    defer gpa.free(dir_none);
+    var res = try test034Open(&env, &.{ dir_late, dir_none });
+    defer res.payload.deinit();
+    for (res.payload.entries) |e| {
+        try std.testing.expectEqual(@as(f64, 0.0), e.stats.step_time);
+        try std.testing.expect(!e.stats.step_time_missing);
+    }
+    try std.testing.expectEqual(dataset_sequence.TimeVariableKind.sequence_index, env.loader.layers.layers.items[0].seq.timeAxis().kind);
+}
+
+test "013 T055: a layer added or reloaded later is read by its head too; an axis the user chose stays (FR-034)" {
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const dir_a = try test013WriteFieldFolder(&env, "a", "TimeValue", .{ 1.5, 2.5 });
+    defer gpa.free(dir_a);
+    const dir_b = try test013WriteFieldFolder(&env, "b", "TimeValue", .{ 5.0, 6.0 });
+    defer gpa.free(dir_b);
+    var first = try test034Open(&env, &.{dir_a});
+    first.payload.deinit();
+
+    // Added after the first pass.
+    _ = try env.loader.addLayerFromPaths(&.{dir_b}, &env.ctrl);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var added = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer added.payload.deinit();
+    try std.testing.expectEqual(@as(f64, 5.0), added.payload.entries[1].stats.step_time);
+
+    // Reloaded: the new sequence is read by its head as well.
+    _ = try env.reload();
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var reloaded = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer reloaded.payload.deinit();
+    try std.testing.expectEqual(@as(f64, 1.5), reloaded.payload.entries[0].stats.step_time);
+    try std.testing.expectEqual(@as(f64, 5.0), reloaded.payload.entries[1].stats.step_time);
+
+    // The user chooses the step order; a layer added later keeps it.
+    var catalog: StudioCatalog = .{};
+    {
+        env.loader.mutex.lockUncancelable(env.loader.io);
+        defer env.loader.mutex.unlock(env.loader.io);
+        catalog.refreshLocked(&env.loader, false);
+        env.loader.chooseTimeAxisLocked(try test013TimeChoice(&catalog, dataset_sequence.sequence_index_name));
+    }
+    const dir_c = try test013WriteFieldFolder(&env, "c", "TimeValue", .{ 7.0, 8.0 });
+    defer gpa.free(dir_c);
+    _ = try env.loader.addLayerFromPaths(&.{dir_c}, &env.ctrl);
+    _ = env.ctrl.userUpdateViewportParams(env.ctrl.latestParams());
+    var chosen = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer chosen.payload.deinit();
+    for (chosen.payload.entries) |e| {
+        try std.testing.expectEqual(@as(f64, 0.0), e.stats.step_time);
+        try std.testing.expect(!e.stats.step_time_missing);
+    }
+}
+
+/// What `test013TimeValueView` returns: layer 0's stats from the worker,
+/// the card the loop builds from them, and the snapshot.
+const Test013TimeView = struct {
+    stats: layer_manager.LayerStats,
+    primary: StudioHudFields,
+    st: studio_overlay.UiSnapshotState,
+};
+
+/// Opens a folder of two VTU steps with `type_name` times `times`, adds it again
+/// as a second layer, picks TimeValue after 「時間変数を検出」 and runs one worker
+/// pass, as the Studio loop does (013 FR-025). Fills `rows`; the snapshot
+/// points into it.
+fn test013TimeValueView(env: *Test012Env, type_name: []const u8, times: [2]f64, rows: *StudioLayerRows) !Test013TimeView {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try env.tmp.dir.createDirPath(io, type_name);
+    for (times, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, type_name, t);
+        defer gpa.free(xml);
+        var name_buf: [32]u8 = undefined;
+        try env.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "{s}/s_{d}.vtu", .{ type_name, k + 1 }), .data = xml });
+    }
+    const p = try env.path(type_name);
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = try env.loader.addLayerFromPaths(&.{p}, &env.ctrl);
+
+    env.loader.scan_requested = true;
+    try test012Show(&env.ctrl, &env.loader);
+    const seq0 = env.loader.primarySeq().?;
+    const tv = seq0.findTimeAxis("TimeValue") orelse return error.TestNoTimeValue;
+    env.loader.shape_time_count = seq0.timeAxisCount();
+    _ = env.ctrl.resetDatasetShape(.{ .total_steps = 2, .time_axis_count = env.loader.shape_time_count }, env.ctrl.latestParams());
+    _ = env.ctrl.setTimeAxis(tv);
+    var res = test012WorkerPass(&env.ctrl, &env.loader) orelse return error.TestNothingCommitted;
+    defer res.payload.deinit();
+
+    // The worker's stats of layer 0 (the loop's `active_step_time`).
+    const stats = res.payload.entries[0].stats;
+    rows.refresh(&env.loader.layers);
+    const primary: StudioHudFields = .{
+        .dataset_label = "s_1.vtu",
+        .vertex_count = stats.vertex_count,
+        .cell_count = stats.cell_count,
+        .step_time = stats.step_time,
+        .step_time_float32 = stats.step_time_float32,
+    };
+    const hud = activeLayerHudFields(rows.view(), rows.count, primary);
+    var st = testUiState(1280, 720, .{}, 1.0);
+    st.total_steps = 2;
+    st.layers = rows.view();
+    st.layer_count = rows.count;
+    st.step_time = hud.step_time;
+    st.step_time_float32 = hud.step_time_float32;
+    return .{ .stats = stats, .primary = primary, .st = st };
+}
+
+test "013 FR-025: a Float32 VTU time shows as 0.1 in the playback bar and the step line once TimeValue is the axis; the worker's stats carry step_time_float32" {
+    const ui_state = @import("ui").ui_state;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var rows: StudioLayerRows = .{};
+    const v = try test013TimeValueView(&env, "Float32", .{ 0.1, 0.2 }, &rows);
+    try std.testing.expect(v.stats.step_time_float32);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("0.1", ui_state.stepTimeText(&buf, v.st.step_time, v.st.step_time_float32));
+    try std.testing.expectEqualStrings("ステップ: 1 / 2  t=0.1", studio_overlay.activeLayerStepLine(&buf, v.st).?);
+    // With one layer the loop passes `primary` itself.
+    try std.testing.expect(activeLayerHudFields(rows.view(), 1, v.primary).step_time_float32);
+}
+
+test "013 FR-025: a NaN VTU time reaches the playback bar, the step line and the comparison summary as 「nan」, not 0" {
+    const ui_state = @import("ui").ui_state;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var rows: StudioLayerRows = .{};
+    const v = try test013TimeValueView(&env, "Float64", .{ std.math.nan(f64), 0.2 }, &rows);
+    try std.testing.expect(std.math.isNan(v.stats.step_time));
+    try std.testing.expectEqual(@as(usize, 2), rows.count);
+    var buf: [64]u8 = undefined;
+    // The playback bar (「=nan」).
+    try std.testing.expectEqualStrings("nan", ui_state.stepTimeText(&buf, v.st.step_time, v.st.step_time_float32));
+    try std.testing.expectEqualStrings("ステップ: 1 / 2  t=nan", studio_overlay.activeLayerStepLine(&buf, v.st).?);
+    // The comparison summary writes 「t=」 from each row's stats. Both layers
+    // are on TimeValue (013 FR-032: the axis goes to every layer by name).
+    for (rows.view()) |row| {
+        try std.testing.expectEqualStrings("nan", ui_state.stepTimeText(&buf, row.stats.step_time, row.stats.step_time_float32));
+    }
+}
+
+test "012 T031 reload of a scanned folder scans its time candidates again and keeps the time axis by name (research.md 3.3)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run = try env.makeFolder("run", &.{ 1, 2, 3 }, true);
+    defer run.close(io);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+
+    // 「時間変数を検出」, then choose TimeValue as the Studio loop does.
+    env.loader.scan_requested = true;
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expect(env.loader.time_scanned);
+    const seq0 = env.loader.primarySeq().?;
+    const tv = seq0.findTimeAxis("TimeValue") orelse return error.TestNoTimeValue;
+    try std.testing.expect(tv != 0);
+    env.loader.shape_time_count = seq0.timeAxisCount();
+    _ = env.ctrl.resetDatasetShape(.{ .total_steps = 3, .time_axis_count = env.loader.shape_time_count }, env.ctrl.latestParams());
+    _ = env.ctrl.setTimeAxis(tv);
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expectEqualStrings("TimeValue", env.loader.primarySeq().?.timeAxis().name);
+
+    try test012WriteStep(io, run, 4, 0.0, true);
+    _ = try env.reload();
+    try std.testing.expect(env.loader.scan_requested);
+    try std.testing.expect(env.loader.scan_quiet);
+    try std.testing.expectEqualStrings("TimeValue", env.loader.pending_time_var.?);
+
+    // The worker scans the new list; the Studio loop then picks the axis by name.
+    try test012Show(&env.ctrl, &env.loader);
+    const seq1 = env.loader.primarySeq().?;
+    try std.testing.expect(env.loader.time_scanned);
+    const tv1 = seq1.findTimeAxis(env.loader.pending_time_var.?) orelse return error.TestNoTimeValue;
+    try std.testing.expectEqual(@as(usize, 4), seq1.timeAxis().available_sources[tv1].values.len);
+    _ = env.ctrl.setTimeAxis(tv1);
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expectEqualStrings("TimeValue", env.loader.primarySeq().?.timeAxis().name);
+    try std.testing.expectEqual(@as(f64, 0.4), env.loader.primarySeq().?.entries[3].time_value);
+}
+
+test "012 T031 runFolderReload: the toast, slot 0 and the scalar list start over; one toast for a folder that is gone among others (contracts/gui-behavior.md 5, FR-025)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run_a = try env.makeFolder("run_a", &.{ 1, 2 }, false);
+    defer run_a.close(io);
+    var run_b = try env.makeFolder("run_b", &.{1}, false);
+    run_b.close(io);
+    const a = try env.path("run_a");
+    defer gpa.free(a);
+    const b = try env.path("run_b");
+    defer gpa.free(b);
+    try env.loader.loadDatasetPaths(&.{a}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = try env.loader.addLayerFromPaths(&.{b}, &env.ctrl);
+    try test012Show(&env.ctrl, &env.loader);
+
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+    host.slot0_key = .{ .local_step = 0, .slice = .{}, .scalar_idx = null };
+    var label_buf: [256]u8 = undefined;
+    var label_len: usize = 0;
+    var toast_buf: [160]u8 = undefined;
+    var toast_len: usize = 0;
+    var toast_ns: i96 = 0;
+    const text = StudioText{ .label_buf = &label_buf, .label_len = &label_len, .toast_buf = &toast_buf, .toast_len = &toast_len, .toast_remaining_ns = &toast_ns };
+
+    // During an export: no reload and no toast.
+    try test012WriteStep(io, run_a, 3, 0.0, false);
+    text.toast("before", .{});
+    for ([_]studio_overlay.ExportModalPhase{ .exporting_progress, .confirm_fallback }) |phase| {
+        runFolderReload(phase, &env.ctrl, &env.loader, &host, text);
+        try std.testing.expectEqualStrings("before", text.shown());
+        try std.testing.expect(host.slot0_key != null);
+        try std.testing.expect(!host.catalog_dirty);
+    }
+
+    // One folder read again, the other gone: one sentence each.
+    try env.tmp.dir.deleteTree(io, "run_b");
+    runFolderReload(.closed, &env.ctrl, &env.loader, &host, text);
+    try std.testing.expectEqualStrings("再読み込みしました（3 ステップ）、1 個のファイルが増えました / フォルダを開けません: run_b", text.shown());
+    try std.testing.expectEqual(@as(i96, 3 * std.time.ns_per_s), toast_ns);
+    try std.testing.expect(host.slot0_key == null);
+    try std.testing.expect(host.catalog_dirty);
+    try std.testing.expectEqual(@as(u32, 3), env.ctrl.debugState().total_steps);
+    try std.testing.expectEqual(@as(u32, 1), env.loader.layers.layers.items[1].seq.stepCount());
+}
+
+test "012 T031 reload of two folder layers whose shown files move apart: the active layer, else the first, that was not clamped decides the global step (FR-021)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run_a = try env.makeFolder("run_a", &.{ 1, 2, 3 }, false);
+    defer run_a.close(io);
+    var run_b = try env.makeFolder("run_b", &.{ 1, 2, 3 }, false);
+    defer run_b.close(io);
+    const a = try env.path("run_a");
+    defer gpa.free(a);
+    const b = try env.path("run_b");
+    defer gpa.free(b);
+    try env.loader.loadDatasetPaths(&.{a}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = try env.loader.addLayerFromPaths(&.{b}, &env.ctrl);
+    _ = env.ctrl.setStep(1);
+
+    // Both show step_2.vtk; after the reload run_a has it at 2, run_b at 1.
+    // The active layer (run_b) decides.
+    try env.loader.layers.setActive(1);
+    try test012WriteStep(io, run_a, 0, 0.0, false);
+    _ = try env.reload();
+    try std.testing.expectEqual(@as(u32, 1), env.ctrl.debugState().latest_req.step);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 1));
+    try std.testing.expectEqualStrings("step_1.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+
+    // The active layer (run_b, one file left) shows its clamped last file at
+    // step 3: the first layer that was not clamped (run_a, step_3.vtk) decides.
+    _ = env.ctrl.setStep(3);
+    try test012DeleteStep(io, run_b, 2);
+    try test012DeleteStep(io, run_b, 3);
+    _ = try env.reload();
+    try std.testing.expectEqualStrings("step_3.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try test012WriteStep(io, run_a, 5, 0.0, false);
+    try test012WriteStep(io, run_b, 4, 0.0, false);
+    _ = try env.reload();
+    try std.testing.expectEqual(@as(u32, 3), env.ctrl.debugState().latest_req.step);
+    try std.testing.expectEqualStrings("step_3.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try std.testing.expectEqualStrings("step_4.vtk", test012ShownLabel(&env.ctrl, &env.loader, 1));
+    try env.ctrl.checkInvariants();
+}
+
+test "012 T031 reload of a folder layer clamped at its last file keeps the global step of a longer file-list layer (FR-021)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var files = try env.makeFolder("files", &.{ 1, 2, 3, 4, 5 }, false);
+    defer files.close(io);
+    var run = try env.makeFolder("run", &.{ 1, 2 }, false);
+    defer run.close(io);
+    var paths: [5][]u8 = undefined;
+    for (&paths, 1..) |*pth, k| {
+        var name_buf: [32]u8 = undefined;
+        pth.* = try std.fs.path.join(gpa, &.{ env.root, "files", try std.fmt.bufPrint(&name_buf, "step_{d}.vtk", .{k}) });
+    }
+    defer for (paths) |pth| gpa.free(pth);
+    const r = try env.path("run");
+    defer gpa.free(r);
+    // Layer 0 is several chosen files (not a folder), so only `run` is read again.
+    try env.loader.loadDatasetPaths(&paths, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    _ = try env.loader.addLayerFromPaths(&.{r}, &env.ctrl);
+    try env.loader.layers.setActive(1);
+    _ = env.ctrl.setStep(4);
+
+    try test012WriteStep(io, run, 3, 0.0, false);
+    const res = try env.reload();
+    try std.testing.expect(!res.primary_replaced);
+    try std.testing.expectEqual(@as(usize, 1), res.replaced);
+    try std.testing.expectEqual(@as(u32, 4), env.ctrl.debugState().latest_req.step);
+    try std.testing.expectEqualStrings("step_5.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try std.testing.expectEqualStrings("step_3.vtk", test012ShownLabel(&env.ctrl, &env.loader, 1));
+}
+
+/// Writes `step_<k>.vtk` with `fields` point scalars named f0, f1, ... (one
+/// triangle at x = 10 k).
+fn test012WriteFieldsStep(io: std.Io, dir: std.Io.Dir, k: u32, fields: u32) !void {
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "step_{d}.vtk", .{k});
+    const x0 = @as(f32, @floatFromInt(k)) * 10.0;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("# vtk DataFile Version 3.0\ntri\nASCII\nDATASET POLYDATA\nPOINTS 3 float\n{d} 0 0\n{d} 0 0\n{d} 1 0\nPOLYGONS 1 4\n3 0 1 2\nPOINT_DATA 3\n", .{ x0, x0 + 1.0, x0 + 0.5 });
+    for (0..fields) |f| try w.print("SCALARS f{d} float 1\nLOOKUP_TABLE default\n0 1 2\n", .{f});
+    try dir.writeFile(io, .{ .sub_path = name, .data = w.buffered() });
+}
+
+/// The Studio loop's part after a result: the scalar list and the shape check.
+fn test012LoopShape(ctrl: *StudioCtrl, loader: *StudioLoader, catalog: *StudioCatalog) StudioShapeSync {
+    const sync = blk: {
+        loader.mutex.lockUncancelable(loader.io);
+        defer loader.mutex.unlock(loader.io);
+        catalog.refreshLocked(loader, true);
+        break :blk studioShapeSyncLocked(loader, catalog);
+    };
+    applyStudioShapeSync(ctrl, sync);
+    return sync;
+}
+
+test "012 T048 a reload whose new files change the scalar count keeps playing at the shown file; other shape changes still stop playback" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run = try env.makeFolder("run", &.{}, false);
+    defer run.close(io);
+    for ([_]u32{ 1, 2, 3 }) |k| try test012WriteFieldsStep(io, run, k, 1);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    var catalog: StudioCatalog = .{};
+    try test012Show(&env.ctrl, &env.loader);
+    try std.testing.expect(test012LoopShape(&env.ctrl, &env.loader, &catalog).shape != null);
+    try std.testing.expectEqual(@as(usize, 1), env.loader.shape_scalar_count);
+
+    // Playing at step_2.vtk; new files with two scalars, one before it.
+    _ = env.ctrl.setStep(1);
+    env.ctrl.setPlaying(true);
+    try test012WriteFieldsStep(io, run, 0, 2);
+    for ([_]u32{ 1, 2, 3 }) |k| try test012WriteFieldsStep(io, run, k, 2);
+    _ = try env.reload();
+    try std.testing.expect(env.ctrl.debugState().is_playing);
+    try test012Show(&env.ctrl, &env.loader);
+    const sync = test012LoopShape(&env.ctrl, &env.loader, &catalog);
+    try std.testing.expect(sync.shape != null);
+    try std.testing.expectEqual(@as(usize, 2), env.loader.shape_scalar_count);
+    const st = env.ctrl.debugState();
+    try std.testing.expect(st.is_playing);
+    try std.testing.expectEqual(@as(u32, 2), st.latest_req.step);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
+    try std.testing.expectEqual(@as(usize, 2), st.scalar_field_count);
+
+    // Not after a reload: a shape change stops playback as before.
+    env.loader.shape_scalar_count = 5;
+    try std.testing.expect(env.ctrl.debugState().is_playing);
+    const other = test012LoopShape(&env.ctrl, &env.loader, &catalog);
+    try std.testing.expect(other.shape != null);
+    try std.testing.expect(!other.keep_playing);
+    try std.testing.expect(!env.ctrl.debugState().is_playing);
+}
+
+test "012 T048 a reload whose rescan changes the time candidate count keeps playing at the shown file" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env: Test012Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var run = try env.makeFolder("run", &.{ 1, 2, 3 }, false);
+    defer run.close(io);
+    const p = try env.path("run");
+    defer gpa.free(p);
+    try env.loader.loadDatasetPaths(&.{p}, &env.ctrl, env.ctrl.debugState().latest_req.slice);
+    var catalog: StudioCatalog = .{};
+
+    // 「時間変数を検出」 on files without TimeValue, and the shape settles.
+    env.loader.scan_requested = true;
+    try test012Show(&env.ctrl, &env.loader);
+    _ = test012LoopShape(&env.ctrl, &env.loader, &catalog);
+    try std.testing.expect(env.loader.time_scanned);
+    const before = env.loader.shape_time_count;
+
+    // Playing at step_2.vtk; the files get a TimeValue, one more before it.
+    _ = env.ctrl.setStep(1);
+    env.ctrl.setPlaying(true);
+    try test012WriteStep(io, run, 0, 0.0, true);
+    for ([_]u32{ 1, 2, 3 }) |k| try test012WriteStep(io, run, k, 0.0, true);
+    _ = try env.reload();
+    try std.testing.expect(env.loader.scan_requested);
+    try test012Show(&env.ctrl, &env.loader);
+    const sync = test012LoopShape(&env.ctrl, &env.loader, &catalog);
+    try std.testing.expect(sync.shape != null);
+    try std.testing.expect(sync.keep_playing);
+    try std.testing.expect(env.loader.shape_time_count > before);
+    const st = env.ctrl.debugState();
+    try std.testing.expect(st.is_playing);
+    try std.testing.expectEqual(env.loader.shape_time_count, st.time_axis_count);
+    try std.testing.expectEqual(@as(u32, 2), st.latest_req.step);
+    try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
 }
 
 test "decodeFileUriAlloc parses XDnD file:// URIs and percent encoding" {
@@ -6317,7 +9106,6 @@ test "VkContext GUI event-to-redraw pixel-diff integration tests" {
 
     var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 1024);
     defer overlay.deinit();
-    overlay.display_panel_open = false;
 
     // 0. Welcome screen (Dark & Light)
     var cam: camera.OrbitCamera = .{};
@@ -6490,14 +9278,14 @@ test "VkContext GUI event-to-redraw pixel-diff integration tests" {
         overlay.closeFilePicker();
     }
 
-    // 5. Display Settings card + hello.vtk screenshot + Dark/Light toggle
-    overlay.display_panel_open = true;
+    // 5. Preferences (全般, `013` FR-014) + hello.vtk screenshot + Dark/Light toggle
+    try std.testing.expect(std.meta.eql(studio_overlay.UiAction{ .open_preferences = .general }, overlay.runKeyCommand(.open_settings, ui_state)));
     try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
     const frame_display_dark = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
     defer gpa.free(frame_display_dark);
     try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "03_hello_lines_display_dark.png", frame_display_dark, width, height);
 
-    const theme_rect = overlay.uiControlRect(ui_state, .{ .theme = .light }).?; // ライト (`UI-024`)
+    const theme_rect = overlay.uiControlRect(ui_state, .{ .prefs = .{ .theme = 1 } }).?; // ライト (`UI-024`)
     const theme_res = router.handleDownLeft(
         &overlay,
         ui_state,
@@ -6520,7 +9308,8 @@ test "VkContext GUI event-to-redraw pixel-diff integration tests" {
     // 6. Export Modal screenshot (Dark theme, with 3 granular HUD toggles)
     ui_state.display.setTheme(.dark);
     _ = ctx.setDisplayConfig(ui_state.display);
-    overlay.display_panel_open = false;
+    try std.testing.expect(overlay.handleEscape());
+    try std.testing.expect(!overlay.isPreferencesOpen());
     overlay.openExportModal(.video);
     try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
     const frame_export = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
@@ -6629,6 +9418,65 @@ test "VkContext GUI event-to-redraw pixel-diff integration tests" {
     try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
 }
 
+test "012 T022 the 比較サマリ card open and folded draws with two visible layers and zero validation errors (FR-009..FR-013, SC-003)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const width: u32 = 1280;
+    const height: u32 = 720;
+
+    var ctx = try VkContext.init(gpa, .{
+        .enable_validation = true,
+        .require_validation = true,
+        .prefer_software = true,
+        .width = width,
+        .height = height,
+    });
+    defer ctx.deinit();
+
+    var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 1024);
+    defer overlay.deinit();
+
+    var meshes: [2]soa.SoaMesh = .{ .{ .has_scalar = true }, .{ .has_scalar = true } };
+    defer for (&meshes) |*m| m.deinit(gpa);
+    for (&meshes, 0..) |*m, k| {
+        const z: f32 = @floatFromInt(k);
+        for ([_][3]f32{ .{ -0.7, -0.6, z * 0.2 }, .{ 0.7, -0.6, z * 0.2 }, .{ 0.0, 0.8, z * 0.2 } }, [_]f32{ 0.0, 5.0, 10.0 }) |pt, sc| {
+            try m.appendVertex(gpa, .{ .x = pt[0], .y = pt[1], .z = pt[2], .scalar = sc + z * 5.0 });
+        }
+        try m.appendCell(gpa, .triangle, &.{ 0, 1, 2 });
+    }
+    try ctx.ensureSlotCount(2);
+    for (&meshes, 0..) |*m, k| try ctx.uploadSoaMeshToSlot(gpa, k, m);
+    var cam: camera.OrbitCamera = .{};
+    cam.applyPreset(ctx.unionVisibleBBox().?, .front);
+
+    const st0 = layer_manager.computeMeshStats(&meshes[0], 0, 3, 0.0);
+    const st1 = layer_manager.computeMeshStats(&meshes[1], 0, 3, 0.0);
+    var rows = [_]studio_overlay.LayerRowView{
+        .{ .id = 0, .name = "run_a", .visible = true, .representation = .surface, .step_count = 3, .active = true, .tint_rgb = layer_manager.paletteTint(0), .stats = st0 },
+        .{ .id = 1, .name = "run_b", .visible = true, .representation = .surface, .step_count = 3, .active = false, .tint_rgb = layer_manager.paletteTint(1), .stats = st1 },
+    };
+    var ui_state = testUiState(width, height, ctx.display, 1.0);
+    ui_state.has_dataset = true;
+    ui_state.dataset_label = "run_a";
+    ui_state.total_steps = 3;
+    ui_state.cam_basis = cam.basisVectors();
+    ui_state.layer_count = 2;
+    ui_state.layers = &rows;
+    ui_state.comparison = .{ .layout = .overlay, .color_scale = .global_unified, .show_compare_hud = true };
+
+    var frames: [2][]u8 = undefined;
+    for ([_]bool{ false, true }, 0..) |collapsed, k| {
+        overlay.compare_hud_collapsed = collapsed;
+        try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
+        frames[k] = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
+    }
+    defer for (frames) |f| gpa.free(f);
+    // Folding changes the card on screen.
+    try std.testing.expect(testRectDiffCount(frames[0], frames[1], width, height, .{ .x = 0, .y = 0, .w = 1280, .h = 720 }) > 0);
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
 test "005 multi-simulation comparison: side-by-side, unified color scale, translucent tint, 3D offset, and compare HUD" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -6651,7 +9499,6 @@ test "005 multi-simulation comparison: side-by-side, unified color scale, transl
 
     var overlay = try studio_overlay.StudioOverlay.init(io, gpa, default_font_bytes, 1024);
     defer overlay.deinit();
-    overlay.display_panel_open = false;
     overlay.layer_panel_open = true;
 
     var m0 = soa.SoaMesh{ .has_scalar = true };
@@ -6840,16 +9687,16 @@ test "005 multi-simulation comparison: side-by-side, unified color scale, transl
     // `activeLayerHudFields`, the helper the Studio loop uses; the card's step line
     // reads the active row (layer 1: 3 / 10, layer 2: 4 / 4).
     var step_buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=0.20", studio_overlay.activeLayerStepLine(&step_buf, ui_state).?);
-    // The name, vertex, cell and step lines are in the left panel's 「データ」
-    // section (011 T070). 5. scrolled the panel to the comparison controls, so
-    // bring the section back into view and draw the layer-1 frame at that
-    // scroll: both frames compared below must share it (011 T070).
-    _ = overlay.uiRevealControl(ui_state, .{ .section = .data }).?;
+    try std.testing.expectEqualStrings("ステップ: 3 / 10  t=0.2", studio_overlay.activeLayerStepLine(&step_buf, ui_state).?);
+    // The vertex and cell counts are on the second line of each layer row and
+    // the step line is right below the rows (013 T019). 5. scrolled the panel
+    // to the comparison controls, so bring the rows back into view and draw the
+    // layer-1 frame at that scroll: both frames compared below must share it.
+    _ = overlay.uiRevealControl(ui_state, .{ .layer_row = 0 }).?;
     try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
     const frame_before_hud = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
     defer gpa.free(frame_before_hud);
-    const data_body_before = overlay.uiRegionRect(ui_state, .{ .left_section_body = 0 }).?;
+    const data_body_before = overlay.uiRegionRect(ui_state, .left_layer_list).?;
     const step_rect_before = overlay.uiRegionRect(ui_state, .data_step_line).?;
     try lm.setActive(1);
     rows[0].active = false;
@@ -6872,7 +9719,7 @@ test "005 multi-simulation comparison: side-by-side, unified color scale, transl
     const frame_active_hud = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
     defer gpa.free(frame_active_hud);
     try testSaveOptionalScreenshot(io, gpa, screenshot_dir, "12_active_layer_hud_sync.png", frame_active_hud, width, height);
-    const data_body = overlay.uiRegionRect(ui_state, .{ .left_section_body = 0 }).?;
+    const data_body = overlay.uiRegionRect(ui_state, .left_layer_list).?;
     const step_rect = overlay.uiRegionRect(ui_state, .data_step_line).?;
     // Same rects: the scroll did not move between the two frames.
     try std.testing.expectEqual(data_body_before, data_body);
@@ -6968,10 +9815,6 @@ pub fn runStudioWindow(
     defer ctrl.deinit();
 
     ctrl.setFps(opts.initial_fps);
-    // Keep the worker requests in step with a representation preset by the caller.
-    if (vk.display.representation != .auto) {
-        _ = ctrl.setRepresentation(vk.display.representation);
-    }
     const init_slice: StudioCtrl.SliceConfig = .{
         .enabled = opts.initial_slice_enabled,
         .axis = opts.initial_slice_axis,
@@ -6988,7 +9831,7 @@ pub fn runStudioWindow(
 
     var catalog: StudioCatalog = .{};
     var layer_rows: StudioLayerRows = .{};
-    var host: StudioHost = .{};
+    var host: StudioHost = .{ .ffmpeg_candidates = opts.ffmpeg_candidates };
     defer host.dropUndo(gpa);
     const text = StudioText{
         .label_buf = &dataset_label_buf,
@@ -7023,7 +9866,11 @@ pub fn runStudioWindow(
                 loader.pending_scalar = opts.initial_scalar;
                 const spec = opts.initial_time_var orelse break :blk null;
                 const seq = loader.primarySeq() orelse break :blk null;
-                if (seq.findTimeAxis(spec)) |id| break :blk id;
+                if (seq.findTimeAxis(spec)) |id| {
+                    // One layer: its axis number is the candidate's (`013` FR-032).
+                    loader.chooseTimeAxisLocked(id);
+                    break :blk id;
+                }
                 // `TimeValue` and CSV columns appear only after a scan; the worker runs it
                 // for the first request.
                 loader.pending_time_var = spec;
@@ -7035,6 +9882,8 @@ pub fn runStudioWindow(
     } else {
         _ = ctrl.resetDataset(1, init_slice);
     }
+    // Before `--layer`: only the first layer takes `--repr`.
+    applyStudioStartupRepresentation(vk, &loader);
     // `--layer <path>`: each path is one extra overlay layer.
     for (opts.layer_paths) |layer_path| {
         addLayerPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{layer_path});
@@ -7054,6 +9903,8 @@ pub fn runStudioWindow(
     // Fitted at the aspect `host.fit_aspect` (`data-model.md` 10).
     var cam: camera.OrbitCamera = .{};
     var active_step_time: f64 = 0.0;
+    var active_step_time_float32 = false;
+    var active_step_time_missing = false;
     var active_raw_verts: usize = 0;
     var active_raw_cells: usize = 0;
     var active_slice_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
@@ -7148,6 +9999,8 @@ pub fn runStudioWindow(
                 const active_idx = @min(loader.layers.active_layer_index, payload.entries.len - 1);
                 const ae = &payload.entries[active_idx];
                 active_step_time = ae.stats.step_time;
+                active_step_time_float32 = ae.stats.step_time_float32;
+                active_step_time_missing = ae.stats.step_time_missing;
                 active_raw_verts = ae.stats.vertex_count;
                 active_raw_cells = ae.stats.cell_count;
             }
@@ -7159,8 +10012,9 @@ pub fn runStudioWindow(
 
             // Scalar / time variable names for the variable card, and the dataset
             // shape the controller clamps `setActiveScalar` / `setTimeAxis` against.
-            var reset_shape: ?StudioCtrl.DatasetShape = null;
+            var shape_sync: StudioShapeSync = .{};
             var scan_finished = false;
+            var scan_quiet = false;
             var initial_scalar_idx: ?usize = null;
             var initial_time_axis: ?u32 = null;
             var missing_scalar: ?[]const u8 = null;
@@ -7169,19 +10023,13 @@ pub fn runStudioWindow(
                 loader.mutex.lockUncancelable(io);
                 defer loader.mutex.unlock(io);
                 catalog.refreshLocked(&loader, true);
-                if (loader.primarySeq() != null and (loader.shape_scalar_count != catalog.primary_scalar_count or
-                    loader.shape_time_count != catalog.time_axis_count))
-                {
-                    loader.shape_scalar_count = catalog.primary_scalar_count;
-                    loader.shape_time_count = catalog.time_axis_count;
-                    reset_shape = .{
-                        .total_steps = catalog.total_steps,
-                        .scalar_field_count = catalog.primary_scalar_count,
-                        .time_axis_count = catalog.time_axis_count,
-                    };
-                }
+                shape_sync = studioShapeSyncLocked(&loader, &catalog);
                 scan_finished = loader.scan_done;
                 loader.scan_done = false;
+                if (scan_finished) {
+                    scan_quiet = loader.scan_quiet;
+                    loader.scan_quiet = false;
+                }
 
                 if (loader.pending_scalar) |spec| {
                     if (loader.primaryCachedMeshLocked()) |m| {
@@ -7196,19 +10044,23 @@ pub fn runStudioWindow(
                 if (loader.pending_time_var) |spec| {
                     if (scan_finished) {
                         loader.pending_time_var = null;
-                        const found = if (loader.primarySeq()) |sq| sq.findTimeAxis(spec) else null;
-                        if (found) |id| {
+                        if (loader.timeAxisSpecIndexLocked(spec)) |id| {
+                            loader.chooseTimeAxisLocked(id);
                             initial_time_axis = id;
                         } else {
                             missing_time_var = spec;
                         }
                     }
                 }
+                // The candidates changed (a scan, a layer shown, hidden, added or
+                // removed): the list keeps showing the chosen name (`013` FR-032).
+                if (initial_time_axis == null) {
+                    if (studioShownTimeAxisIdLocked(&loader)) |id| {
+                        if (id != ctrl.latestParams().time_axis_id) initial_time_axis = id;
+                    }
+                }
             }
-            if (reset_shape) |shape| {
-                // Keeps step / slice / representation / selections; stops playback.
-                _ = ctrl.resetDatasetShape(shape, ctrl.latestParams());
-            }
+            applyStudioShapeSync(&ctrl, shape_sync);
             // After `resetDatasetShape`: it sets the counts these ids are clamped against.
             if (initial_time_axis) |id| _ = ctrl.setTimeAxis(id);
             if (initial_scalar_idx) |idx| {
@@ -7216,7 +10068,7 @@ pub fn runStudioWindow(
                 if (loader.layers.layerCount() > 0) loader.layers.layers.items[0].active_scalar_idx = idx;
                 _ = ctrl.setActiveScalar(idx);
             }
-            if (scan_finished) {
+            if (scan_finished and !scan_quiet) {
                 toast_len = formatToast(&toast_buf, "時間変数の候補: {d} 件", .{catalog.time_len});
                 toast_remaining_ns = 3 * std.time.ns_per_s;
             }
@@ -7234,10 +10086,17 @@ pub fn runStudioWindow(
         // read directly from the in-memory `LayerStepCache` without re-parsing!
         if (host.catalog_dirty) {
             host.catalog_dirty = false;
+            var shown_time_axis: ?u32 = null;
             {
                 loader.mutex.lockUncancelable(io);
                 defer loader.mutex.unlock(io);
                 catalog.refreshLocked(&loader, true);
+                shown_time_axis = studioShownTimeAxisIdLocked(&loader);
+            }
+            // `013` FR-032: the list follows its candidates at once (a layer
+            // shown or hidden), not only after the worker's result.
+            if (shown_time_axis) |id| {
+                if (id != ctrl.latestParams().time_axis_id) _ = ctrl.setTimeAxis(id);
             }
             needs_redraw = true;
         }
@@ -7260,6 +10119,8 @@ pub fn runStudioWindow(
             .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
             .cell_count = active_raw_cells,
             .step_time = active_step_time,
+            .step_time_float32 = active_step_time_float32,
+            .step_time_missing = active_step_time_missing,
         });
         // A layer being added that is gone or hidden is no longer waited for.
         if (host.loading_layer) |id| {
@@ -7281,6 +10142,8 @@ pub fn runStudioWindow(
             .step_index = snap_pb.current_step,
             .total_steps = snap_pb.total_steps,
             .step_time = hud.step_time,
+            .step_time_float32 = hud.step_time_float32,
+            .step_time_missing = hud.step_time_missing,
             .is_playing = snap_pb.is_playing,
             .loop_enabled = snap_pb.loop_enabled,
             .fps = snap_pb.fps,
@@ -7337,6 +10200,8 @@ pub fn runStudioWindow(
                 },
                 .pointer_down => |b| switch (b.button) {
                     .left => {
+                        // The double click on a pane divider (`013` FR-030).
+                        overlay.setEventTime(now_tick.raw.nanoseconds);
                         const r = router.handleDownLeft(&overlay, ui_state, b.x, b.y, win.modifiers().shift);
                         if (r.needs_redraw) needs_redraw = true;
                         ui_act = r.ui_act;
@@ -7357,7 +10222,7 @@ pub fn runStudioWindow(
                 .wheel => |w| {
                     const pos = win.pointerPosition();
                     if (!overlay.handleScroll(pos.x, pos.y, w.delta_y, ui_state)) {
-                        cam.zoomWheel(w.delta_y);
+                        studioWheelZoom(&host, &cam, w.delta_y);
                     }
                     needs_redraw = true;
                 },
@@ -7452,6 +10317,8 @@ pub fn runStudioWindow(
                 .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
                 .cell_count = active_raw_cells,
                 .step_time = active_step_time,
+                .step_time_float32 = active_step_time_float32,
+                .step_time_missing = active_step_time_missing,
             });
             const draw_ui_state = studio_overlay.UiSnapshotState{
                 .width = sw.extent.width,
@@ -7466,6 +10333,8 @@ pub fn runStudioWindow(
                 .step_index = pb_now.current_step,
                 .total_steps = pb_now.total_steps,
                 .step_time = hud_now.step_time,
+                .step_time_float32 = hud_now.step_time_float32,
+                .step_time_missing = hud_now.step_time_missing,
                 .is_playing = pb_now.is_playing,
                 .loop_enabled = pb_now.loop_enabled,
                 .fps = pb_now.fps,
@@ -7493,6 +10362,8 @@ pub fn runStudioWindow(
             drawn_activity = draw_ui_state.activity;
             // The camera fits of this window's actions use this area (FR-032).
             host.scene_rect = studioSceneRect(&overlay, draw_ui_state);
+            // `013` FR-033: before this frame's camera is used, whatever changed the area.
+            studioFollowAspect(&host, &loader.layers, &cam, has_dataset);
             const verts = try overlay.buildVertices(draw_ui_state);
             try vk.uploadUiOverlay(overlay.atlasPtr(), verts);
 
@@ -7502,6 +10373,7 @@ pub fn runStudioWindow(
                 .slice_enabled = active_slice_enabled,
                 .orbit_camera = cam,
                 .layout = loader.layers.comparison.layout,
+                .pane_split = loader.layers.comparison.pane_split,
                 .ui_scale = cur_ui_scale,
                 .ui_segments = overlay.drawSegments(),
                 .scene_rect = studioSceneRect(&overlay, draw_ui_state),
@@ -7542,6 +10414,7 @@ pub fn runStudioWindow(
                             if (fb.w > 0 and fb.h > 0) try sw.recreate(vk, surface, fb.w, fb.h);
                         }
                         if (exit.close_requested) running = false;
+                        if (exit.fallback_prompt) host.pending_fallback = req;
                         // The slots hold export meshes now: upload every layer again
                         // through a fresh atomic worker request.
                         host.slot0_key = null;
@@ -7578,4 +10451,24 @@ pub fn runStudioWindow(
         .validation_errors = vk.validationErrorCount(),
         .final_step = final_pb.current_step,
     };
+}
+
+test "013 T057: a worker result with a mesh that went stale while it was made (playback asked for the next step) is freed once, not twice" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+    defer ctrl.deinit();
+    _ = ctrl.resetDataset(4, .{});
+    const req = ctrl.workerTryStart().?;
+    // Playback moves on while the worker still makes the meshes of `req`.
+    _ = ctrl.setStep(1);
+
+    const entries = try gpa.alloc(LayerCommitEntry, 1);
+    entries[0] = .{ .layer_id = 1, .visible = true, .has_mesh = true };
+    try entries[0].mesh.appendVertex(gpa, .{ .x = 0, .y = 0, .z = 0 });
+    studioWorkerCommit(&ctrl, req, .{ .entries = entries, .gpa = gpa }, false);
+
+    try std.testing.expect(ctrl.takeRenderedResult() == null);
+    try std.testing.expectEqual(StudioCtrl.WorkerState.idle, ctrl.debugState().worker_state);
+    try ctrl.checkInvariants();
 }

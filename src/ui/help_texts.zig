@@ -3,7 +3,8 @@
 //! Pure: depends only on `std`.
 //!
 //! - `HelpTopic`: one value per "?" (28, in the order of
-//!   `contracts/help-texts.md` 2).
+//!   `contracts/help-texts.md` 2), then the two panel headings of `013`
+//!   (`013` data-model 2).
 //! - `title`: heading (the part's name).
 //! - `body`: text, 120 characters or fewer.
 //!
@@ -46,6 +47,9 @@ pub const HelpTopic = enum {
     background_theme,
     picker_open_folder,
     playback_fps,
+    // `013` (FR-017): the heading of each side panel (2).
+    left_panel,
+    right_panel,
 };
 
 /// Every topic, in the order of `contracts/help-texts.md` 2.
@@ -70,18 +74,20 @@ pub fn title(topic: HelpTopic) []const u8 {
         .line_width => "線幅",
         .slice => "断面",
         .colormap => "カラーマップ",
-        .color_mode => "配色",
+        .color_mode => "カラー",
         .opacity => "不透明度",
         .x_offset => "横（X 軸の方向）のずらし",
-        .layer_mode => "重ね合わせ・並べて比較",
-        .color_scale => "カラースケール",
-        .apply_common_variable => "共通の変数を当てる",
-        .comparison_table => "比較表",
+        .layer_mode => "比較モード",
+        .color_scale => "カラー範囲",
+        .apply_common_variable => "共通の変数を適用",
+        .comparison_table => "比較サマリ",
         .time_variable => "時間変数",
         .find_time_candidates => "時間の候補を探す",
         .background_theme => "テーマ",
         .picker_open_folder => "このフォルダを開く",
         .playback_fps => "再生の速さ（fps）",
+        .left_panel => "データ・レイヤー",
+        .right_panel => "インスペクタ・解析",
     };
 }
 
@@ -103,24 +109,26 @@ pub fn body(topic: HelpTopic) []const u8 {
         .point_size => "点で描くときの点の大きさです。書き出しにも同じ大きさで描きます。",
         .line_width => "線で描くときの線の太さです。画像の処理装置（GPU）によっては、1 より太く描けません。",
         .slice => "選んだ軸に垂直な面で切った断面を描きます。位置は、見えているデータ全体の範囲の端を 0%、反対の端を 100% として決めます。",
-        .colormap => "選んだ変数の値を色で表します。左が最小値、右が最大値で、表示しているステップの値から決めます。カラースケールが共通のときは、見えているレイヤー全体の範囲です。",
+        .colormap => "選んだ変数の値を色で表します。左が最小値、右が最大値で、表示しているステップの値から決めます。カラー範囲が共通のときは、見えているレイヤー全体の範囲です。",
         .color_mode => "スカラーは変数の値で色を付けます。単色はレイヤーの識別色で塗り、ほかのレイヤーと見分けやすくします。",
         .opacity => "レイヤーをどれだけ透かすかです。重ねたレイヤーの内側を見たいときに下げます。",
         .x_offset => "レイヤーを横（X 軸の方向）に動かして、重ならないように並べます。データの値は変わりません。",
         .layer_mode => "重ね合わせは同じ空間にレイヤーを重ねます。並べて比較は画面を分けて、レイヤーごとに並べ、視点を共有します。",
-        .color_scale => "共通は全レイヤーで同じ値の範囲の色を使い、値を比べやすくします。レイヤーごとは、それぞれの範囲で色を付けます。",
+        .color_scale => "共通は全レイヤーで同じ値の範囲の色を使い、値を比べやすくします。個別は、レイヤーごとにそれぞれの範囲で色を付けます。",
         .apply_common_variable => "今の変数と同じ名前の変数を、ほかのレイヤーにも選びます。",
-        .comparison_table => "レイヤーごとの名前・ステップ・値の範囲を、3D 表示の右上の表に出します。",
+        .comparison_table => "レイヤーごとの名前・ステップ・値の範囲を、3D 表示の右上の比較サマリに出します。",
         .time_variable => "時刻として使う変数です。選ぶと、タイムラインのステップの並びと時刻の表示が、その変数に合わせて変わります。",
         .find_time_candidates => "データの中から、時刻として使えそうな変数を探して一覧に出します。",
         .background_theme => "背景の色を、ダーク・ライトの切り替えに合わせて変えます。黒・白などを選ぶと、テーマを変えても背景はそのままです。",
         .picker_open_folder => "フォルダの中の読めるファイルを、名前の順に並べて 1 つの時系列として開きます。",
         .playback_fps => "再生の速さで、1 秒あたりに進むステップの数（fps）です。アニメーションや動画を書き出すときの 1 秒あたりのコマ数にも、この値を使います。",
+        .left_panel => "開くデータとレイヤーを選び、比較の仕方を決めます。行を押すと、そのレイヤーを右のパネルで設定できます。項目にマウスを重ねると説明が出ます。",
+        .right_panel => "選んでいるレイヤーの表示モード・変数・カラー・不透明度と、点と線・断面・比較サマリを設定します。項目にマウスを重ねると説明が出ます。",
     };
 }
 
 test "help_texts declarations compile with 28 topics" {
-    try std.testing.expectEqual(@as(usize, 28), all_topics.len);
+    try std.testing.expectEqual(@as(usize, 28), all_topics.len - 2);
     for (all_topics) |topic| {
         _ = title(topic);
         _ = body(topic);
@@ -164,20 +172,23 @@ const expected_titles = [_][]const u8{
     "線幅",
     "断面",
     "カラーマップ",
-    // 2.3 Left panel (9).
-    "配色",
+    // 2.3 Left panel (9). `013` (FR-004): the names of the parts as renamed.
+    "カラー",
     "不透明度",
     "横（X 軸の方向）のずらし",
-    "重ね合わせ・並べて比較",
-    "カラースケール",
-    "共通の変数を当てる",
-    "比較表",
+    "比較モード",
+    "カラー範囲",
+    "共通の変数を適用",
+    "比較サマリ",
     "時間変数",
     "時間の候補を探す",
     // 2.4 Others (3).
     "テーマ",
     "このフォルダを開く",
     "再生の速さ（fps）",
+    // `013`: the panel headings (2).
+    "データ・レイヤー",
+    "インスペクタ・解析",
 };
 
 fn isWordByte(b: u8) bool {
@@ -234,10 +245,10 @@ fn checkWordRules(text: []const u8, quiet: bool) !void {
 }
 
 test "T025 (green in T031) help topics match the 28 places of contracts/help-texts.md" {
-    try std.testing.expectEqual(@as(usize, 28), all_topics.len);
+    try std.testing.expectEqual(@as(usize, 28), all_topics.len - 2);
     try std.testing.expectEqual(expected_titles.len, all_topics.len);
-    // 11 export modal + 5 right panel + 9 left panel + 3 others.
-    try std.testing.expectEqual(@as(usize, 11 + 5 + 9 + 3), expected_titles.len);
+    // 11 export modal + 5 right panel + 9 left panel + 3 others (+ 2 of 013).
+    try std.testing.expectEqual(@as(usize, 11 + 5 + 9 + 3), expected_titles.len - 2);
     try std.testing.expectEqual(HelpTopic.export_overlays, all_topics[10]);
     try std.testing.expectEqual(HelpTopic.colormap, all_topics[15]);
     try std.testing.expectEqual(HelpTopic.find_time_candidates, all_topics[24]);
@@ -280,5 +291,30 @@ test "T025 (green in T031) help places, headings and texts are not duplicated" {
             try std.testing.expect(!std.mem.eql(u8, title(a), title(b)));
             try std.testing.expect(!std.mem.eql(u8, body(a), body(b)));
         }
+    }
+}
+
+// T021 (`012-bugfix-and-reload`): FR-009, `contracts/gui-behavior.md` 3.
+
+test "T021 the comparison card is called 「比較サマリ」 in its help heading and text" {
+    try std.testing.expectEqualStrings("比較サマリ", title(.comparison_table));
+    try std.testing.expectEqualStrings("レイヤーごとの名前・ステップ・値の範囲を、3D 表示の右上の比較サマリに出します。", body(.comparison_table));
+    for (all_topics) |topic| {
+        try std.testing.expect(std.mem.indexOf(u8, title(topic), "比較表") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body(topic), "比較表") == null);
+    }
+}
+
+// T006 (`013-panel-and-preferences`): FR-017, data-model 2.
+
+test "013 T006 the two panel headings have their own help after the 28 of 011" {
+    try std.testing.expectEqual(@as(usize, 30), all_topics.len);
+    try std.testing.expectEqual(HelpTopic.left_panel, all_topics[28]);
+    try std.testing.expectEqual(HelpTopic.right_panel, all_topics[29]);
+    try std.testing.expectEqualStrings("データ・レイヤー", title(.left_panel));
+    try std.testing.expectEqualStrings("インスペクタ・解析", title(.right_panel));
+    // What the whole panel does, and that each part explains itself on hover.
+    for ([_]HelpTopic{ .left_panel, .right_panel }) |topic| {
+        try std.testing.expect(std.mem.indexOf(u8, body(topic), "マウスを重ねると説明が出ます") != null);
     }
 }

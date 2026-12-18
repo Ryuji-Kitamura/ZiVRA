@@ -13,7 +13,7 @@ pub const ToolbarKind = enum {
     /// Theme choice (`UI-024`): both values side by side, pressing one sets it.
     theme_dark,
     theme_light,
-    /// ［設定］: 「環境設定…」 (the settings card, T073).
+    /// ［設定］: 「環境設定…」 (the preferences at 一般, `013` FR-014).
     open_settings,
     /// ［ヘルプ］: the shortcut list (the help card, T073).
     open_help,

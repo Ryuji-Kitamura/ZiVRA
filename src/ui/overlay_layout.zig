@@ -52,18 +52,44 @@ pub const UiControl = union(enum) {
     theme: design_tokens.ThemeMode,
     /// Today the toolbar buttons that open the cards.
     panel: enum { variables, display, slice, layers },
-    /// Open / close triangle of a section of the left panel (`PanelScroll.left_sections`).
-    section: enum { data, layers, variables },
+    /// Layer row `i` of the left panel.
+    layer_row: usize,
+    /// ［+ ファイル追加］［+ フォルダ追加］ of the left panel.
+    layer_add: enum { files, folder },
+    /// The button of a dropdown (`013` contracts 3): 変数 of the right panel,
+    /// the time variable of the playback bar.
+    dropdown: ui_state.DropdownKind,
+    /// The ∨ of a section heading of a side panel (`013` FR-028).
+    section_fold: SideSection,
+    /// The fold button of a side panel, at its heading (`013` FR-029).
+    panel_fold: PanelSide,
+    /// The open button in the band of a closed side panel (`013` FR-029).
+    panel_band: PanelSide,
     /// ［ショートカット］ of the status bar.
     status_shortcuts,
     /// The 「?」 of `topic`.
     help: help_texts.HelpTopic,
-    /// `×` of the open settings or help card.
+    /// `×` of the open help card.
     card_close,
     /// Comparison operation of the 「レイヤー」 section: layout (overlay /
     /// side by side), color scale (common / per layer), the comparison
     /// table switch, and the three actions.
     compare: enum { overlay, side_by_side, common_scale, per_layer_scale, hud, common_scalar, auto_space, reset_offsets },
+    /// A part of the preferences modal (`013` FR-015).
+    prefs: PrefsPart,
+};
+
+/// A part of the preferences modal, for `UiControl.prefs`.
+pub const PrefsPart = union(enum) {
+    category: ui_state.PrefsCategory,
+    /// ダーク, ライト.
+    theme: usize,
+    /// Index into `background_presets`.
+    background: usize,
+    /// Index into `fps_popup_presets`.
+    fps: usize,
+    toggle: PrefsSwitch,
+    close,
 };
 
 // Left panel (`contracts/screen-layout.md` 3.1).
@@ -79,10 +105,11 @@ pub const left_ctrl_h: f32 = 28.0;
 pub const left_gap: f32 = 6.0;
 /// Small heading above a group of choices (12px).
 pub const left_sub_h: f32 = 16.0;
-/// Details below the active layer row: 5 groups of a small heading and a row.
-pub const layer_details_h: f32 = left_gap + 5.0 * (left_sub_h + left_ctrl_h) + 4.0 * left_gap;
-/// Comparison block: a small heading and 6 rows.
-pub const layer_compare_block_h: f32 = left_gap + left_sub_h + 6.0 * left_ctrl_h + 5.0 * left_gap;
+/// Space above and below the line between two sections of a side panel (`013` FR-023).
+pub const section_rule_pad: f32 = 6.0;
+/// Layer row of the left panel: the eye, the name and ［×］, then
+/// 「頂点 N・セル M」 (`013` FR-002).
+pub const left_layer_row_h: f32 = left_ctrl_h + 16.0;
 /// Logical px per wheel step in a panel.
 pub const panel_scroll_step: f32 = 40.0;
 pub const help_about_lines = overlay_texts.help_about_lines;
@@ -91,33 +118,18 @@ pub const status_shortcuts_label = overlay_texts.status_shortcuts_label;
 pub const welcome_heading_text = overlay_texts.welcome_heading_text;
 pub const welcome_note_text = overlay_texts.welcome_note_text;
 
-// Settings card, help card and status bar (FR-006, FR-009, FR-018).
+// Help card, the preferences and status bar (FR-009, FR-018; `013` FR-014).
 pub const card_header_h: f32 = 44.0;
 pub const card_pad: f32 = 16.0;
 pub const card_close_size: f32 = 28.0;
-pub const settings_card_w: f32 = 300.0;
-pub const settings_bg_btn_h: f32 = 44.0;
 const help_card_max_w: f32 = 560.0;
 const help_row_h: f32 = 24.0;
 /// A card is kept this far inside the window's edges.
 pub const card_screen_margin: f32 = 8.0;
 /// The `×` of a card, this far inside its top right corner.
 pub const card_close_inset: f32 = 8.0;
-/// The settings card's width leaves this much of the window (8 on each side).
-pub const settings_screen_margins: f32 = 16.0;
-/// Room between the toolbar and the settings card under it.
-pub const settings_card_drop: f32 = 6.0;
-/// A label of the settings card (「テーマ」, 「背景」).
-pub const settings_label_h: f32 = 18.0;
-/// Room between a label and its choices.
-pub const settings_label_gap: f32 = 6.0;
-/// From the top of a label to the top of its choices.
-pub const settings_choices_dy: f32 = 24.0;
-pub const settings_theme_btn_h: f32 = 28.0;
 /// Room between two choices in a row.
 pub const settings_btn_gap: f32 = 6.0;
-/// Room between the theme choices and the 「背景」 label.
-pub const settings_section_gap: f32 = 14.0;
 /// The help card's width leaves this much of the window.
 const help_screen_margins: f32 = 48.0;
 /// The shortcut list goes into two columns from this card width.
@@ -138,15 +150,6 @@ fn estimateTextWidth(text: []const u8, px: u16) f32 {
     }
     return w;
 }
-
-pub const SettingsGeo = struct {
-    card: Rect,
-    close: Rect,
-    theme_label: Rect,
-    themes: [2]Rect,
-    bg_label: Rect,
-    backgrounds: [background_presets.len]Rect,
-};
 
 const HelpGeo = struct {
     card: Rect,
@@ -186,6 +189,143 @@ pub fn helpRowRect(g: HelpGeo, i: usize) Rect {
         .w = col_w,
         .h = help_row_h,
     };
+}
+
+// The preferences modal (`013` FR-014・FR-015, `research.md` 5).
+const prefs_max_w: f32 = 560.0;
+const prefs_max_h: f32 = 420.0;
+/// The modal leaves this much of the window (24 on each side).
+const prefs_screen_margins: f32 = 48.0;
+const prefs_category_w: f32 = 120.0;
+pub const prefs_category_h: f32 = 32.0;
+const prefs_category_gap: f32 = 4.0;
+/// Room between the category column and the items.
+const prefs_column_gap: f32 = 16.0;
+const prefs_heading_h: f32 = 24.0;
+const prefs_choices_h: f32 = 32.0;
+const prefs_toggle_h: f32 = 36.0;
+const prefs_shortcut_h: f32 = 28.0;
+/// Room left under a row of choices before the next heading or row.
+const prefs_choices_gap: f32 = 12.0;
+pub const prefs_switch_w: f32 = 36.0;
+pub const prefs_switch_h: f32 = 20.0;
+/// A wheel step scrolls the items this far.
+pub const prefs_scroll_step: f32 = 40.0;
+
+/// A switch of the preferences: the same state as the menu item or the
+/// playback bar button (FR-015).
+pub const PrefsSwitch = enum { gizmo, colorbar, grid_floor, bounds_box, compare_hud, loop };
+
+/// A row of the items column, top to bottom.
+pub const PrefsRow = union(enum) {
+    heading: []const u8,
+    theme,
+    background,
+    fps,
+    toggle: PrefsSwitch,
+    /// Row `i` of the shortcut list (`help_shortcuts`), to read only.
+    shortcut: usize,
+};
+
+const prefs_general_rows = [_]PrefsRow{ .{ .heading = overlay_texts.prefs_theme_heading }, .theme };
+const prefs_display_rows = [_]PrefsRow{
+    .{ .heading = overlay_texts.prefs_background_heading }, .background,
+    .{ .toggle = .gizmo },                                  .{ .toggle = .colorbar },
+    .{ .toggle = .grid_floor },                             .{ .toggle = .bounds_box },
+    .{ .toggle = .compare_hud },
+};
+const prefs_playback_rows = [_]PrefsRow{ .{ .heading = overlay_texts.prefs_fps_heading }, .fps, .{ .toggle = .loop } };
+const prefs_shortcut_rows = blk: {
+    var rows: [help_shortcuts.len]PrefsRow = undefined;
+    for (&rows, 0..) |*r, i| r.* = .{ .shortcut = i };
+    const out = rows;
+    break :blk out;
+};
+
+/// The rows of `cat` (`contracts/gui-behavior.md` 6).
+pub fn prefsRows(cat: ui_state.PrefsCategory) []const PrefsRow {
+    return switch (cat) {
+        .general => &prefs_general_rows,
+        .display => &prefs_display_rows,
+        .playback => &prefs_playback_rows,
+        .shortcuts => &prefs_shortcut_rows,
+    };
+}
+
+fn prefsRowHeight(row: PrefsRow) f32 {
+    return switch (row) {
+        .heading => prefs_heading_h,
+        .theme, .background, .fps => prefs_choices_h + prefs_choices_gap,
+        .toggle => prefs_toggle_h,
+        .shortcut => prefs_shortcut_h,
+    };
+}
+
+/// The preferences modal: `min(560, W − 48)` × `min(420, H − 48)` in the
+/// middle of the window, as the export modal (`research.md` 5).
+pub const PrefsGeo = struct {
+    card: Rect,
+    close: Rect,
+    categories: [std.enums.values(ui_state.PrefsCategory).len]Rect,
+    /// The items column, the viewport its rows scroll in.
+    items: Rect,
+};
+
+pub fn prefsGeoFor(screen_w: f32, screen_h: f32) PrefsGeo {
+    const w = @max(1.0, @min(prefs_max_w, screen_w - prefs_screen_margins));
+    const h = @max(1.0, @min(prefs_max_h, screen_h - prefs_screen_margins));
+    const card = Rect{ .x = (screen_w - w) * 0.5, .y = (screen_h - h) * 0.5, .w = w, .h = h };
+    var g: PrefsGeo = .{
+        .card = card,
+        .close = .{ .x = card.x + card.w - card_close_inset - card_close_size, .y = card.y + card_close_inset, .w = card_close_size, .h = card_close_size },
+        .categories = undefined,
+        .items = undefined,
+    };
+    const top = card.y + card_header_h;
+    for (&g.categories, 0..) |*r, k| {
+        r.* = .{ .x = card.x + card_pad, .y = top + @as(f32, @floatFromInt(k)) * (prefs_category_h + prefs_category_gap), .w = prefs_category_w, .h = prefs_category_h };
+    }
+    const items_x = card.x + card_pad + prefs_category_w + prefs_column_gap;
+    g.items = .{ .x = items_x, .y = top, .w = @max(1.0, card.x + card.w - card_pad - items_x), .h = @max(1.0, card.y + card.h - card_pad - top) };
+    return g;
+}
+
+/// Height of all the rows of `cat`.
+pub fn prefsContentHeight(cat: ui_state.PrefsCategory) f32 {
+    var h: f32 = 0.0;
+    for (prefsRows(cat)) |row| h += prefsRowHeight(row);
+    return h;
+}
+
+/// How far the items of `cat` scroll: what does not fit in the column.
+pub fn prefsMaxScroll(g: PrefsGeo, cat: ui_state.PrefsCategory) f32 {
+    return @max(0.0, prefsContentHeight(cat) - g.items.h);
+}
+
+/// Row `i` of `cat`, scrolled by `scroll` (also when out of the column).
+pub fn prefsRowRect(g: PrefsGeo, cat: ui_state.PrefsCategory, i: usize, scroll: f32) Rect {
+    const rows = prefsRows(cat);
+    var y = g.items.y - scroll;
+    for (rows[0..i]) |row| y += prefsRowHeight(row);
+    const h = switch (rows[i]) {
+        .theme, .background, .fps => prefs_choices_h,
+        else => prefsRowHeight(rows[i]),
+    };
+    return .{ .x = g.items.x, .y = y, .w = g.items.w, .h = h };
+}
+
+/// Choice `k` of `n` in a row of choices `row`; `help` leaves room for a
+/// 「?」 after the last.
+pub fn prefsChoiceRect(row: Rect, k: usize, n: usize, help: bool) Rect {
+    const room = row.w - (if (help) help_slot_w else 0.0);
+    const nf: f32 = @floatFromInt(n);
+    const w = @max(1.0, (room - settings_btn_gap * (nf - 1.0)) / nf);
+    return .{ .x = row.x + @as(f32, @floatFromInt(k)) * (w + settings_btn_gap), .y = row.y, .w = w, .h = row.h };
+}
+
+/// The switch at the right end of a toggle row.
+pub fn prefsSwitchRect(row: Rect) Rect {
+    return .{ .x = row.x + row.w - prefs_switch_w, .y = row.y + (row.h - prefs_switch_h) * 0.5, .w = prefs_switch_w, .h = prefs_switch_h };
 }
 
 /// Status bar items from the left, 16 apart: state, memory, renderer (cut
@@ -333,7 +473,13 @@ pub fn wrapLineCount(text: []const u8, px_size: u16, max_w: f32) usize {
 
 /// The playback bar is shown: data is loaded and the common timeline has 2 steps or more.
 pub fn timelineShown(state: UiSnapshotState) bool {
-    return state.has_dataset and state.total_steps > 1;
+    return state.has_dataset;
+}
+
+/// One-step data: the thin playback bar with the time variable dropdown
+/// only (`013` FR-016, research 3).
+pub fn timelineThin(state: UiSnapshotState) bool {
+    return state.has_dataset and state.total_steps <= 1;
 }
 
 /// Toolbar button that does `control` today, if any.
@@ -359,7 +505,7 @@ pub fn toolbarKindOf(control: UiControl) ?ToolbarKind {
         },
         // T068: the panels' sections are always shown; 断面 is the right panel's switch.
         .panel => null,
-        .menu, .section, .status_shortcuts, .help, .card_close, .compare => null,
+        .menu, .layer_row, .layer_add, .dropdown, .section_fold, .panel_fold, .panel_band, .status_shortcuts, .help, .card_close, .compare, .prefs => null,
     };
 }
 
@@ -382,6 +528,41 @@ pub const DrawnPart = struct {
     clip: ?shell_layout.PixelRect,
     layer: PartLayer,
     disabled: bool,
+};
+
+/// Kind of a drawn shape (`013` FR-021〜FR-023, contracts 9).
+pub const ShapeKind = enum {
+    /// The box of a button (its fill and hairline).
+    control,
+    /// The one box around all the choices of a segmented control.
+    segment_frame,
+    /// The thin vertical line between two choices.
+    segment_divider,
+    /// The gray fill of the selected choice.
+    segment_fill,
+    /// The full-width line between two sections of a side panel.
+    section_rule,
+    /// The box around the layer rows.
+    list_frame,
+};
+
+/// A shape drawn by the last build, recorded for tests (`013` T037).
+pub const DrawnShape = struct {
+    kind: ShapeKind,
+    /// Logical.
+    rect: Rect,
+    radius: f32,
+    fill: [4]f32,
+};
+
+/// The glyphs of one text drawn by the last build, recorded for tests
+/// (`013` T032).
+pub const DrawnText = struct {
+    /// Logical box around the glyph quads.
+    rect: Rect,
+    /// `UiDrawSegment.clip` of the text (physical); `null` = the whole window.
+    clip: ?shell_layout.PixelRect,
+    layer: PartLayer,
 };
 
 /// Smallest space between a toolbar label (or icon) and its button edge.
@@ -412,6 +593,14 @@ pub const fps_btn_index: usize = 4;
 pub const fps_popup_w: f32 = 120.0;
 pub const fps_popup_pad: f32 = 6.0;
 pub const fps_item_h: f32 = 28.0;
+/// Dropdown list (`013` contracts 3): a row, the room around the rows, the
+/// rows shown before it scrolls, the room between it and its button, and the
+/// narrowest list.
+pub const dropdown_item_h: f32 = 26.0;
+pub const dropdown_pad: f32 = 4.0;
+pub const dropdown_max_rows: usize = 8;
+pub const dropdown_gap: f32 = 2.0;
+pub const dropdown_min_w: f32 = 180.0;
 
 /// Inset of today's cards inside the panels (T066; T069・T070 lay the panels out).
 pub const section_inset: f32 = 8.0;
@@ -425,13 +614,11 @@ const panel_header_h: f32 = 36.0;
 pub const panel_label_h: f32 = 18.0;
 pub const panel_btn_h: f32 = 30.0;
 pub const panel_slider_h: f32 = 22.0;
-pub const panel_row_h: f32 = 26.0;
 const panel_section_gap: f32 = 10.0;
 const max_scalar_rows: usize = 6;
 const max_time_rows: usize = 4;
 
 pub const representation_modes = [_]playback_controller.RepresentationMode{ .auto, .surface, .wireframe, .points };
-pub const representation_icons = [_]?vector_icons.Icon{ null, .surface_mode, .wireframe_mode, .points_mode };
 
 pub const background_presets = [_]vk_context.BackgroundPreset{ .theme_linked, .dark_studio, .light_studio, .pure_black, .pure_white };
 /// Export modal: 11 formats, shown by tab (still / animation / video, `ExportTab`).
@@ -537,6 +724,11 @@ pub const export_choice_max_w: f32 = 120.0;
 
 /// Completion modal height while it shows the vector SVG warning (`contracts/export-modal.md` 4.1).
 pub const export_result_warning_card_h: f32 = 248.0;
+/// Height of the `confirm_fallback` modal: the reason (2 lines), 4 tried
+/// places, the PNG-sequence line, and the buttons (`012` contracts/gui-behavior.md 1).
+pub const export_fallback_card_h: f32 = 248.0;
+/// Width of its ［連番PNG で書き出す］ / ［連番PNG で書き直す］ button.
+pub const export_fallback_accept_w: f32 = 184.0;
 
 /// Top margin kept above the export settings card.
 pub const export_modal_margin: f32 = 12.0;
@@ -576,6 +768,21 @@ pub const compare_hud_row_h: f32 = 36.0;
 /// Row height of the export HUD comparison card (pre-011 value, fixed for the export).
 pub const export_compare_hud_row_h: f32 = 36.0;
 pub const max_compare_hud_rows: usize = 4;
+/// Heading of the comparison summary card; a folded card is this tall (`012` FR-011).
+pub const compare_hud_header_h: f32 = 28.0;
+
+/// Heading of the comparison summary card: its top `compare_hud_header_h`.
+/// Pressing it folds or unfolds the card (`012` FR-011).
+pub fn compareHudHeaderRect(card: Rect) Rect {
+    return .{ .x = card.x, .y = card.y, .w = card.w, .h = compare_hud_header_h };
+}
+
+/// Row `row_idx` of the comparison summary card on the screen (the visible
+/// layers in list order). Drawn and hit by this rect (`012` FR-010).
+pub fn compareHudRowRect(card: Rect, row_idx: usize) Rect {
+    const ry = card.y + 32.0 + @as(f32, @floatFromInt(row_idx)) * compare_hud_row_h;
+    return .{ .x = card.x + 8.0, .y = ry, .w = card.w - 16.0, .h = compare_hud_row_h - 2.0 };
+}
 pub const export_pick_w: f32 = 150.0;
 
 // Completion banner: title line + up to `banner_max_lines` wrapped path lines.
@@ -592,8 +799,30 @@ pub const mode_hairline: f32 = 5.0;
 pub const mode_shadow: f32 = 6.0;
 
 /// Kind of interactive (or merely UI-covering) element under the pointer.
+/// A section of a side panel with a heading, which its ∨ folds (`013`
+/// FR-028): three on the left, four on the right. 「ファイルの追加・レイヤー」
+/// has no heading and does not fold.
+pub const SideSection = enum {
+    compare_mode,
+    offset,
+    compare_settings,
+    layer_settings,
+    points_lines,
+    slice,
+    analysis,
+};
+
+/// A side panel (`013` FR-029); index 0 left, 1 right.
+pub const PanelSide = enum { left, right };
+
 pub const WidgetKind = enum {
     none,
+    /// The fold button at a side panel's heading; index = `PanelSide`.
+    panel_fold,
+    /// The open button in the band of a closed side panel; index = `PanelSide`.
+    panel_band,
+    /// The ∨ of a section heading (`013` FR-028); index = `SideSection`.
+    section_fold,
     /// Card / bar background: consumes the pointer but has no hover visual.
     card,
     toolbar,
@@ -602,15 +831,11 @@ pub const WidgetKind = enum {
     slice_track,
     timeline_btn,
     timeline_scrub,
-    repr,
     bg_preset,
     point_slider,
     line_slider,
-    /// Display Settings theme choice: index 0 = ダーク, 1 = ライト (`UI-024`).
+    /// Theme choice of the preferences: index 0 = ダーク, 1 = ライト (`UI-024`).
     theme_choice,
-    scalar_row,
-    time_row,
-    scan_btn,
     modal_close_x,
     modal_close_btn,
     modal_body,
@@ -653,6 +878,8 @@ pub const WidgetKind = enum {
     export_size_field,
     /// 「書き出し完了」 ［OK］.
     export_result_ok,
+    /// ［連番PNG で書き出す］ of the `confirm_fallback` modal (`012` FR-002).
+    export_fallback_accept,
     banner_close,
     /// Layer panel row body: index = layer list position.
     layer_row,
@@ -669,12 +896,28 @@ pub const WidgetKind = enum {
     compare_common_scalar,
     compare_auto_space,
     compare_reset_offset,
+    /// Comparison summary card heading: folds or unfolds the card (`012` US3).
+    compare_hud_header,
+    /// Comparison summary card row: index = row number, the visible layers
+    /// in list order (`012` US3).
+    compare_hud_row,
+    /// Pane name label of side-by-side comparison: index = pane number
+    /// (`012` US3).
+    pane_label,
+    /// Divider between side-by-side pane columns: index = the left column
+    /// (`013` FR-030). Dragged to change the two widths, double-clicked for equal.
+    pane_divider,
     /// Layer color mode choice: index = position * 2 + (0 スカラー, 1 単色).
     layer_color_mode,
     /// Layer tint swatch: index = position * palette length + palette index.
     layer_tint_swatch,
     /// Layer opacity choice: index = position * 4 + index into `layer_opacity_choices`.
     layer_opacity,
+    /// Opacity slider of the right panel (5〜100%, `013` FR-010): index = position.
+    layer_opacity_slider,
+    /// The colormap's name, bar and range in the right panel: shows its tip
+    /// on hover (`013` data-model 2), no hover visual and no action.
+    colormap_area,
     /// Layer X-offset nudge: index = position * 2 + (0 for -X, 1 for +X).
     layer_offset_nudge,
     /// Layer-removal toast while `UiSnapshotState.toast_undo` (`FR-015`).
@@ -683,11 +926,9 @@ pub const WidgetKind = enum {
     menu_name,
     /// Item of the open menu: index into `menu_model.items(open)`.
     menu_item,
-    /// Heading of a left panel section (its triangle): 0 データ, 1 レイヤー, 2 変数.
-    section_toggle,
     /// On / off switch of the right panel's 「断面」 section.
     slice_toggle,
-    /// `×` of the settings card or the help card.
+    /// `×` of the help card.
     card_close,
     /// ［ショートカット］ of the status bar.
     status_shortcuts,
@@ -695,6 +936,18 @@ pub const WidgetKind = enum {
     help,
     /// A pinned tip (or a tip in a card or a modal): pressing it keeps it.
     tooltip,
+    /// The closed dropdown showing its value (`013` contracts 3): index = `DropdownKind`.
+    dropdown_button,
+    /// The open dropdown list's background (no hover visual).
+    dropdown_list,
+    /// A row of the open dropdown list: index = row (`dropdownRowCount`), not the visible slot.
+    dropdown_item,
+    /// A category of the preferences modal: index = `PrefsCategory` (`013` FR-015).
+    prefs_category,
+    /// A switch of the preferences modal: index = `PrefsSwitch`.
+    prefs_switch,
+    /// An fps choice of the preferences modal: index into `fps_popup_presets`.
+    prefs_fps,
 };
 
 /// Export modal slider being dragged.
@@ -715,7 +968,7 @@ pub const WidgetId = struct {
     /// True for widgets that draw hover / pressed feedback.
     pub fn isInteractive(self: WidgetId) bool {
         return switch (self.kind) {
-            .none, .card, .modal_body, .fps_popup, .tooltip => false,
+            .none, .card, .modal_body, .fps_popup, .tooltip, .dropdown_list, .colormap_area => false,
             else => true,
         };
     }
@@ -734,14 +987,13 @@ pub const VisualState = struct {
     picker_mode: PickerMode,
     picker_generation: u32,
     scroll_offset: usize,
-    display_panel_open: bool,
-    variables_panel_open: bool,
     scalar_scroll: usize,
     time_scroll: usize,
     dragging_slice: bool,
     dragging_timeline: bool,
     dragging_point_size: bool,
     dragging_line_width: bool,
+    dragging_opacity: bool = false,
     export_open: bool,
     export_text_focus: ExportTextFocus,
     /// Bumped on every edit of a 「その他」 field.
@@ -765,13 +1017,15 @@ pub const VisualState = struct {
     shell_view: ShellView,
     panel_scroll: PanelScroll,
     tooltip: TooltipState,
+    section_folded: std.EnumArray(SideSection, bool) = .initFill(false),
+    preferences_open: bool = false,
+    prefs_category: ui_state.PrefsCategory = .general,
+    prefs_scroll: f32 = 0.0,
 
     pub fn eql(a: VisualState, b: VisualState) bool {
         return a.hover.eql(b.hover) and a.pressed.eql(b.pressed) and
             a.picker_open == b.picker_open and a.picker_mode == b.picker_mode and
             a.picker_generation == b.picker_generation and a.scroll_offset == b.scroll_offset and
-            a.display_panel_open == b.display_panel_open and
-            a.variables_panel_open == b.variables_panel_open and
             a.scalar_scroll == b.scalar_scroll and a.time_scroll == b.time_scroll and
             a.dragging_slice == b.dragging_slice and a.dragging_timeline == b.dragging_timeline and
             a.dragging_point_size == b.dragging_point_size and
@@ -787,6 +1041,9 @@ pub const VisualState = struct {
             a.export_phase == b.export_phase and a.layer_scroll == b.layer_scroll and
             a.menu_open == b.menu_open and std.meta.eql(a.transient, b.transient) and
             std.meta.eql(a.shell_view, b.shell_view) and std.meta.eql(a.panel_scroll, b.panel_scroll) and
-            std.meta.eql(a.tooltip, b.tooltip);
+            std.meta.eql(a.tooltip, b.tooltip) and
+            std.meta.eql(a.section_folded.values, b.section_folded.values) and
+            a.preferences_open == b.preferences_open and a.prefs_category == b.prefs_category and
+            a.prefs_scroll == b.prefs_scroll;
     }
 };

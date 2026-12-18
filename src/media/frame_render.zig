@@ -28,6 +28,11 @@ pub const MeshCache = struct {
     bbox: soa.BoundingBox = .empty,
     scalar_range: soa.ScalarRange = .{ .min = 0.0, .max = 1.0 },
     step_time: f64 = 0.0,
+    /// `step_time` is a widened f32 (`TimestepEntry.time_float32`, 013 FR-025).
+    step_time_float32: bool = false,
+    /// The layer has no time axis of the chosen name (`Layer.time_axis_missing`,
+    /// `013` FR-032); set by `renderLayeredFrame`.
+    step_time_missing: bool = false,
     label: []const u8 = "",
     raw_verts: usize = 0,
     raw_cells: usize = 0,
@@ -99,6 +104,7 @@ pub const MeshCache = struct {
             }
         }
         self.step_time = meta.time_value;
+        self.step_time_float32 = meta.time_float32;
         self.label = meta.label;
         self.raw_verts = loaded.vertexCount();
         self.raw_cells = loaded.cellCount();
@@ -290,6 +296,8 @@ pub const FrameRenderer = struct {
             .vertex_count = hc.raw_verts,
             .cell_count = hc.raw_cells,
             .step_time = hc.step_time,
+            .step_time_float32 = hc.step_time_float32,
+            .step_time_missing = hc.step_time_missing,
         };
     }
 };
@@ -300,6 +308,8 @@ const LayeredHudFields = struct {
     vertex_count: usize = 0,
     cell_count: usize = 0,
     step_time: f64 = 0.0,
+    step_time_float32: bool = false,
+    step_time_missing: bool = false,
 };
 
 /// Size of the file at `path`, or 0 if it cannot be read.
@@ -398,6 +408,7 @@ fn renderFrameForIndex(
             .step_index = step_idx,
             .total_steps = total_steps,
             .step_time = cache.step_time,
+            .step_time_float32 = cache.step_time_float32,
             .is_playing = cfg.mode != .snapshot,
             .loop_enabled = false,
             .fps = @floatFromInt(cfg.fps),
@@ -447,8 +458,11 @@ pub fn syncLayerSlots(fr: *const FrameRenderer, cfg: ExportConfig, st: FrameStat
             return err;
         };
         layer.raw_bbox = c.bbox;
+        c.step_time_missing = layer.time_axis_missing;
         if (c.mesh) |*m| {
             layer.stats = layer_manager.computeMeshStats(m, local, layer.seq.stepCount(), c.step_time);
+            layer.stats.step_time_float32 = c.step_time_float32;
+            layer.stats.step_time_missing = layer.time_axis_missing;
         }
     }
 
@@ -530,6 +544,8 @@ fn renderLayeredFrame(fr: *const FrameRenderer, cfg: ExportConfig, frame_idx: u3
             .step_index = st.step_idx,
             .total_steps = total_steps,
             .step_time = card.step_time,
+            .step_time_float32 = card.step_time_float32,
+            .step_time_missing = card.step_time_missing,
             .is_playing = cfg.mode != .snapshot,
             .loop_enabled = false,
             .fps = @floatFromInt(cfg.fps),
@@ -556,5 +572,7 @@ fn renderLayeredFrame(fr: *const FrameRenderer, cfg: ExportConfig, frame_idx: u3
         .point_size = vk.display.point_size_px,
         .orbit_camera = st.cam,
         .layout = lm.comparison.layout,
+        // The GUI's column widths; CLI and MCP keep the equal split (`013` FR-031).
+        .pane_split = lm.comparison.pane_split,
     });
 }

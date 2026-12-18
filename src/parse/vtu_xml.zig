@@ -389,6 +389,10 @@ pub const VtkXmlResult = struct {
     /// First tuple of the `FieldData` array named `TimeValue` or `TIME` (case-insensitive),
     /// or `null` when the file carries no such array.
     time_value: ?f64 = null,
+    /// True when that array is a binary or appended `Float32` (`013` FR-025):
+    /// `time_value` is the widened f32, so show it as the f32 it was (0.1, not
+    /// 0.10000000149011612). Ascii arrays are read as f64 from the text.
+    time_float32: bool = false,
 
     /// Releases the mesh.
     pub fn deinit(self: *VtkXmlResult, gpa: std.mem.Allocator) void {
@@ -2022,13 +2026,18 @@ fn buildFromDocument(gpa: std.mem.Allocator, doc: *const VtuDocument) ParseError
     try addAttributeArrays(gpa, doc, &mesh, .cell, doc.cell_arrays[0..doc.cell_arrays_len]);
 
     var time_value: ?f64 = null;
+    var time_float32 = false;
     if (doc.time_value) |time_desc| {
         const values = try decodeFloatArray(f64, gpa, time_desc, doc, null);
         defer gpa.free(values);
-        if (values.len > 0) time_value = values[0];
+        if (values.len > 0) {
+            time_value = values[0];
+            // Ascii text is read as f64, so it shows as written.
+            time_float32 = time_desc.data_type == .float32 and time_desc.format != .ascii;
+        }
     }
 
-    return .{ .mesh = mesh, .kind = doc.kind, .time_value = time_value };
+    return .{ .mesh = mesh, .kind = doc.kind, .time_value = time_value, .time_float32 = time_float32 };
 }
 
 // ---------------------------------------------------------------------------
@@ -2049,6 +2058,97 @@ pub fn parseVtuXml(gpa: std.mem.Allocator, data: []const u8) ParseError!soa.SoaM
 pub fn parseVtkXml(gpa: std.mem.Allocator, data: []const u8) ParseError!VtkXmlResult {
     const doc = try scanVtuXml(data, false);
     return buildFromDocument(gpa, &doc);
+}
+
+/// The step time found in the head of a VTK XML file (`peekVtkXmlTime`).
+pub const HeadTime = struct {
+    value: f64,
+    /// As `VtkXmlResult.time_float32`.
+    float32: bool,
+};
+
+/// The dataset-level `FieldData` `TimeValue` / `TIME` read from the head of a
+/// VTK XML file only, before the first `<Piece>` (`013` FR-034): the mesh is
+/// not parsed. An `appended` array is read at its offset alone (the elements
+/// between are only tags then). `null` when the head has no time, or ends
+/// (`data` may be a cut prefix) before the time is known.
+pub fn peekVtkXmlTime(gpa: std.mem.Allocator, data: []const u8) ParseError!?HeadTime {
+    var scanner = XmlScanner{ .data = data };
+    var doc = VtuDocument{};
+    scanner.skipMisc() catch return null;
+    if (!headTagAhead(&scanner)) return null;
+    const root = try scanner.parseOpenTag();
+    if (!std.mem.eql(u8, root.name, "VTKFile")) return error.InvalidXml;
+    try parseVtkFileAttrs(root.attrs_raw, &doc, false);
+    if (root.self_closing) return null;
+
+    // The grid element.
+    if (!headTagAhead(&scanner)) return null;
+    if (try scanner.nextCloseTagIfAny() != null) return null;
+    const grid = try scanner.parseOpenTag();
+    if (!std.mem.eql(u8, grid.name, doc.kind.xmlTypeName()) or grid.self_closing) return null;
+
+    // `<FieldData>` before the first `<Piece>`.
+    var desc: ?DataArrayDesc = null;
+    while (desc == null) {
+        if (!headTagAhead(&scanner)) return null;
+        if (try scanner.nextCloseTagIfAny() != null) return null;
+        const tag = try scanner.parseOpenTag();
+        if (!std.mem.eql(u8, tag.name, "FieldData")) return null;
+        if (tag.self_closing) continue;
+        while (true) {
+            if (!headTagAhead(&scanner)) return null;
+            if (try scanner.nextCloseTagIfAny()) |close_name| {
+                if (!std.mem.eql(u8, close_name, "FieldData")) return error.InvalidXml;
+                break;
+            }
+            const arr = try scanner.parseOpenTag();
+            if (!std.mem.eql(u8, arr.name, "DataArray")) return null;
+            const parsed: ?DataArrayDesc = parseDataArrayAttrs(arr.attrs_raw) catch |err| switch (err) {
+                error.UnsupportedDataType => null,
+                else => return err,
+            };
+            const content: []const u8 = if (arr.self_closing) "" else (scanner.readLeafContent("DataArray") catch return null);
+            var d = parsed orelse continue;
+            d.inline_content = content;
+            if (desc == null and isTimeArrayName(d.name)) desc = d;
+        }
+    }
+    const time_desc = desc.?;
+
+    if (time_desc.format == .appended) {
+        const at = std.mem.indexOfPos(u8, data, scanner.pos, "<AppendedData") orelse return null;
+        scanner.pos = at;
+        if (!headTagAhead(&scanner)) return null;
+        const tag = try scanner.parseOpenTag();
+        if (tag.self_closing) return error.InvalidXml;
+        doc.appended_raw = try parseAppendedDataAttrs(tag.attrs_raw);
+        var idx = scanner.pos;
+        while (idx < data.len and isXmlWs(data[idx])) : (idx += 1) {}
+        if (idx >= data.len) return null;
+        if (data[idx] != '_') return error.InvalidXml;
+        // To the end: only the bytes at the offset are read.
+        doc.appended_data = data[idx + 1 ..];
+    }
+    const values = decodeFloatArray(f64, gpa, time_desc, &doc, null) catch |err| switch (err) {
+        // A cut prefix.
+        error.TruncatedData => return null,
+        else => return err,
+    };
+    defer gpa.free(values);
+    if (values.len == 0) return null;
+    return .{
+        .value = values[0],
+        .float32 = time_desc.data_type == .float32 and time_desc.format != .ascii,
+    };
+}
+
+/// The next tag of `scanner` ends inside `scanner.data` (a cut prefix may end
+/// in the middle of one); skips the misc before it.
+fn headTagAhead(scanner: *XmlScanner) bool {
+    scanner.skipMisc() catch return false;
+    if (scanner.pos >= scanner.data.len) return false;
+    return std.mem.indexOfScalarPos(u8, scanner.data, scanner.pos, '>') != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2749,6 +2849,77 @@ test "parseVtkXml ImageData with Extent offset, LZ4 binary PointData, and ascii 
     try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25 }, try testFieldValues(mesh, .cell, "area"));
 }
 
+test "013 FR-025: a Float32 TimeValue is kept as Float32, so 0.1 shows as 0.1; a Float64 one is as before" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |is_f32| {
+        errdefer std.debug.print("  ^ Float32 {}\n", .{is_f32});
+        var time_bytes: [8]u8 = undefined;
+        const time_len: usize = if (is_f32) 4 else 8;
+        if (is_f32) {
+            std.mem.writeInt(u32, time_bytes[0..4], @bitCast(@as(f32, 0.1)), .little);
+        } else {
+            std.mem.writeInt(u64, &time_bytes, @bitCast(@as(f64, 0.1)), .little);
+        }
+        const time_b64 = try testEncodeUncompressedBase64(gpa, time_bytes[0..time_len]);
+        defer gpa.free(time_b64);
+        const xml = try std.fmt.allocPrint(gpa,
+            \\<VTKFile type="UnstructuredGrid" byte_order="LittleEndian">
+            \\  <UnstructuredGrid>
+            \\    <FieldData>
+            \\      <DataArray type="{s}" Name="TimeValue" NumberOfTuples="1" format="binary">{s}</DataArray>
+            \\    </FieldData>
+            \\    <Piece NumberOfPoints="1" NumberOfCells="1">
+            \\      <Points><DataArray type="Float32" NumberOfComponents="3" format="ascii">0 0 0</DataArray></Points>
+            \\      <Cells>
+            \\        <DataArray type="Int32" Name="connectivity" format="ascii">0</DataArray>
+            \\        <DataArray type="Int32" Name="offsets" format="ascii">1</DataArray>
+            \\        <DataArray type="UInt8" Name="types" format="ascii">1</DataArray>
+            \\      </Cells>
+            \\    </Piece>
+            \\  </UnstructuredGrid>
+            \\</VTKFile>
+        , .{ if (is_f32) "Float32" else "Float64", time_b64 });
+        defer gpa.free(xml);
+
+        var result = try parseVtkXml(gpa, xml);
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(is_f32, result.time_float32);
+        var buf: [32]u8 = undefined;
+        const shown = if (result.time_float32)
+            try std.fmt.bufPrint(&buf, "{d}", .{@as(f32, @floatCast(result.time_value.?))})
+        else
+            try std.fmt.bufPrint(&buf, "{d}", .{result.time_value.?});
+        try std.testing.expectEqualStrings("0.1", shown);
+        if (is_f32) {
+            // The widened value is the f32 exactly (not 0.1 as f64).
+            try std.testing.expectEqual(@as(f64, @as(f32, 0.1)), result.time_value.?);
+        } else {
+            try std.testing.expectEqual(@as(f64, 0.1), result.time_value.?);
+        }
+    }
+    // Ascii Float32 is read from the text as f64, so it shows as written.
+    var ascii = try parseVtkXml(gpa,
+        \\<VTKFile type="UnstructuredGrid">
+        \\  <UnstructuredGrid>
+        \\    <FieldData>
+        \\      <DataArray type="Float32" Name="TIME" NumberOfTuples="1" format="ascii">0.1</DataArray>
+        \\    </FieldData>
+        \\    <Piece NumberOfPoints="1" NumberOfCells="1">
+        \\      <Points><DataArray type="Float32" NumberOfComponents="3" format="ascii">0 0 0</DataArray></Points>
+        \\      <Cells>
+        \\        <DataArray type="Int32" Name="connectivity" format="ascii">0</DataArray>
+        \\        <DataArray type="Int32" Name="offsets" format="ascii">1</DataArray>
+        \\        <DataArray type="UInt8" Name="types" format="ascii">1</DataArray>
+        \\      </Cells>
+        \\    </Piece>
+        \\  </UnstructuredGrid>
+        \\</VTKFile>
+    );
+    defer ascii.deinit(gpa);
+    try std.testing.expect(!ascii.time_float32);
+    try std.testing.expectEqual(@as(f64, 0.1), ascii.time_value.?);
+}
+
 test "parseVtkXml StructuredGrid with Base64 binary Points, CellData, and piece-level TIME" {
     const gpa = std.testing.allocator;
 
@@ -3046,4 +3217,147 @@ fn fuzzVtkXml(_: void, smith: *std.testing.Smith) !void {
 
 test "fuzz vtk xml parser across all dataset kinds" {
     try std.testing.fuzz({}, fuzzVtkXml, .{});
+}
+
+/// A one-point `.vtu` for the head tests (013 FR-034): the field array is
+/// `field` (a whole `<FieldData>` block) placed before the piece, or after it
+/// with `after_piece`; `appended` is the body of `<AppendedData>` or empty.
+/// The piece's points are `points` (ascii).
+fn test034VtuAlloc(gpa: std.mem.Allocator, field: []const u8, after_piece: bool, points: []const u8, appended: []const u8) ![]u8 {
+    const piece = try std.fmt.allocPrint(gpa,
+        \\    <Piece NumberOfPoints="1" NumberOfCells="1">
+        \\      <Points><DataArray type="Float32" NumberOfComponents="3" format="ascii">{s}</DataArray></Points>
+        \\      <Cells>
+        \\        <DataArray type="Int32" Name="connectivity" format="ascii">0</DataArray>
+        \\        <DataArray type="Int32" Name="offsets" format="ascii">1</DataArray>
+        \\        <DataArray type="UInt8" Name="types" format="ascii">1</DataArray>
+        \\      </Cells>
+        \\    </Piece>
+        \\
+    , .{points});
+    defer gpa.free(piece);
+    return std.fmt.allocPrint(gpa,
+        \\<?xml version="1.0"?>
+        \\<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+        \\  <UnstructuredGrid>
+        \\{s}{s}{s}  </UnstructuredGrid>
+        \\{s}</VTKFile>
+        \\
+    , .{
+        if (after_piece) piece else field,
+        if (after_piece) field else piece,
+        "",
+        appended,
+    });
+}
+
+/// `<FieldData>` holding `TimeValue` as `t` in `type_name`, written `format`
+/// (`ascii`, `binary`; `appended` puts it at offset 0 of the appended block,
+/// which `appendedAlloc` writes).
+fn test034FieldAlloc(gpa: std.mem.Allocator, type_name: []const u8, format: []const u8, t: f64) ![]u8 {
+    const is_f32 = std.mem.eql(u8, type_name, "Float32");
+    var raw: [12]u8 = undefined;
+    const len: u32 = if (is_f32) 4 else 8;
+    std.mem.writeInt(u32, raw[0..4], len, .little);
+    if (is_f32) {
+        std.mem.writeInt(u32, raw[4..8], @bitCast(@as(f32, @floatCast(t))), .little);
+    } else {
+        std.mem.writeInt(u64, raw[4..12], @bitCast(t), .little);
+    }
+    var b64: [16]u8 = undefined;
+    var ascii_buf: [64]u8 = undefined;
+    const body: []const u8 = if (std.mem.eql(u8, format, "ascii"))
+        try std.fmt.bufPrint(&ascii_buf, "{d}", .{t})
+    else if (std.mem.eql(u8, format, "binary"))
+        std.base64.standard.Encoder.encode(&b64, raw[0 .. 4 + len])
+    else
+        "";
+    const offset_attr: []const u8 = if (std.mem.eql(u8, format, "appended")) " offset=\"0\"" else "";
+    return std.fmt.allocPrint(gpa,
+        \\    <FieldData>
+        \\      <DataArray type="Int32" Name="CYCLE" NumberOfTuples="1" format="ascii">7</DataArray>
+        \\      <DataArray type="{s}" Name="TimeValue" NumberOfTuples="1" format="{s}"{s}>{s}</DataArray>
+        \\    </FieldData>
+        \\
+    , .{ type_name, format, offset_attr, body });
+}
+
+/// `<AppendedData>` whose offset 0 holds `t` in `type_name`, `encoding` raw or base64.
+fn test034AppendedAlloc(gpa: std.mem.Allocator, type_name: []const u8, raw_encoding: bool, t: f64) ![]u8 {
+    const is_f32 = std.mem.eql(u8, type_name, "Float32");
+    var raw: [12]u8 = undefined;
+    const len: u32 = if (is_f32) 4 else 8;
+    std.mem.writeInt(u32, raw[0..4], len, .little);
+    if (is_f32) {
+        std.mem.writeInt(u32, raw[4..8], @bitCast(@as(f32, @floatCast(t))), .little);
+    } else {
+        std.mem.writeInt(u64, raw[4..12], @bitCast(t), .little);
+    }
+    var b64: [16]u8 = undefined;
+    const body = if (raw_encoding) raw[0 .. 4 + len] else std.base64.standard.Encoder.encode(&b64, raw[0 .. 4 + len]);
+    return std.fmt.allocPrint(gpa, "  <AppendedData encoding=\"{s}\">\n   _{s}\n  </AppendedData>\n", .{ if (raw_encoding) "raw" else "base64", body });
+}
+
+test "013 FR-034: peekVtkXmlTime reads TimeValue from the head (ascii, binary, appended raw and base64; Float32 and Float64) as the whole parse does" {
+    const gpa = std.testing.allocator;
+    const Case = struct { format: []const u8, raw: bool = false };
+    for ([_]Case{ .{ .format = "ascii" }, .{ .format = "binary" }, .{ .format = "appended", .raw = true }, .{ .format = "appended", .raw = false } }) |case| {
+        for ([_][]const u8{ "Float32", "Float64" }) |type_name| {
+            errdefer std.debug.print("FR-034 VTU {s} raw={} {s}\n", .{ case.format, case.raw, type_name });
+            const field = try test034FieldAlloc(gpa, type_name, case.format, 0.1);
+            defer gpa.free(field);
+            const appended = if (std.mem.eql(u8, case.format, "appended")) try test034AppendedAlloc(gpa, type_name, case.raw, 0.1) else try gpa.dupe(u8, "");
+            defer gpa.free(appended);
+            const xml = try test034VtuAlloc(gpa, field, false, "0 0 0", appended);
+            defer gpa.free(xml);
+            const head = (try peekVtkXmlTime(gpa, xml)) orelse return error.TestNoHeadTime;
+            var whole = try parseVtkXml(gpa, xml);
+            defer whole.deinit(gpa);
+            try std.testing.expectEqual(whole.time_value.?, head.value);
+            try std.testing.expectEqual(whole.time_float32, head.float32);
+        }
+    }
+}
+
+test "013 FR-034: peekVtkXmlTime does not parse the mesh: a broken piece after the head still gives the time, the whole parse fails" {
+    const gpa = std.testing.allocator;
+    const field = try test034FieldAlloc(gpa, "Float64", "binary", 2.5);
+    defer gpa.free(field);
+    const xml = try test034VtuAlloc(gpa, field, false, "0 0", "");
+    defer gpa.free(xml);
+    try std.testing.expect(std.meta.isError(parseVtkXml(gpa, xml)));
+    try std.testing.expectEqual(@as(f64, 2.5), (try peekVtkXmlTime(gpa, xml)).?.value);
+}
+
+test "013 FR-034: peekVtkXmlTime is unknown (null) for a time after the piece, no time, or a head cut before the time" {
+    const gpa = std.testing.allocator;
+    const field = try test034FieldAlloc(gpa, "Float64", "binary", 2.5);
+    defer gpa.free(field);
+    const after = try test034VtuAlloc(gpa, field, true, "0 0 0", "");
+    defer gpa.free(after);
+    // The whole parse finds it, the head does not.
+    var whole = try parseVtkXml(gpa, after);
+    defer whole.deinit(gpa);
+    try std.testing.expectEqual(@as(?f64, 2.5), whole.time_value);
+    try std.testing.expectEqual(@as(?HeadTime, null), try peekVtkXmlTime(gpa, after));
+
+    const none = try test034VtuAlloc(gpa, "", false, "0 0 0", "");
+    defer gpa.free(none);
+    try std.testing.expectEqual(@as(?HeadTime, null), try peekVtkXmlTime(gpa, none));
+
+    const before = try test034VtuAlloc(gpa, field, false, "0 0 0", "");
+    defer gpa.free(before);
+    const cut = std.mem.indexOf(u8, before, "TimeValue").?;
+    try std.testing.expectEqual(@as(?HeadTime, null), try peekVtkXmlTime(gpa, before[0..cut]));
+
+    // Appended with the block cut off (the head of an inflated ZIP entry).
+    const field_app = try test034FieldAlloc(gpa, "Float64", "appended", 2.5);
+    defer gpa.free(field_app);
+    const app = try test034AppendedAlloc(gpa, "Float64", true, 2.5);
+    defer gpa.free(app);
+    const with_app = try test034VtuAlloc(gpa, field_app, false, "0 0 0", app);
+    defer gpa.free(with_app);
+    try std.testing.expectEqual(@as(f64, 2.5), (try peekVtkXmlTime(gpa, with_app)).?.value);
+    const app_at = std.mem.indexOf(u8, with_app, "<AppendedData").?;
+    try std.testing.expectEqual(@as(?HeadTime, null), try peekVtkXmlTime(gpa, with_app[0..app_at]));
 }

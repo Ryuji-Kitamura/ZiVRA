@@ -12,6 +12,7 @@ const soa = @import("data").soa_mesh;
 const dataset_sequence = @import("mesh").dataset_sequence;
 const layer_manager = @import("mesh").layer_manager;
 const export_config = @import("export_config");
+const ffmpeg_locator = @import("export").ffmpeg_locator;
 const png_writer = @import("export").png_writer;
 const jpeg_writer = @import("export").jpeg_writer;
 const svg_writer = @import("export").svg_writer;
@@ -41,15 +42,13 @@ pub const UiAction = union(enum) {
     set_fps: f32,
     save_snapshot,
     export_video,
-    /// Display Settings card: geometry representation mode.
-    set_representation: playback_controller.RepresentationMode,
-    /// Display Settings card: 3D background preset.
+    /// The preferences (`013` FR-015): 3D background preset.
     set_background_preset: vk_context.BackgroundPreset,
-    /// Display Settings card: point / particle diameter in px.
+    /// The right panel's 「点と線」: point / particle diameter in px.
     set_point_size: f32,
-    /// Display Settings card: requested line width in px.
+    /// The right panel's 「点と線」: requested line width in px.
     set_line_width: f32,
-    /// Display Settings card: UI theme.
+    /// The toolbar and the preferences: UI theme.
     set_theme: design_tokens.ThemeMode,
     /// Variable card: coloring scalar (`null` = parser default `Vertex.scalar`,
     /// otherwise an index into `UiSnapshotState.scalar_choices`).
@@ -66,6 +65,9 @@ pub const UiAction = union(enum) {
     /// Export modal ［書き出し］ (or Enter in its file-name field). The modal is
     /// already closed when this is returned.
     export_media: ExportRequest,
+    /// ［連番PNG で書き出す］ / ［連番PNG で書き直す］ in `confirm_fallback`: the
+    /// host exports the request it kept as a PNG sequence (`012` FR-002).
+    export_fallback_accept,
     /// Toolbar ［レイヤー (N)］: the overlay has already flipped
     /// `StudioOverlay.layer_panel_open` (see `isLayerPanelOpen`).
     toggle_layer_panel,
@@ -90,6 +92,9 @@ pub const UiAction = union(enum) {
     set_color_scale_mode: layer_manager.ColorScaleMode,
     /// Comparison panel: toggle Comparison HUD summary card (`FR-014`).
     toggle_compare_hud,
+    /// Comparison summary card heading: the overlay folded or unfolded the
+    /// card (`012` US3, FR-011). The host only draws again.
+    toggle_compare_hud_collapsed,
     /// Comparison panel: apply active layer's current scalar field across all layers (`FR-010`).
     apply_common_scalar,
     /// Comparison panel: automatically space visible layers along +X (`FR-013`).
@@ -107,7 +112,31 @@ pub const UiAction = union(enum) {
     /// Menu command only the host can run (`hostCommandAction`): quit, reset
     /// view, grid floor, bounding box, full screen (T074 runs it).
     command: menu_model.Command,
+    /// ［設定］, 「環境設定…」 or 「背景色…」: the overlay has already opened the
+    /// preferences modal on this category (`013` FR-014). The host only draws again.
+    open_preferences: PrefsCategory,
+    /// A category of the preferences modal was pressed: the overlay has
+    /// already shown it (`013` FR-015). The host only draws again.
+    prefs_select_category: PrefsCategory,
+    /// The button of a dropdown was pressed: the overlay has already opened
+    /// its list (`013` contracts 3). The host only draws again.
+    open_dropdown: DropdownKind,
+    /// A divider of the side-by-side panes was dragged, or double-clicked
+    /// (`.{}`, the equal split): the new column widths (`013` FR-030).
+    set_pane_split: layer_manager.PaneSplit,
 };
+
+/// Dropdown lists (`013` data-model 1.2): what they list.
+pub const DropdownKind = enum {
+    /// 「変数」 of the right panel: the parser default, then `UiSnapshotState.scalar_choices`.
+    scalar,
+    /// The time variable of the playback bar: `UiSnapshotState.time_axis_choices`,
+    /// then 「時間の候補を探す」.
+    time_axis,
+};
+
+/// Categories of the preferences modal (`013` data-model 1.3), in the order of its left column.
+pub const PrefsCategory = enum { general, display, playback, shortcuts };
 
 pub const LayerOffsetNudge = struct {
     id: u32,
@@ -144,7 +173,7 @@ pub const LayerColorModeRequest = struct {
     mode: layer_manager.LayerColorMode,
 };
 
-/// Payload of `UiAction.layer_set_tint`: index into `layer_manager.studio_tint_palette`.
+/// Payload of `UiAction.layer_set_tint`: index into `layer_manager.studio_swatch_palette` (`013` FR-026).
 pub const LayerTintRequest = struct {
     id: u32,
     palette_index: u8,
@@ -172,7 +201,7 @@ pub fn layerOpacityChoiceIndex(opacity: f32) ?usize {
 
 /// Index of the palette swatch equal to `rgb`, or null for a custom tint.
 pub fn layerTintChoiceIndex(rgb: [3]f32) ?usize {
-    for (layer_manager.studio_tint_palette, 0..) |pal, k| {
+    for (layer_manager.studio_swatch_palette, 0..) |pal, k| {
         if (@abs(rgb[0] - pal[0]) < 0.002 and @abs(rgb[1] - pal[1]) < 0.002 and @abs(rgb[2] - pal[2]) < 0.002) return k;
     }
     return null;
@@ -189,7 +218,73 @@ pub const ExportModalPhase = enum {
     completed,
     /// Error modal with the reason; ［閉じる］ returns to `configuring`.
     failed,
+    /// A video cannot be encoded: asks whether to write a PNG sequence instead
+    /// (`012` FR-002, FR-004). ［やめる］ returns to `configuring`.
+    confirm_fallback,
 };
+
+/// What the `confirm_fallback` modal shows (`012` data-model 1.2). Holds no
+/// allocation; `tried` paths are borrowed from the host's ffmpeg candidates,
+/// which live as long as the app.
+pub const FallbackPrompt = struct {
+    pub const max_tried = 4;
+
+    /// `ffmpeg_not_found`, `encoder_unavailable`, or `ffmpeg_failed` (never `none`).
+    reason: export_config.FallbackReason,
+    /// The ffmpeg places tried, in order (`tried[0..tried_count]`).
+    tried: [max_tried]ffmpeg_locator.Candidate = undefined,
+    tried_count: u8 = 0,
+    /// The codec that was chosen (named in the text).
+    codec: export_config.VideoCodec,
+
+    /// A prompt for `reason` listing the first `max_tried` of `tried`.
+    pub fn init(reason: export_config.FallbackReason, codec: export_config.VideoCodec, tried: []const ffmpeg_locator.Candidate) FallbackPrompt {
+        var p: FallbackPrompt = .{ .reason = reason, .codec = codec };
+        const n = @min(tried.len, max_tried);
+        @memcpy(p.tried[0..n], tried[0..n]);
+        p.tried_count = @intCast(n);
+        return p;
+    }
+
+    pub fn triedSlice(self: *const FallbackPrompt) []const ffmpeg_locator.Candidate {
+        return self.tried[0..self.tried_count];
+    }
+};
+
+/// Texts of the `confirm_fallback` modal (`012` contracts/gui-behavior.md 1).
+pub const fallback_prompt_title = "動画を書き出せません";
+pub const fallback_prompt_cancel_label = "やめる";
+
+/// Body line for the reason.
+pub fn fallbackPromptReasonText(buf: []u8, p: FallbackPrompt) []const u8 {
+    return switch (p.reason) {
+        .none, .ffmpeg_not_found => "ffmpeg が見つかりません。",
+        .encoder_unavailable => std.fmt.bufPrint(buf, "ffmpeg に {s} のエンコーダがありません。", .{p.codec.label()}) catch "ffmpeg にエンコーダがありません。",
+        .ffmpeg_failed => "ffmpeg が書き出しの途中で失敗しました。書きかけのファイルは消しました。",
+    };
+}
+
+/// 「探した場所: <出どころ> 」, followed by the path, for one tried candidate
+/// (the path is drawn apart so a long one can lose its start, not this).
+pub fn fallbackPromptTriedPrefix(buf: []u8, source: ffmpeg_locator.FfmpegSource) []const u8 {
+    return std.fmt.bufPrint(buf, "探した場所: {s} ", .{source.label()}) catch "探した場所: ";
+}
+
+/// 「連番PNG（<名前>_frames）でなら書き出せます。」; the name follows
+/// `export_config.resolveSequenceDirAlloc` (extension dropped, `_frames` once).
+pub fn fallbackPromptFramesLine(buf: []u8, file_name: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, file_name, "/");
+    const ext = std.fs.path.extension(trimmed);
+    const base = trimmed[0 .. trimmed.len - ext.len];
+    const suffix = if (std.mem.endsWith(u8, base, "_frames")) "" else "_frames";
+    return std.fmt.bufPrint(buf, "連番PNG（{s}{s}）でなら書き出せます。", .{ base, suffix }) catch "連番PNG でなら書き出せます。";
+}
+
+/// The accent button: 「連番PNG で書き直す」 after a failure in the middle,
+/// else 「連番PNG で書き出す」.
+pub fn fallbackPromptAcceptLabel(reason: export_config.FallbackReason) []const u8 {
+    return if (reason == .ffmpeg_failed) "連番PNG で書き直す" else "連番PNG で書き出す";
+}
 
 /// Export progress card: bar height, moving mark diameter and its line count.
 pub const export_progress_bar_h: f32 = 6.0;
@@ -504,7 +599,8 @@ pub const ExportRequest = struct {
     /// Destination folder (absolute, or `"."` / empty = working folder).
     /// Borrowed from the overlay. The overlay is in `exporting_progress` when
     /// this is returned and does not change the folder or the name until the
-    /// host calls `finishExportCompleted` / `finishExportFailed`, so the host
+    /// host calls `finishExportCompleted` / `finishExportFailed` (nor in
+    /// `confirm_fallback`), so the host
     /// may present the 「書き出し中...」 frame before exporting with it (unless
     /// the host itself calls `setExportDir` / `setExportFileName` meanwhile).
     dir: []const u8,
@@ -558,6 +654,11 @@ pub const UiSnapshotState = struct {
     step_index: u32,
     total_steps: u32,
     step_time: f64,
+    /// `step_time` was read as Float32 (`013` FR-025); see `stepTimeText`.
+    step_time_float32: bool = false,
+    /// The layer of `step_time` has no time of the chosen axis and steps by
+    /// its order (`LayerStats.step_time_missing`, `013` FR-032): 「t=—」.
+    step_time_missing: bool = false,
     is_playing: bool,
     loop_enabled: bool,
     fps: f32,
@@ -630,7 +731,7 @@ pub const TooltipState = struct {
     hover: ?help_texts.HelpTopic = null,
     /// Pressed to stay (a panel, the toolbar, the playback bar): `Transient.tooltip_pinned`.
     pinned: ?help_texts.HelpTopic = null,
-    /// Pressed to stay inside the settings card or a modal; closes with its parent.
+    /// Pressed to stay inside a modal; closes with its parent.
     child_tip: ?help_texts.HelpTopic = null,
 };
 
@@ -644,10 +745,11 @@ pub const Transient = union(enum) {
     none,
     menu: menu_model.MenuId,
     fps_popup,
-    settings_card,
     help_card: HelpCard,
     /// A 「?」 of a panel, the toolbar or the playback bar, pressed to stay.
     tooltip_pinned,
+    /// The open dropdown list (`013` contracts 3).
+    dropdown: DropdownKind,
 };
 
 /// Scroll and section state of the side panels (`data-model.md` 4.2).
@@ -655,8 +757,6 @@ pub const PanelScroll = struct {
     /// Logical pixels, clamped to content height − visible height.
     left_offset: f32 = 0.0,
     right_offset: f32 = 0.0,
-    /// 「データ」「レイヤー (N)」「変数」 sections of the left panel (open by default).
-    left_sections: [3]bool = .{ true, true, true },
 };
 
 /// Tab of the export settings modal (`data-model.md` 9): the three
@@ -702,7 +802,9 @@ pub fn pointerToLogical(state: UiSnapshotState, x_px: f32, y_px: f32) [2]f32 {
 }
 
 /// The active row of `state.layers` when two or more layers are loaded
-/// (005 `FR-008`), `null` with a single layer.
+/// (005 `FR-008`): checked as `state.layers` having two or more rows or
+/// `state.layer_count` being two or more, else `null`. Also `null` when no row
+/// is active.
 pub fn activeLayerRow(state: UiSnapshotState) ?LayerRowView {
     if (state.layers.len < 2 and state.layer_count < 2) return null;
     for (state.layers) |row| {
@@ -711,12 +813,33 @@ pub fn activeLayerRow(state: UiSnapshotState) ?LayerRowView {
     return null;
 }
 
+/// The data's time as written, not rounded (`013` FR-025): a time read as
+/// Float32 (`float32`) through f32, so 0.1 reads 「0.1」; others as f64.
+/// Not finite: as the data has it, 「nan」「inf」「-inf」. Too long for `buf`
+/// in `{d}` (1e40, 1e-40): the shortest exponent form, the same value.
+pub fn stepTimeText(buf: []u8, t: f64, float32: bool) []const u8 {
+    if (float32) {
+        const v: f32 = @floatCast(t);
+        return std.fmt.bufPrint(buf, "{d}", .{v}) catch std.fmt.bufPrint(buf, "{e}", .{v}) catch "";
+    }
+    return std.fmt.bufPrint(buf, "{d}", .{t}) catch std.fmt.bufPrint(buf, "{e}", .{t}) catch "";
+}
+
+/// The time after 「t=」: 「—」 for a layer without the chosen time axis
+/// (`013` FR-032), else `stepTimeText`.
+pub fn stepTimeShown(buf: []u8, t: f64, float32: bool, missing: bool) []const u8 {
+    if (missing) return "—";
+    return stepTimeText(buf, t, float32);
+}
+
 /// Right-HUD line with the active layer's own step position and time,
 /// e.g. `ステップ: 3 / 10  t=0.20`. `null` with a single layer.
 pub fn activeLayerStepLine(buf: []u8, state: UiSnapshotState) ?[]const u8 {
     const row = activeLayerRow(state) orelse return null;
     const count = @max(@as(u32, 1), row.step_count);
     const local = @min(row.stats.local_step, count - 1);
-    const t_val = if (std.math.isFinite(row.stats.step_time)) row.stats.step_time else 0.0;
-    return std.fmt.bufPrint(buf, "ステップ: {d} / {d}  t={d:.2}", .{ local + 1, count, t_val }) catch null;
+    var t_buf: [40]u8 = undefined;
+    const t_str = stepTimeShown(&t_buf, row.stats.step_time, row.stats.step_time_float32, row.stats.step_time_missing);
+    return std.fmt.bufPrint(buf, "ステップ: {d} / {d}  t={s}", .{ local + 1, count, t_str }) catch null;
 }
+

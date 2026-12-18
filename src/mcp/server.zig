@@ -59,6 +59,8 @@ const SnapshotHudFields = struct {
     vertex_count: usize,
     cell_count: usize,
     step_time: f64,
+    /// `step_time` is a widened f32 (`TimestepEntry.time_float32`, 013 FR-025).
+    step_time_float32: bool = false,
 };
 
 /// Stateful MCP JSON-RPC 2.0 server with lazy headless Vulkan initialization.
@@ -971,6 +973,7 @@ pub const McpServer = struct {
                 .step_index = self.layers.global_step,
                 .total_steps = self.timelineTotal(),
                 .step_time = card.step_time,
+                .step_time_float32 = card.step_time_float32,
                 .is_playing = false,
                 .loop_enabled = false,
                 .fps = 30.0,
@@ -1197,10 +1200,19 @@ pub const McpServer = struct {
             // visible layer is exported through the layered path (layer 0 = `seq`).
             .layers = if (self.layers.layerCount() > 1 or hasCustomLayerComparison(&self.layers)) &self.layers else null,
             .ffmpeg_candidates = self.ffmpeg_candidates,
+            // A video that ffmpeg cannot write is an error unless
+            // `ffmpeg_fallback` asks for a PNG sequence (FR-005b).
+            .ffmpeg_fallback = .fail,
         };
         switch (parseExportMediaOptions(args, &cfg)) {
             .ok => {},
             .invalid => |msg| return writeToolError(out_w, id_val, "{s}", .{msg}),
+            // The value comes from the client and may be long: not `writeToolError`'s buffer.
+            .invalid_ffmpeg_fallback => |text| return writeToolErrorText(
+                out_w,
+                id_val,
+                try std.fmt.allocPrint(req_alloc, "p3_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{text}),
+            ),
         }
 
         // Format, mode, and the folder of a PNG sequence (`contracts/cli-and-mcp.md` 1).
@@ -1273,6 +1285,8 @@ pub const McpServer = struct {
                 self.layer_load_failure = LayerLoadFailure.init(layer.id, layer.name, err);
                 return err;
             }
+            // Before the write failure: `FfmpegFailed` records the removed video too.
+            if (try writeFfmpegFailure(req_alloc, out_w, id_val, err, cfg, resolved_format, output_path)) return;
             return writeWriteFailure(out_w, id_val, "p3_export_media", err, &write_failure);
         };
         defer res.deinit(self.gpa);
@@ -1812,6 +1826,7 @@ pub const McpServer = struct {
                 .vertex_count = l.stats.vertex_count,
                 .cell_count = l.stats.cell_count,
                 .step_time = finiteF64(l.stats.step_time),
+                .step_time_float32 = l.stats.step_time_float32,
             };
         }
         const meta = if (self.baseSeq()) |s| s.stepMeta(self.current_step) catch null else null;
@@ -1820,6 +1835,7 @@ pub const McpServer = struct {
             .vertex_count = if (self.current_mesh) |*m| m.vertexCount() else 0,
             .cell_count = if (self.current_mesh) |*m| m.cellCount() else 0,
             .step_time = if (meta) |m| finiteF64(m.time_value) else 0.0,
+            .step_time_float32 = if (meta) |m| m.time_float32 else false,
         };
     }
 
@@ -1832,9 +1848,11 @@ pub const McpServer = struct {
         for (self.layers.layers.items, 0..) |*layer, i| {
             if (i == 0) {
                 const mesh = &(self.current_mesh orelse continue);
-                const step_time: f64 = if (layer.seq.stepMeta(self.current_step)) |meta| meta.time_value else |_| 0.0;
+                const meta: ?dataset_sequence.TimestepEntry = layer.seq.stepMeta(self.current_step) catch null;
+                const step_time: f64 = if (meta) |m| m.time_value else 0.0;
                 layer.raw_bbox = self.mesh_bbox;
                 layer.stats = layer_manager.computeMeshStats(mesh, self.current_step, layer.seq.stepCount(), step_time);
+                layer.stats.step_time_float32 = if (meta) |m| m.time_float32 else false;
                 continue;
             }
             if (!layer.visible) continue;
@@ -2337,7 +2355,7 @@ fn handleToolsList(out_w: *std.Io.Writer, id_val: std.json.Value) !void {
 
     // 9. p3_export_media
     try writeToolDef(&jw, "p3_export_media", "Export a snapshot, timeseries, turntable, or slice-sweep to PNG/JPG/PPM/SVG, APNG/GIF/Animated SVG/PNG sequence, or MP4/WebM/MKV via ffmpeg.",
-        \\{"type":"object","properties":{"output_path":{"type":"string"},"format":{"type":"string","enum":["png","jpg","ppm","svg","apng","gif","animated_svg","png_sequence","mp4","webm","mkv"]},"mode":{"type":"string","enum":["snapshot","timeseries","turntable","slice-sweep"]},"width":{"type":"integer","minimum":64,"maximum":7680},"height":{"type":"integer","minimum":64,"maximum":4320},"fps":{"type":"integer","minimum":1,"maximum":120},"frames":{"type":"integer","minimum":1},"png_compression":{"type":"string","enum":["store","fast","default","best"]},"jpg_quality":{"type":"integer","minimum":1,"maximum":100},"svg_mode":{"type":"string","enum":["auto","vector","hybrid"]},"codec":{"type":"string","enum":["h264","h265","vp9","av1"]},"crf":{"type":"integer","minimum":0,"maximum":63},"encoder_preset":{"type":"string","enum":["fast","medium","slow"]},"loop":{"type":"integer","minimum":0,"maximum":65535},"show_hud":{"type":"boolean"},"show_colorbar":{"type":"boolean"},"show_gizmo":{"type":"boolean"},"show_info":{"type":"boolean"}},"required":["output_path"]}
+        \\{"type":"object","properties":{"output_path":{"type":"string"},"format":{"type":"string","enum":["png","jpg","ppm","svg","apng","gif","animated_svg","png_sequence","mp4","webm","mkv"]},"mode":{"type":"string","enum":["snapshot","timeseries","turntable","slice-sweep"]},"width":{"type":"integer","minimum":64,"maximum":7680},"height":{"type":"integer","minimum":64,"maximum":4320},"fps":{"type":"integer","minimum":1,"maximum":120},"frames":{"type":"integer","minimum":1},"png_compression":{"type":"string","enum":["store","fast","default","best"]},"jpg_quality":{"type":"integer","minimum":1,"maximum":100},"svg_mode":{"type":"string","enum":["auto","vector","hybrid"]},"codec":{"type":"string","enum":["h264","h265","vp9","av1"]},"crf":{"type":"integer","minimum":0,"maximum":63},"encoder_preset":{"type":"string","enum":["fast","medium","slow"]},"loop":{"type":"integer","minimum":0,"maximum":65535},"ffmpeg_fallback":{"type":"string","enum":["fail","png_sequence","png-seq"]},"show_hud":{"type":"boolean"},"show_colorbar":{"type":"boolean"},"show_gizmo":{"type":"boolean"},"show_info":{"type":"boolean"}},"required":["output_path"]}
     );
 
     // 10. p3_add_layer
@@ -2411,6 +2429,31 @@ fn writeToolError(
     var msg_buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, fmt, args) catch "Tool execution failed";
     try writeToolErrorText(out_w, id_val, msg);
+}
+
+/// Writes the `p3_export_media` tool error for a video that ffmpeg could not
+/// write under `ffmpeg_fallback = .fail` (`contracts/cli-and-mcp.md` 3.1) and
+/// returns true; false when `err` is not one of the three ffmpeg errors. The
+/// sentence carries paths, so it is built in `arena`, not in `writeToolError`'s buffer.
+fn writeFfmpegFailure(
+    arena: std.mem.Allocator,
+    out_w: *std.Io.Writer,
+    id_val: std.json.Value,
+    err: anyerror,
+    cfg: video_exporter.ExportConfig,
+    format: video_exporter.ExportFormat,
+    output_path: []const u8,
+) !bool {
+    var reason_buf: [64]u8 = undefined;
+    const codec = video_exporter.resolveVideoCodec(format, cfg.video_codec) catch null;
+    const reason = tool_options.ffmpegFailureReason(&reason_buf, err, codec) orelse return false;
+    const frames_dir = try video_exporter.resolveSequenceDirAlloc(arena, output_path);
+    var msg: std.Io.Writer.Allocating = .init(arena);
+    try msg.writer.print("p3_export_media failed: {s}. tried ffmpeg: ", .{reason});
+    try tool_options.writeTriedFfmpeg(&msg.writer, cfg.ffmpeg_candidates);
+    try msg.writer.print(". Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_dir});
+    try writeToolErrorText(out_w, id_val, msg.written());
+    return true;
 }
 
 /// Writes the tool error `<tool> failed: <sentence>` when `failure` recorded the
@@ -3647,12 +3690,25 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
         try std.testing.expectEqual(@as(usize, 0), info.get("warnings").?.array.items.len);
     }
 
-    // Video with the ffmpeg fixed at start-up (`--ffmpeg`): a missing one falls back
-    // to the PNG sequence, names the ffmpeg it tried, and H.264 adds the warning.
+    // Video with the ffmpeg fixed at start-up (`--ffmpeg`): a missing one is a tool
+    // error by default (012 FR-005b) and writes nothing; with `ffmpeg_fallback:
+    // "png_sequence"` it falls back to the PNG sequence, names the ffmpeg it tried,
+    // and H.264 adds the warning.
     {
         server.ffmpeg_candidates = &.{.{ .path = "p3-no-such-ffmpeg-binary-for-test", .source = .option }};
-        const quoted_mp4 = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, "clip.mp4", &path_buf));
-        const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"format\":\"mp4\",\"mode\":\"timeseries\",\"codec\":\"h264\",\"width\":96,\"height\":64,\"frames\":2,\"fps\":5}}", .{quoted_mp4});
+        const mp4_path = try arena.dupe(u8, try tmpSubPath(io, tmp, "clip.mp4", &path_buf));
+        const quoted_mp4 = try jsonStringAlloc(arena, mp4_path);
+        const base_args = try std.fmt.allocPrint(arena, "\"output_path\":{s},\"format\":\"mp4\",\"mode\":\"timeseries\",\"codec\":\"h264\",\"width\":96,\"height\":64,\"frames\":2,\"fps\":5", .{quoted_mp4});
+        const frames_path = try std.fmt.allocPrint(arena, "{s}_frames", .{mp4_path[0 .. mp4_path.len - ".mp4".len]});
+        {
+            const fail = try callToolResult(&server, arena, 8, "p3_export_media", try std.fmt.allocPrint(arena, "{{{s}}}", .{base_args}));
+            try std.testing.expect(isToolError(fail));
+            const want = try std.fmt.allocPrint(arena, "p3_export_media failed: ffmpeg not found. tried ffmpeg: option p3-no-such-ffmpeg-binary-for-test. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_path});
+            try std.testing.expectEqualStrings(want, toolResultText(fail));
+            try std.testing.expect(!testPathExists(io, mp4_path));
+            try std.testing.expect(!testPathExists(io, frames_path));
+        }
+        const args = try std.fmt.allocPrint(arena, "{{{s},\"ffmpeg_fallback\":\"png_sequence\"}}", .{base_args});
         const result = try callToolResult(&server, arena, 9, "p3_export_media", args);
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
@@ -3666,6 +3722,130 @@ test "McpServer p3_render_snapshot jpg/svg and p3_export_media gif report format
     }
 
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
+}
+
+test "013 FR-025 (MCP): p3_render_snapshot's HUD time of a Float32 VTU on TimeValue carries step_time_float32" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var font_mf = try MappedFile.open(io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer font_mf.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "f32");
+    for ([_]f64{ 0.1, 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", t);
+        defer gpa.free(xml);
+        var name_buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "f32/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const quoted = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, "f32", &path_buf));
+
+    var server = McpServer.init(io, gpa, font_mf.data, true);
+    defer server.deinit();
+    const load = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"time_variable\":\"TimeValue\"}}", .{quoted});
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load)));
+    const hud = server.snapshotHudFields();
+    try std.testing.expect(hud.step_time_float32);
+    try std.testing.expectEqual(@as(f64, @as(f32, 0.1)), hud.step_time);
+}
+
+test "013 FR-025 (MCP): with a NaN VTU time the JSON of p3_render_snapshot stays byte for byte as before (step_time 0, as p3 info keeps it in 013)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var font_mf = try MappedFile.open(io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer font_mf.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nan");
+    for ([_]f64{ std.math.nan(f64), 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float64", t);
+        defer gpa.free(xml);
+        var name_buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "nan/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const quoted = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, "nan", &path_buf));
+
+    var server = McpServer.init(io, gpa, font_mf.data, true);
+    defer server.deinit();
+    const load = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"time_variable\":\"TimeValue\"}}", .{quoted});
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load)));
+    const layer_args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"name\":\"b\"}}", .{quoted});
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "p3_add_layer", layer_args)));
+    const result = try callToolResult(&server, arena, 3, "p3_render_snapshot", "{\"width\":96,\"height\":64}");
+    try std.testing.expect(!isToolError(result));
+    var text: []const u8 = "";
+    for (result.get("content").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("type").?.string, "text")) text = item.object.get("text").?.string;
+    }
+    errdefer std.debug.print("snapshot JSON: {s}\nhash: 0x{x:0>16}\n", .{ text, std.hash.Wyhash.hash(0, text) });
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"step_time\":0,") != null);
+    // 「"name":"nan"」 is the folder; no value is NaN.
+    try std.testing.expect(std.mem.indexOf(u8, text, ":nan") == null);
+    // The JSON before 013 let a NaN time reach `LayerStats.step_time`.
+    try std.testing.expectEqual(@as(u64, 0x633cdb607b60ffb4), std.hash.Wyhash.hash(0, text));
+}
+
+/// Loads `vtk_path` into a new server, runs `tool` with `args` (skipped when
+/// `tool` is empty), and returns the bytes of the SVG `p3_export_media` writes
+/// to `svg_path` (013 T012).
+fn test013ExportSvgAlloc(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    font: []const u8,
+    quoted_vtk: []const u8,
+    svg_path: []const u8,
+    tool: []const u8,
+    args: []const u8,
+) ![]u8 {
+    var server = McpServer.init(io, std.testing.allocator, font, true);
+    defer server.deinit();
+    const load = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{quoted_vtk});
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", load)));
+    if (tool.len > 0) try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, tool, args)));
+    const export_args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"format\":\"svg\",\"width\":96,\"height\":64}}", .{try jsonStringAlloc(arena, svg_path)});
+    const result = try callToolResult(&server, arena, 3, "p3_export_media", export_args);
+    try std.testing.expect(!isToolError(result));
+    try std.testing.expectEqualStrings("svg", (try toolTextJson(arena, result)).get("actual_format").?.string);
+    try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
+    return std.Io.Dir.cwd().readFileAlloc(io, svg_path, arena, .limited(4 * 1024 * 1024));
+}
+
+test "013 T012 (MCP): p3_configure_layer sets layer 0 to wireframe and the p3_export_media SVG of one layer is drawn as lines, like p3_set_display (research.md 1.2)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var font_mf = try MappedFile.open(io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer font_mf.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tet.vtk", .data = sample_vtk_cell_time_a });
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const quoted_vtk = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, "tet.vtk", &path_buf));
+    const display_path = try arena.dupe(u8, try tmpSubPath(io, tmp, "display.svg", &path_buf));
+    const layer_path = try arena.dupe(u8, try tmpSubPath(io, tmp, "layer.svg", &path_buf));
+    const auto_path = try arena.dupe(u8, try tmpSubPath(io, tmp, "auto.svg", &path_buf));
+
+    // The global default (unchanged by 013) and layer 0's own representation.
+    const display = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, display_path, "p3_set_display", "{\"representation\":\"wireframe\"}");
+    const layer = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, layer_path, "p3_configure_layer", "{\"layer_id\":0,\"representation\":\"wireframe\"}");
+    const auto = try test013ExportSvgAlloc(io, arena, font_mf.data, quoted_vtk, auto_path, "", "");
+    // Wireframe differs from auto (faces), so the equality below means lines.
+    try std.testing.expect(!std.mem.eql(u8, display, auto));
+    try std.testing.expectEqualStrings(display, layer);
 }
 
 fn fuzzMcpJsonRpcLine(_: void, smith: *std.testing.Smith) !void {
@@ -4506,6 +4686,69 @@ test "SC-009-6/SC-009-7 (MCP): p3_render_snapshot and p3_export_media create a m
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());
 }
 
+test "012 FR-028 (MCP, T049): a video into a folder without write permission is the EXP-020 tool error and starts no ffmpeg" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // `chmod` does not stop root.
+    if (std.os.linux.geteuid() == 0) {
+        std.debug.print("012 T049 MCP permission: 未確認（root では chmod が効かない）\n", .{});
+        return;
+    }
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var font_mf = try MappedFile.open(io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer font_mf.close();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.vtk", .data = sample_vtk_cell_time_a });
+    _ = try tmp.dir.createDirPathStatus(io, "ro", .fromMode(0o555));
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const d = try tmpSubPath(io, tmp, "", &dir_buf);
+    const fake = try std.fmt.allocPrint(arena, "{s}/ffmpeg", .{d});
+    const mark = try std.fmt.allocPrint(arena, "{s}/ffmpeg-started", .{d});
+    try video_exporter.writeMarkingFakeFfmpeg(io, gpa, fake, mark);
+
+    var server = McpServer.init(io, gpa, font_mf.data, true);
+    defer server.deinit();
+    {
+        const args = try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{try jsonStringAlloc(arena, try std.fmt.allocPrint(arena, "{s}/a.vtk", .{d}))});
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "p3_load_dataset", args)));
+    }
+    const fake_candidates = [_]ffmpeg_locator.Candidate{.{ .path = fake, .source = .option }};
+    server.ffmpeg_candidates = &fake_candidates;
+
+    // Default (`fail`) and `png_sequence`: the same sentence, no PNG sequence
+    // instead, nothing written, ffmpeg never started (not even `-encoders`).
+    var id: u32 = 10;
+    for ([_][]const u8{ "a.mp4", "a.mp4", "a.webm" }, [_][]const u8{ "", ",\"ffmpeg_fallback\":\"png_sequence\"", "" }) |name, extra| {
+        const out = try std.fmt.allocPrint(arena, "{s}/ro/{s}", .{ d, name });
+        const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"mode\":\"turntable\",\"frames\":2,\"width\":64,\"height\":64{s}}}", .{ try jsonStringAlloc(arena, out), extra });
+        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        id += 1;
+        errdefer std.debug.print("{s}{s}: {s}\n", .{ name, extra, toolResultText(result) });
+        try std.testing.expect(isToolError(result));
+        try expectSentenceWithName(toolResultText(result), "p3_export_media failed: 保存先に書き込む権限がありません: ", out, &permission_error_names);
+        try std.testing.expect(!testPathExists(io, out));
+        try std.testing.expect(!testPathExists(io, try video_exporter.resolveSequenceDirAlloc(arena, out)));
+        try std.testing.expect(!testPathExists(io, mark));
+    }
+
+    // The fake does leave its mark when the folder is writable.
+    {
+        const out = try std.fmt.allocPrint(arena, "{s}/ok.mp4", .{d});
+        const args = try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"mode\":\"turntable\",\"frames\":2,\"width\":64,\"height\":64}}", .{try jsonStringAlloc(arena, out)});
+        const result = try callToolResult(&server, arena, id, "p3_export_media", args);
+        if (isToolError(result)) std.debug.print("ok.mp4: {s}\n", .{toolResultText(result)});
+        try std.testing.expect(!isToolError(result));
+        try std.testing.expect(testPathExists(io, out));
+        try std.testing.expect(testPathExists(io, mark));
+    }
+}
+
 test "SC-010-6 (MCP, T023): p3_export_media names the APNG and Animated SVG write that failed" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -4716,9 +4959,34 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ d, sub })));
     }
 
-    // `x.mp4` without `mode` succeeds as `timeseries` (no ffmpeg: `x_frames`).
+    // `x.mp4` without `mode` is `timeseries`. No ffmpeg: a tool error by default
+    // (012 FR-005b) that writes nothing ...
     {
         const result = try Export.call(&server, arena, &id, d, "x.mp4", ",\"frames\":2");
+        try std.testing.expect(isToolError(result));
+        const want = try std.fmt.allocPrint(arena, "p3_export_media failed: ffmpeg not found. tried ffmpeg: option p3-no-such-ffmpeg-binary-for-test. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}/x_frames) instead.", .{d});
+        try std.testing.expectEqualStrings(want, toolResultText(result));
+        try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x.mp4", .{d})));
+        try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x_frames", .{d})));
+    }
+    // ... and `ffmpeg_fallback: "fail"` is the same.
+    {
+        const result = try Export.call(&server, arena, &id, d, "x.mp4", ",\"frames\":2,\"ffmpeg_fallback\":\"fail\"");
+        try std.testing.expect(isToolError(result));
+        try std.testing.expect(std.mem.indexOf(u8, toolResultText(result), "ffmpeg_fallback") != null);
+        try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x_frames", .{d})));
+    }
+    // An unknown value is a tool error before anything is written.
+    for ([_][]const u8{ "png_seq", "FALLBACK", "" }) |value| {
+        const result = try Export.call(&server, arena, &id, d, "x.mp4", try std.fmt.allocPrint(arena, ",\"frames\":2,\"ffmpeg_fallback\":\"{s}\"", .{value}));
+        try std.testing.expect(isToolError(result));
+        const want = try std.fmt.allocPrint(arena, "p3_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{value});
+        try std.testing.expectEqualStrings(want, toolResultText(result));
+        try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/x_frames", .{d})));
+    }
+    // With `ffmpeg_fallback: "png_sequence"`: `x_frames`, as before 012.
+    {
+        const result = try Export.call(&server, arena, &id, d, "x.mp4", ",\"frames\":2,\"ffmpeg_fallback\":\"png_sequence\"");
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         try std.testing.expectEqualStrings("png_sequence", info.get("actual_format").?.string);
@@ -4726,6 +4994,38 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         try std.testing.expect(info.get("encoder") == null);
         try std.testing.expect(info.get("svg_used_mode") == null);
         try std.testing.expectEqual(hash_ts, try testHashFrames(io, gpa, try std.fmt.allocPrint(arena, "{s}/x_frames", .{d}), 2));
+    }
+
+    // 012 FR-005b: the other two reasons, with a fake ffmpeg (a `/bin/sh` script)
+    // that lists no libx265 (`codec: "h265"`), and one that exits 1 while
+    // encoding. Nothing is left behind.
+    if (builtin.os.tag == .linux) {
+        const fake_ok = try std.fmt.allocPrint(arena, "{s}/ffmpeg-no-x265", .{d});
+        try video_exporter.writeFakeFfmpeg(io, fake_ok, "cat > \"$out\"");
+        const fake_fail = try std.fmt.allocPrint(arena, "{s}/ffmpeg-fails", .{d});
+        try video_exporter.writeFakeFfmpeg(io, fake_fail, ": > \"$out\"\nhead -c 100000 > /dev/null\nexit 1");
+        const fake_candidates = [_][1]ffmpeg_locator.Candidate{
+            .{.{ .path = fake_ok, .source = .option }},
+            .{.{ .path = fake_fail, .source = .option }},
+        };
+        for (&fake_candidates, [_][]const u8{ ",\"codec\":\"h265\"", "" }, [_][]const u8{ "ffmpeg has no encoder for h265", "ffmpeg failed while encoding" }) |*cands, extra, reason| {
+            server.ffmpeg_candidates = cands;
+            const result = try Export.call(&server, arena, &id, d, "y.mp4", try std.fmt.allocPrint(arena, ",\"frames\":2{s}", .{extra}));
+            try std.testing.expect(isToolError(result));
+            const want = try std.fmt.allocPrint(arena, "p3_export_media failed: {s}. tried ffmpeg: option {s}. Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}/y_frames) instead.", .{ reason, cands[0].path, d });
+            try std.testing.expectEqualStrings(want, toolResultText(result));
+            try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/y.mp4", .{d})));
+            try std.testing.expect(!testPathExists(io, try std.fmt.allocPrint(arena, "{s}/y_frames", .{d})));
+        }
+        server.ffmpeg_candidates = &missing_ffmpeg;
+    }
+    // A long unknown value is still named in full (not cut by a fixed buffer).
+    {
+        const long_value = try arena.alloc(u8, 600);
+        @memset(long_value, 'x');
+        const result = try Export.call(&server, arena, &id, d, "x.mp4", try std.fmt.allocPrint(arena, ",\"ffmpeg_fallback\":\"{s}\"", .{long_value}));
+        const want = try std.fmt.allocPrint(arena, "p3_export_media: invalid ffmpeg_fallback '{s}' (expected fail or png_sequence)", .{long_value});
+        try std.testing.expectEqualStrings(want, toolResultText(result));
     }
 
     // SC-010-1 / T016 (changes 009's T045): without `frames`, a timeseries
@@ -4790,7 +5090,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
     // `encoder` only when ffmpeg wrote the video.
     server.ffmpeg_candidates = default_ffmpeg;
     {
-        const result = try Export.call(&server, arena, &id, d, "real.mp4", ",\"frames\":2");
+        const result = try Export.call(&server, arena, &id, d, "real.mp4", ",\"frames\":2,\"ffmpeg_fallback\":\"png_sequence\"");
         try std.testing.expect(!isToolError(result));
         const info = try toolTextJson(arena, result);
         const reason = info.get("fallback_reason").?.string;
@@ -4811,7 +5111,8 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         try std.testing.expect(!isToolError(try callToolResult(&server, arena, id, "p3_load_dataset", args)));
         id += 1;
         try std.testing.expect(!isToolError(try Export.call(&server, arena, &id, d, "tt1/", ",\"frames\":2,\"mode\":\"turntable\"")));
-        try std.testing.expect(!isToolError(try Export.call(&server, arena, &id, d, "one.mp4", ",\"frames\":2")));
+        // `png-seq` is read as `png_sequence` (as `format: "png-seq"`).
+        try std.testing.expect(!isToolError(try Export.call(&server, arena, &id, d, "one.mp4", ",\"frames\":2,\"ffmpeg_fallback\":\"PNG-SEQ\"")));
         try std.testing.expectEqual(
             try testHashFrames(io, gpa, try std.fmt.allocPrint(arena, "{s}/tt1", .{d}), 2),
             try testHashFrames(io, gpa, try std.fmt.allocPrint(arena, "{s}/one_frames", .{d}), 2),
@@ -4837,6 +5138,8 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
         };
         try Enum.expect(props, "mode", &.{ "snapshot", "timeseries", "turntable", "slice-sweep" });
         try Enum.expect(props, "format", &.{ "png", "jpg", "ppm", "svg", "apng", "gif", "animated_svg", "png_sequence", "mp4", "webm", "mkv" });
+        try Enum.expect(props, "ffmpeg_fallback", &.{ "fail", "png_sequence", "png-seq" });
+        try std.testing.expectEqualStrings("string", props.get("ffmpeg_fallback").?.object.get("type").?.string);
     }
 }
 
@@ -4954,12 +5257,16 @@ fn sc011_3StripDisplay(arena: std.mem.Allocator, text: []const u8) ![]u8 {
 }
 
 /// Hashes a `tools/list` response after dropping `grid_floor` and
-/// `bounding_box` from the `p3_set_display` schema (`contracts/cli-and-mcp.md` 2.3).
+/// `bounding_box` from the `p3_set_display` schema (`contracts/cli-and-mcp.md` 2.3)
+/// and the `ffmpeg_fallback` that 012 adds to `p3_export_media` (012
+/// `contracts/cli-and-mcp.md` 3).
 fn sc011_3ToolsListHash(arena: std.mem.Allocator, resp: []const u8) !u64 {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, resp, .{});
     for (root.object.get("result").?.object.get("tools").?.array.items) |tool| {
-        if (!std.mem.eql(u8, tool.object.get("name").?.string, "p3_set_display")) continue;
+        const name = tool.object.get("name").?.string;
         var props = &tool.object.getPtr("inputSchema").?.object.getPtr("properties").?.object;
+        if (std.mem.eql(u8, name, "p3_export_media")) _ = props.orderedRemove("ffmpeg_fallback");
+        if (!std.mem.eql(u8, name, "p3_set_display")) continue;
         _ = props.orderedRemove("grid_floor");
         _ = props.orderedRemove("bounding_box");
     }

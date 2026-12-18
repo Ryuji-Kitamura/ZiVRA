@@ -8,6 +8,7 @@ const vk_context = @import("render").vk_context;
 const scene_guides = @import("render").scene_guides;
 const playback_controller = @import("mesh").playback_controller;
 const svg_writer = @import("export").svg_writer;
+const ui_state = @import("ui").ui_state;
 const export_config = @import("export_config");
 const frame_render = @import("frame_render.zig");
 const frame_sink = @import("frame_sink.zig");
@@ -266,7 +267,7 @@ pub fn exportFitAspect(cfg: ExportConfig, layers: ?*layer_manager.LayerManager) 
     const lm = layers orelse return w / h;
     const vis_total = lm.visibleLayerCount();
     if (lm.comparison.layout != .side_by_side or vis_total < 2) return w / h;
-    const grid = layer_manager.computeComparisonPanes(w, h, vis_total);
+    const grid = layer_manager.computeComparisonPanesSplit(w, h, vis_total, lm.comparison.pane_split);
     var narrowest: f32 = std.math.inf(f32);
     for (grid.slice()) |pane| {
         const pw = @max(1.0, @round(pane.rect.w));
@@ -339,7 +340,9 @@ fn prepareSvgFrame(fr: *const FrameRenderer, arena: std.mem.Allocator, frame_idx
         const aspect = @as(f32, @floatFromInt(cfg.width)) / @as(f32, @floatFromInt(@max(cfg.height, 1)));
         const vp = st.cam.viewProjMatrix(aspect);
         const built = try buildSvgPrimitivesAlloc(arena, mesh, vp, cfg.width, cfg.height, .{
-            .representation = display.representation,
+            // Slot 0's own mode, or the global default when it is `.auto`, as
+            // the raster export draws it (013 `research.md` 1.2).
+            .representation = fr.vk.slotRepresentation(0),
             .scalar_range = range,
             .color_by_scalar = mesh.has_scalar or range.max > range.min,
             .default_color = colorFromRgb(display.defaultGeometryColor()),
@@ -363,7 +366,7 @@ fn prepareSvgFrame(fr: *const FrameRenderer, arena: std.mem.Allocator, frame_idx
     return .{
         .primitives = primitives,
         .over_budget = over_budget,
-        .hud = try svgInfoHudAlloc(arena, cfg, display.bg_color_rgb, fr.cache.label, st.step_idx, total_steps, fr.cache.step_time),
+        .hud = try svgInfoHudAlloc(arena, cfg, display.bg_color_rgb, fr.cache.label, st.step_idx, total_steps, fr.cache.step_time, fr.cache.step_time_float32, false),
         .scalar_range = range,
     };
 }
@@ -457,7 +460,9 @@ pub fn clipSegmentToRect(seg: [4]f32, w: f32, h: f32) ?[4]f32 {
 }
 
 /// Dataset name and step / time text of one SVG frame; empty when
-/// `effectiveHud(cfg).info` is `false`. Memory comes from `arena`.
+/// `effectiveHud(cfg).info` is `false`. The time is shown as the data's own
+/// (`ui_state.stepTimeText`; a widened f32 when `step_time_float32`, 013
+/// FR-025), 「—」 when `step_time_missing` (013 FR-032). Memory comes from `arena`.
 pub fn svgInfoHudAlloc(
     arena: std.mem.Allocator,
     cfg: ExportConfig,
@@ -466,12 +471,16 @@ pub fn svgInfoHudAlloc(
     step_idx: u32,
     total_steps: u32,
     step_time: f64,
+    step_time_float32: bool,
+    step_time_missing: bool,
 ) ![]const svg_writer.HudText {
     var hud: std.ArrayList(svg_writer.HudText) = .empty;
     if (effectiveHud(cfg).info) {
         const text_color = hudTextColor(bg);
         try hud.append(arena, .{ .x = 16.0, .y = 28.0, .text = label, .size = 16.0, .color = text_color, .bold = true });
-        const status = try std.fmt.allocPrint(arena, "step {d}/{d}  t = {d:.4}", .{ step_idx + 1, total_steps, step_time });
+        var t_buf: [40]u8 = undefined;
+        const t_str = ui_state.stepTimeShown(&t_buf, step_time, step_time_float32, step_time_missing);
+        const status = try std.fmt.allocPrint(arena, "step {d}/{d}  t = {s}", .{ step_idx + 1, total_steps, t_str });
         try hud.append(arena, .{ .x = 16.0, .y = 50.0, .text = status, .size = 13.0, .color = text_color });
     }
     return try hud.toOwnedSlice(arena);
@@ -710,7 +719,7 @@ fn prepareLayeredSvgFrame(fr: *const FrameRenderer, arena: std.mem.Allocator, fr
         const vis_total = lm.visibleLayerCount();
         const split_mode = lm.comparison.layout == .side_by_side and vis_total >= 2;
         const pane_grid = if (split_mode)
-            layer_manager.computeComparisonPanes(@floatFromInt(cfg.width), @floatFromInt(cfg.height), vis_total)
+            layer_manager.computeComparisonPanesSplit(@floatFromInt(cfg.width), @floatFromInt(cfg.height), vis_total, lm.comparison.pane_split)
         else
             layer_manager.ComparisonPaneGrid{};
 
@@ -794,6 +803,8 @@ fn prepareLayeredSvgFrame(fr: *const FrameRenderer, arena: std.mem.Allocator, fr
             st.step_idx,
             total_steps,
             if (hc) |c| c.step_time else 0.0,
+            if (hc) |c| c.step_time_float32 else false,
+            if (hc) |c| c.step_time_missing else false,
         ),
         .scalar_range = range,
     };

@@ -9,6 +9,11 @@ pub const CameraPreset = enum {
     front,
     top,
     side,
+    /// Frames the bounds without rotating (MCP `preset: "fit"`, CLI
+    /// `--preset fit`, `FR-016`). It has no orientation of its own:
+    /// `fitToBounds` uses the default `OrbitCamera` orientation, and
+    /// `applyPreset` keeps the current one.
+    fit,
 };
 
 /// Orthonormal basis vectors describing the camera orientation in world space.
@@ -95,7 +100,9 @@ pub const OrbitCamera = struct {
     }
 
     /// Resets the camera to frame `bbox` using `preset`, preserving valid `fov_y_rad`.
+    /// `.fit` keeps the current orientation (`fitBoundsKeepOrientation`).
     pub fn applyPreset(self: *OrbitCamera, bbox: soa.BoundingBox, preset: CameraPreset) void {
+        if (preset == .fit) return self.fitBoundsKeepOrientation(bbox);
         const prev_fov = self.fov_y_rad;
         self.* = fitToBounds(bbox, preset);
         if (std.math.isFinite(prev_fov)) {
@@ -140,7 +147,9 @@ pub const OrbitCamera = struct {
     }
 
     /// `applyPreset` with the distance multiplied by `fitScale(aspect, fov)` (`FR-032`).
+    /// `.fit` is `fitBoundsKeepOrientationAspect`.
     pub fn applyPresetAspect(self: *OrbitCamera, bbox: soa.BoundingBox, preset: CameraPreset, aspect: f32) void {
+        if (preset == .fit) return self.fitBoundsKeepOrientationAspect(bbox, aspect);
         self.applyPreset(bbox, preset);
         self.scaleFitDistance(aspect);
     }
@@ -300,12 +309,16 @@ pub fn fitScale(aspect: f32, fov_y_rad: f32) f32 {
     return @floatCast(k);
 }
 
+const default_cam: OrbitCamera = .{};
+
 fn presetAngles(preset: CameraPreset) struct { yaw_rad: f32, pitch_rad: f32 } {
     return switch (preset) {
         .isometric => .{ .yaw_rad = 0.65, .pitch_rad = 0.45 },
         .front => .{ .yaw_rad = 0.0, .pitch_rad = 0.0 },
         .top => .{ .yaw_rad = 0.0, .pitch_rad = 1.50 },
         .side => .{ .yaw_rad = std.math.pi * 0.5, .pitch_rad = 0.0 },
+        // No orientation of its own: the `OrbitCamera` default.
+        .fit => .{ .yaw_rad = default_cam.yaw_rad, .pitch_rad = default_cam.pitch_rad },
     };
 }
 
@@ -477,6 +490,50 @@ test "OrbitCamera.fitBoundsKeepOrientation frames bbox without rotating" {
     const before = cam;
     cam.fitBoundsKeepOrientation(soa.BoundingBox.empty);
     try std.testing.expectEqual(before, cam);
+}
+
+test "T036: CameraPreset.fit frames the bounds without rotating (FR-016)" {
+    var bbox = soa.BoundingBox.empty;
+    bbox.include(-1.0, -2.0, -3.0);
+    bbox.include(3.0, 2.0, 5.0);
+
+    // `fitToBounds(.fit)` has no orientation of its own: the default one
+    // (`clampState` re-wraps the yaw, so not to the bit).
+    const default_view: OrbitCamera = .{};
+    const fitted = OrbitCamera.fitToBounds(bbox, .fit);
+    try std.testing.expectApproxEqAbs(default_view.yaw_rad, fitted.yaw_rad, 1e-6);
+    try std.testing.expectApproxEqAbs(default_view.pitch_rad, fitted.pitch_rad, 1e-6);
+    try std.testing.expect(camBitsEqual(OrbitCamera.fitToBounds(bbox, .isometric), fitted));
+
+    // `applyPreset(.fit)` is `fitBoundsKeepOrientation`, bit for bit.
+    var start: OrbitCamera = .{};
+    start.yaw_rad = -2.1;
+    start.pitch_rad = 0.7;
+    start.fov_y_rad = 1.2;
+    start.distance = 42.0;
+    var want = start;
+    var got = start;
+    want.fitBoundsKeepOrientation(bbox);
+    got.applyPreset(bbox, .fit);
+    try std.testing.expect(camBitsEqual(want, got));
+    try std.testing.expectEqual(start.yaw_rad, got.yaw_rad);
+    try std.testing.expectEqual(start.pitch_rad, got.pitch_rad);
+
+    // With an aspect: `fitBoundsKeepOrientationAspect`, portrait included.
+    for ([_]f32{ 16.0 / 9.0, 9.0 / 16.0 }) |a| {
+        want = start;
+        got = start;
+        want.fitBoundsKeepOrientationAspect(bbox, a);
+        got.applyPresetAspect(bbox, .fit, a);
+        try std.testing.expect(camBitsEqual(want, got));
+    }
+
+    // An invalid bbox leaves the camera as is, also with an aspect.
+    got = start;
+    got.applyPreset(soa.BoundingBox.empty, .fit);
+    try std.testing.expect(camBitsEqual(start, got));
+    got.applyPresetAspect(soa.BoundingBox.empty, .fit, 9.0 / 16.0);
+    try std.testing.expect(camBitsEqual(start, got));
 }
 
 test "OrbitCamera orbitDrag, panDrag, zoomWheel preserve invariants" {

@@ -18,6 +18,7 @@ pub const help_shortcuts = helpShortcutsFor(menu_model.host_os);
 pub const help_shortcuts_common = [_]HelpShortcut{
     .{ .name = "開く…", .cmd = .open_file },
     .{ .name = "フォルダを開く…", .cmd = .open_folder },
+    .{ .name = "再読み込み", .cmd = .reload },
     .{ .name = "書き出し…", .cmd = .export_media },
     .{ .name = "環境設定…", .cmd = .open_settings },
     .{ .name = "終了", .cmd = .quit },
@@ -34,7 +35,7 @@ pub const help_shortcuts_common = [_]HelpShortcut{
 /// macOS also takes Ctrl+Z for the undo (FR-013), listed after ⌘Z.
 const help_mac_ctrl_z = HelpShortcut{ .name = "レイヤーの削除を元に戻す", .keys = "⌃Z" };
 
-const help_undo_row = 5;
+const help_undo_row = 6;
 
 /// The shortcut list for `os`: macOS adds the Ctrl+Z row (FR-018).
 pub fn helpShortcutsFor(comptime os: menu_model.Os) []const HelpShortcut {
@@ -83,11 +84,6 @@ pub const StatusTexts = struct {
 
 pub const status_shortcuts_label = "ショートカット";
 
-/// The 「?」 of each place (T077; the export modal's 11 are T082).
-pub const help_right_topics = [_]help_texts.HelpTopic{ .representation, .point_size, .line_width, .slice, .colormap };
-
-pub const help_left_topics = [_]help_texts.HelpTopic{ .color_mode, .opacity, .x_offset, .layer_mode, .color_scale, .comparison_table, .apply_common_variable, .time_variable, .find_time_candidates };
-
 /// The 11 「?」 of the export modal (`contracts/help-texts.md` 2.1), in this order
 /// in `StudioOverlay.export_help_text_w`.
 pub const export_help_topics = [_]help_texts.HelpTopic{ .export_output_type, .export_motion, .export_size, .export_png_compression, .export_jpg_quality, .export_svg_mode, .export_loop_count, .export_codec, .export_crf, .export_speed_preset, .export_overlays };
@@ -123,3 +119,59 @@ pub const encoder_preset_labels = [_][]const u8{ "fast", "medium", "slow" };
 pub const crf_preset_labels = [_][]const u8{ "高画質 18", "標準 23", "軽量 28" };
 
 pub const export_hud_labels = [_][]const u8{ "カラーバー", "方位ギズモ", "情報・時刻" };
+
+// `013-panel-and-preferences` (data-model 5): the names of the two side
+// panels, their sections and parts, and of the preferences modal.
+
+/// Heading of the left panel (FR-001).
+pub const left_panel_title = "データ・レイヤー";
+/// Heading of the right panel (FR-007).
+pub const right_panel_title = "インスペクタ・解析";
+
+/// Label of the comparison layout pair at the top of the left panel (FR-001).
+pub const compare_layout_title = "比較モード";
+pub const compare_layout_labels = [_][]const u8{ "重ね合わせ", "並べて比較" };
+/// Sections of the left panel below the layer list (FR-003, FR-004).
+pub const left_offset_title = "位置調整";
+pub const left_compare_title = "比較設定";
+/// 「カラー範囲: 共通・個別」 (FR-004; was 「共通・レイヤーごと」).
+pub const color_scale_title = "カラー範囲";
+pub const color_scale_labels = [_][]const u8{ "共通", "個別" };
+/// Was 「共通の変数を当てる」 (FR-004).
+pub const apply_common_scalar_label = "共通の変数を適用";
+pub const auto_space_label = "X 方向に並べる";
+pub const reset_offsets_label = "ずらしを元に戻す";
+pub const offset_nudge_labels = [_][]const u8{ "-X", "+X" };
+/// Second line of a layer row: 「頂点 N・セル M」, or this before the layer is read.
+pub const layer_stats_format = "頂点 {d}・セル {d}";
+pub const layer_stats_unread = "—";
+
+/// Sections of the right panel (FR-007).
+pub const right_section_titles = [_][]const u8{ "選択中のレイヤー設定", "断面", "解析・集計" };
+/// Rows of 「選択中のレイヤー設定」, in order (FR-008).
+pub const right_layer_labels = [_][]const u8{ "表示モード", "変数", "カラー", "カラーマップ", "不透明度", "点と線" };
+/// The comparison summary switch of 「解析・集計」 (FR-013).
+pub const compare_hud_label = "比較サマリ";
+
+/// Last row of the time variable dropdown (FR-006): before and after the first scan.
+pub const scan_time_label = "時間の候補を探す";
+pub const rescan_time_label = "時間の候補を探し直す";
+/// The time variable dropdown without candidates (`013` contracts 3).
+pub const time_axis_fallback_label = "連番（sequence_index）";
+
+/// The preferences modal (FR-015), its categories in `PrefsCategory` order.
+pub const prefs_title = "環境設定";
+pub const prefs_category_labels = [_][]const u8{ "一般", "表示", "再生", "ショートカット" };
+pub const prefs_theme_heading = "テーマ";
+pub const prefs_background_heading = "背景";
+pub const prefs_fps_heading = "再生の速さ（fps）";
+/// The switches, in `overlay_layout.PrefsSwitch` order: the names of the
+/// 「表示」 menu items, and the loop of the playback bar.
+pub const prefs_switch_labels = [_][]const u8{ "方位ギズモを表示", "カラーバーを表示", "グリッド床を表示", "境界ボックスを表示", "比較サマリを表示", "ループ再生" };
+
+test "013 T007 one label per preferences category and per right panel row" {
+    try std.testing.expectEqual(std.enums.values(ui_state.PrefsCategory).len, prefs_category_labels.len);
+    try std.testing.expectEqualStrings("ショートカット", prefs_category_labels[@intFromEnum(ui_state.PrefsCategory.shortcuts)]);
+    try std.testing.expectEqual(@as(usize, 6), right_layer_labels.len);
+    try std.testing.expectEqual(@as(usize, 3), right_section_titles.len);
+}

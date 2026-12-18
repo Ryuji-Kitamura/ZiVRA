@@ -9,6 +9,7 @@ const plane_slice = @import("mesh").plane_slice;
 const vk_context = @import("render").vk_context;
 const png_writer = @import("export").png_writer;
 const svg_writer = @import("export").svg_writer;
+const ffmpeg_locator = @import("export").ffmpeg_locator;
 const video_exporter = @import("media").video_exporter;
 const design_tokens = @import("base").design_tokens;
 const vtk_legacy = @import("parse").vtk_legacy;
@@ -269,6 +270,8 @@ pub fn parseSnapshotFormat(text: []const u8) ?SnapshotFormat {
 const ExportOptionParse = union(enum) {
     ok,
     invalid: []const u8,
+    /// `ffmpeg_fallback` held this value (`contracts/cli-and-mcp.md` 3).
+    invalid_ffmpeg_fallback: []const u8,
 };
 
 /// Reads the optional `p3_export_media` format / encoder arguments into `cfg`.
@@ -304,6 +307,10 @@ pub fn parseExportMediaOptions(args: std.json.ObjectMap, cfg: *video_exporter.Ex
     if (getOptionalU32(args, "loop") catch return .{ .invalid = "Invalid 'loop' integer" }) |loop| {
         cfg.loop_count = std.math.cast(u16, loop) orelse return .{ .invalid = "'loop' must be in [0, 65535]" };
     }
+    if (getOptionalString(args, "ffmpeg_fallback") catch return .{ .invalid = "Invalid 'ffmpeg_fallback' string" }) |text| {
+        cfg.ffmpeg_fallback = video_exporter.FfmpegFallback.parse(text, .mcp) orelse
+            return .{ .invalid_ffmpeg_fallback = text };
+    }
     switch (hudOptionsArg(args)) {
         .ok => |hud| {
             // Every element is resolved in `hud` (FR-008), so the master switch stays on.
@@ -313,6 +320,31 @@ pub fn parseExportMediaOptions(args: std.json.ObjectMap, cfg: *video_exporter.Ex
         .invalid => |msg| return .{ .invalid = msg },
     }
     return .ok;
+}
+
+/// Reason in the error of a video that ffmpeg could not write under
+/// `ffmpeg_fallback = .fail` (`contracts/cli-and-mcp.md` 1.1, 3.1), or `null`
+/// when `err` is not one of the three ffmpeg errors. `codec` names the missing
+/// encoder; `buf` holds that sentence.
+pub fn ffmpegFailureReason(buf: []u8, err: anyerror, codec: ?video_exporter.VideoCodec) ?[]const u8 {
+    return switch (err) {
+        error.FfmpegNotFound => "ffmpeg not found",
+        error.FfmpegEncoderUnavailable => if (codec) |c|
+            std.fmt.bufPrint(buf, "ffmpeg has no encoder for {s}", .{@tagName(c)}) catch "ffmpeg has no encoder"
+        else
+            "ffmpeg has no encoder",
+        error.FfmpegFailed => "ffmpeg failed while encoding",
+        else => null,
+    };
+}
+
+/// Writes `<source> <path>[, <source> <path>...]` for the ffmpeg candidates that
+/// were tried (`contracts/cli-and-mcp.md` 1.1; the source as in `FfmpegSource.jsonName`).
+pub fn writeTriedFfmpeg(w: *std.Io.Writer, candidates: []const ffmpeg_locator.Candidate) std.Io.Writer.Error!void {
+    for (candidates, 0..) |c, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{s} {s}", .{ c.source.jsonName(), c.path });
+    }
 }
 
 /// Resolves the HUD elements of `p3_render_snapshot` / `p3_export_media` (FR-008):
@@ -382,3 +414,26 @@ pub fn pathListArg(arena: std.mem.Allocator, args: std.json.ObjectMap) PathListP
     return .missing;
 }
 
+test "ffmpegFailureReason and writeTriedFfmpeg give the parts of the ffmpeg_fallback fail error" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("ffmpeg not found", ffmpegFailureReason(&buf, error.FfmpegNotFound, .av1).?);
+    try std.testing.expectEqualStrings("ffmpeg has no encoder for vp9", ffmpegFailureReason(&buf, error.FfmpegEncoderUnavailable, .vp9).?);
+    try std.testing.expectEqualStrings("ffmpeg has no encoder for h264", ffmpegFailureReason(&buf, error.FfmpegEncoderUnavailable, .h264).?);
+    try std.testing.expectEqualStrings("ffmpeg failed while encoding", ffmpegFailureReason(&buf, error.FfmpegFailed, .av1).?);
+    try std.testing.expect(ffmpegFailureReason(&buf, error.OutOfMemory, .av1) == null);
+    try std.testing.expect(ffmpegFailureReason(&buf, error.UnknownOutputExtension, null) == null);
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "/opt/p3/ffmpeg", .source = .bundled }});
+    try std.testing.expectEqualStrings("bundled /opt/p3/ffmpeg", aw.written());
+    aw.clearRetainingCapacity();
+    try writeTriedFfmpeg(&aw.writer, &.{
+        .{ .path = "/opt/p3/ffmpeg", .source = .bundled },
+        .{ .path = "ffmpeg", .source = .path },
+    });
+    try std.testing.expectEqualStrings("bundled /opt/p3/ffmpeg, path ffmpeg", aw.written());
+    aw.clearRetainingCapacity();
+    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "C:\\ff\\ffmpeg.exe", .source = .env }});
+    try std.testing.expectEqualStrings("env C:\\ff\\ffmpeg.exe", aw.written());
+}

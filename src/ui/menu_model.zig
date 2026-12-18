@@ -49,6 +49,8 @@ pub const all_menus = [_]MenuId{ .file, .edit, .view, .help };
 pub const Command = enum {
     open_file,
     open_folder,
+    /// F5. Reads the folders of the folder-opened layers again (`012`, FR-019).
+    reload,
     export_media,
     open_settings,
     quit,
@@ -60,6 +62,8 @@ pub const Command = enum {
     toggle_side_panels,
     toggle_gizmo,
     toggle_colorbar,
+    /// 「比較サマリを表示」 (`013` FR-018): the same switch as the right panel's.
+    toggle_compare_hud,
     toggle_grid_floor,
     toggle_bounds_box,
     toggle_fullscreen,
@@ -81,6 +85,8 @@ pub const DisabledWhen = enum {
     no_data,
     /// There is no removed layer to restore.
     nothing_to_undo,
+    /// Fewer than two layers: nothing to compare (`013` FR-018).
+    fewer_than_two_layers,
 };
 
 /// One menu item (spec 表 2).
@@ -107,6 +113,7 @@ pub fn menuLabel(menu: MenuId) []const u8 {
 const file_items = [_]MenuItem{
     .{ .label = "開く…", .command = .open_file, .kind = .action },
     .{ .label = "フォルダを開く…", .command = .open_folder, .kind = .action },
+    .{ .label = "再読み込み", .command = .reload, .kind = .action },
     .{ .label = "書き出し…", .command = .export_media, .kind = .action, .disabled_when = .no_data },
     .{ .label = "環境設定…", .command = .open_settings, .kind = .action },
     .{ .label = "終了", .command = .quit, .kind = .action },
@@ -122,6 +129,7 @@ const view_items = [_]MenuItem{
     .{ .label = "右のパネル", .command = .toggle_right_panel, .kind = .toggle },
     .{ .label = "方位ギズモを表示", .command = .toggle_gizmo, .kind = .toggle },
     .{ .label = "カラーバーを表示", .command = .toggle_colorbar, .kind = .toggle },
+    .{ .label = "比較サマリを表示", .command = .toggle_compare_hud, .kind = .toggle, .disabled_when = .fewer_than_two_layers },
     .{ .label = "グリッド床を表示", .command = .toggle_grid_floor, .kind = .toggle },
     .{ .label = "境界ボックスを表示", .command = .toggle_bounds_box, .kind = .toggle },
     .{ .label = "全画面表示", .command = .toggle_fullscreen, .kind = .toggle },
@@ -161,10 +169,12 @@ const letter_shortcuts = [_]LetterShortcut{
 /// (`data-model.md` 2.2). Letters are case-insensitive. The primary modifier
 /// is Command (`mods.super`) on macOS and Ctrl elsewhere; on macOS Ctrl+Z
 /// also undoes (FR-013). Shift must match the table (only Ctrl+Shift+O uses
-/// it). Nothing is triggered while Alt is held (Alt+F4 belongs to the OS).
+/// it). F5 (no modifier) and F11 are the same on every OS. Nothing is
+/// triggered while Alt is held (Alt+F4 belongs to the OS).
 pub fn commandForKey(key: Key, codepoint: u21, mods: Modifiers, os: Os) ?Command {
     if (mods.alt) return null;
     switch (key) {
+        .f5 => return if (mods.ctrl or mods.super or mods.shift) null else .reload,
         .f11 => return .toggle_fullscreen,
         .character => {},
         else => return null,
@@ -195,12 +205,14 @@ pub fn shortcutLabel(cmd: Command, os: Os) []const u8 {
         .quit => if (mac) "⌘Q" else "Ctrl+Q",
         .undo_layer_removal => if (mac) "⌘Z" else "Ctrl+Z",
         .toggle_side_panels => if (mac) "⌘B" else "Ctrl+B",
+        .reload => "F5",
         .toggle_fullscreen => "F11",
         .reset_view,
         .toggle_left_panel,
         .toggle_right_panel,
         .toggle_gizmo,
         .toggle_colorbar,
+        .toggle_compare_hud,
         .toggle_grid_floor,
         .toggle_bounds_box,
         .open_background,
@@ -337,6 +349,7 @@ test "T024 (green in T030) shortcutLabel shows the key of each OS" {
         .{ .cmd = .undo_layer_removal, .pc = "Ctrl+Z", .mac = "⌘Z" },
         .{ .cmd = .toggle_side_panels, .pc = "Ctrl+B", .mac = "⌘B" },
         .{ .cmd = .toggle_fullscreen, .pc = "F11", .mac = "F11" },
+        .{ .cmd = .reload, .pc = "F5", .mac = "F5" },
     };
     for (std.enums.values(Command)) |cmd| {
         var expected_pc: []const u8 = "";
@@ -369,6 +382,7 @@ test "T024 (green in T030) menu items follow 表 2" {
     const table = [_]Expected{
         .{ .menu = .file, .label = "開く…", .command = .open_file, .kind = .action },
         .{ .menu = .file, .label = "フォルダを開く…", .command = .open_folder, .kind = .action },
+        .{ .menu = .file, .label = "再読み込み", .command = .reload, .kind = .action },
         .{ .menu = .file, .label = "書き出し…", .command = .export_media, .kind = .action, .disabled_when = .no_data },
         .{ .menu = .file, .label = "環境設定…", .command = .open_settings, .kind = .action },
         .{ .menu = .file, .label = "終了", .command = .quit, .kind = .action },
@@ -378,6 +392,7 @@ test "T024 (green in T030) menu items follow 表 2" {
         .{ .menu = .view, .label = "右のパネル", .command = .toggle_right_panel, .kind = .toggle },
         .{ .menu = .view, .label = "方位ギズモを表示", .command = .toggle_gizmo, .kind = .toggle },
         .{ .menu = .view, .label = "カラーバーを表示", .command = .toggle_colorbar, .kind = .toggle },
+        .{ .menu = .view, .label = "比較サマリを表示", .command = .toggle_compare_hud, .kind = .toggle, .disabled_when = .fewer_than_two_layers },
         .{ .menu = .view, .label = "グリッド床を表示", .command = .toggle_grid_floor, .kind = .toggle },
         .{ .menu = .view, .label = "境界ボックスを表示", .command = .toggle_bounds_box, .kind = .toggle },
         .{ .menu = .view, .label = "全画面表示", .command = .toggle_fullscreen, .kind = .toggle },
@@ -436,7 +451,11 @@ test "T102 shortcutLabel spells the key of letter_shortcuts" {
     for (all_os) |os| {
         for (std.enums.values(Command)) |cmd| {
             var buf: [32]u8 = undefined;
-            var expected: []const u8 = if (cmd == .toggle_fullscreen) "F11" else "";
+            var expected: []const u8 = switch (cmd) {
+                .toggle_fullscreen => "F11",
+                .reload => "F5",
+                else => "",
+            };
             for (letter_shortcuts) |s| {
                 if (s.cmd != cmd) continue;
                 const ch = std.ascii.toUpper(s.char);
@@ -447,5 +466,48 @@ test "T102 shortcutLabel spells the key of letter_shortcuts" {
             }
             try std.testing.expectEqualStrings(expected, shortcutLabel(cmd, os));
         }
+    }
+}
+
+// T030 (`012-bugfix-and-reload`): FR-019, `data-model.md` 4.4.
+
+test "T030 F5 alone is Command.reload on Linux, Windows and macOS" {
+    for (all_os) |os| {
+        try std.testing.expectEqual(@as(?Command, .reload), commandForKey(.f5, 0, .{}, os));
+        try std.testing.expectEqualStrings("F5", shortcutLabel(.reload, os));
+        // With a modifier: nothing (`data-model.md` 4.4, no modifier).
+        for ([_]Modifiers{ .{ .alt = true }, .{ .ctrl = true }, .{ .super = true }, .{ .shift = true } }) |m| {
+            try std.testing.expectEqual(@as(?Command, null), commandForKey(.f5, 0, m, os));
+        }
+        // No other key reloads.
+        for (std.enums.values(Key)) |key| {
+            var cp: u21 = 0;
+            while (cp < 128) : (cp += 1) {
+                for ([_]bool{ false, true }) |ctrl| for ([_]bool{ false, true }) |sup| for ([_]bool{ false, true }) |shift| {
+                    const m = Modifiers{ .ctrl = ctrl, .super = sup, .shift = shift };
+                    if (commandForKey(key, cp, m, os) == .reload) try std.testing.expectEqual(Key.f5, key);
+                };
+            }
+        }
+    }
+}
+
+test "T030 「再読み込み」 is in the File menu right under 「フォルダを開く…」 with F5" {
+    const file = items(.file);
+    var at: ?usize = null;
+    for (file, 0..) |it, i| {
+        if (it.command == .reload) at = i;
+    }
+    const i = at orelse return error.TestUnexpectedResult;
+    try std.testing.expect(i >= 1);
+    try std.testing.expectEqual(Command.open_folder, file[i - 1].command);
+    try std.testing.expectEqualStrings("再読み込み", file[i].label);
+    try std.testing.expectEqual(ItemKind.action, file[i].kind);
+    // Never Disabled: without a folder-opened layer it says so in a toast.
+    try std.testing.expectEqual(DisabledWhen.never, file[i].disabled_when);
+    for (all_os) |os| try std.testing.expectEqualStrings("F5", itemShortcutLabel(file[i], os));
+    // Only in the File menu.
+    for ([_]MenuId{ .edit, .view, .help }) |menu| {
+        for (items(menu)) |it| try std.testing.expect(it.command != .reload);
     }
 }

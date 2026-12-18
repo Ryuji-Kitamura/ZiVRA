@@ -54,5 +54,8 @@ docker run --rm -v "$PWD":/work p3-ffmpeg-build tools/ffmpeg/build.sh x86_64-lin
 - 1 か 2 で指定したときは、その ffmpeg だけを使います。指定が無いときは、3・4 の順に、選んだコーデックのエンコーダを持つ ffmpeg を使います。
 - 書き出しの結果（CLI の出力、MCP の応答、GUI の書き出し完了の表示）に、使った ffmpeg が出ます。
 - H.264・H.265 も選べますが、同梱の ffmpeg には入っていないため、指定した ffmpeg か PATH にある ffmpeg を使います。どちらも特許の対象になっている形式のため、利用の条件はご自身で確かめてください。
-- 使える ffmpeg が無いときは、連番PNG で保存します。
+- 使える ffmpeg が無いとき（見つからない、選んだコーデックのエンコーダが無い、書き出しの途中で失敗した）は、黙って別の形式にはしません。
+  - GUI: 書き出しを始める前（途中で失敗したときはその時点）に知らせ、連番PNG（`<名前>_frames`）で書き出すかを尋ねます。
+  - CLI（`p3 export`）: エラーで終わります（終了コード 1）。`--ffmpeg-fallback png-seq` を付けたときだけ、連番PNG で保存します。
+  - MCP（`p3_export_media`）: エラーを返します。`ffmpeg_fallback: "png_sequence"` を付けたときだけ、連番PNG で保存します。
 - VP9・AV1 の MP4 は、古い OS や、機能拡張を入れていない環境では再生できないことがあります。
