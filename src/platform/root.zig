@@ -6,6 +6,7 @@ pub const paths = @import("paths.zig");
 pub const process_memory = @import("process_memory.zig");
 pub const window = @import("window.zig");
 pub const env_vars = @import("env_vars.zig");
+pub const icon_ico = @import("icon_ico.zig");
 
 comptime {
     _ = dialog;
@@ -14,4 +15,5 @@ comptime {
     _ = process_memory;
     _ = window;
     _ = env_vars;
+    _ = icon_ico;
 }

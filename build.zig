@@ -61,6 +61,12 @@ pub fn build(b: *std.Build) void {
     // window. CLI launches attach to the parent console at runtime
     // (`src/cli/commands.zig`).
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
+    // The application icon in the executable (`014` FR-015). Ignored for
+    // targets that are not PE/COFF.
+    exe.root_module.addWin32ResourceFile(.{
+        .file = b.path("assets/icon/zvr.rc"),
+        .include_paths = &.{b.path("assets/icon")},
+    });
     exe.step.dependOn(shader_step);
 
     b.installArtifact(exe);
@@ -95,6 +101,8 @@ pub fn build(b: *std.Build) void {
     addModuleTests(b, m_base, shader_step, test_filter, test_step);
     const m_platform = b.createModule(.{ .root_source_file = b.path("src/platform/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
     m_platform.addImport("base", m_base);
+    // The application icon (`014` FR-015), read by `src/platform/icon_ico.zig`.
+    m_platform.addAnonymousImport("zvr_ico", .{ .root_source_file = b.path("assets/icon/zvr.ico") });
     mod.addImport("platform", m_platform);
     addModuleTests(b, m_platform, shader_step, test_filter, test_step);
     const m_data = b.createModule(.{ .root_source_file = b.path("src/data/root.zig"), .target = target, .optimize = optimize, .link_libc = true });

@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
+const icon_ico = @import("icon_ico.zig");
 
 // ---------------------------------------------------------------------------
 // Public, OS-neutral types
@@ -134,7 +135,7 @@ pub const InputEvent = union(enum) {
 pub const Extent = struct { w: u32, h: u32 };
 
 pub const WindowOptions = struct {
-    title: [:0]const u8 = "P3",
+    title: [:0]const u8 = "ZiVRA",
     width: u32 = 1280,
     height: u32 = 800,
 };
@@ -714,6 +715,7 @@ const xcb = struct {
     const ATOM_NONE: u32 = 0;
     const ATOM_ATOM: u32 = 4;
     const ATOM_STRING: u32 = 31;
+    const ATOM_CARDINAL: u32 = 6;
     const ATOM_WM_NAME: u32 = 39;
     const GET_PROPERTY_TYPE_ANY: u32 = 0;
     const MOD_MASK_SHIFT: u16 = 1;
@@ -928,6 +930,7 @@ const XcbAtoms = struct {
     wm_protocols: u32 = 0,
     wm_delete_window: u32 = 0,
     net_wm_name: u32 = 0,
+    net_wm_icon: u32 = 0,
     utf8_string: u32 = 0,
     xdnd_aware: u32 = 0,
     xdnd_enter: u32 = 0,
@@ -1077,7 +1080,8 @@ const XcbNative = struct {
         atoms.xdnd_selection = xcbInternAtom(&f, conn, 0, "XdndSelection");
         atoms.xdnd_action_copy = xcbInternAtom(&f, conn, 0, "XdndActionCopy");
         atoms.uri_list = xcbInternAtom(&f, conn, 0, "text/uri-list");
-        atoms.drop_property = xcbInternAtom(&f, conn, 0, "P3_XDND_DATA");
+        atoms.drop_property = xcbInternAtom(&f, conn, 0, "ZVR_XDND_DATA");
+        atoms.net_wm_icon = xcbInternAtom(&f, conn, 0, "_NET_WM_ICON");
         atoms.net_wm_state = xcbInternAtom(&f, conn, 0, "_NET_WM_STATE");
         atoms.net_wm_state_fullscreen = xcbInternAtom(&f, conn, 0, "_NET_WM_STATE_FULLSCREEN");
         const fullscreen_supported = xcbFullscreenSupported(&f, conn, screen.root, atoms.net_wm_state_fullscreen);
@@ -1090,6 +1094,7 @@ const XcbNative = struct {
         if (atoms.wm_protocols != xcb.ATOM_NONE and atoms.wm_delete_window != xcb.ATOM_NONE) {
             _ = f.change_property(conn, xcb.PROP_MODE_REPLACE, win, atoms.wm_protocols, xcb.ATOM_ATOM, 32, 1, &atoms.wm_delete_window);
         }
+        if (atoms.net_wm_icon != xcb.ATOM_NONE) xcbSetAppIcon(&f, conn, win, atoms.net_wm_icon, w.gpa);
         if (atoms.xdnd_aware != xcb.ATOM_NONE) {
             const xdnd_version: u32 = 5;
             _ = f.change_property(conn, xcb.PROP_MODE_REPLACE, win, atoms.xdnd_aware, xcb.ATOM_ATOM, 32, 1, &xdnd_version);
@@ -1273,6 +1278,27 @@ const XcbNative = struct {
         self.xdnd_source = 0;
     }
 };
+
+/// Sets `_NET_WM_ICON` to the 32 and 48 px images of the application icon
+/// (`014` FR-015): for each, its width, height and ARGB pixels, top row first.
+/// Any failure leaves the window without an icon.
+fn xcbSetAppIcon(f: *const xcb.Fns, conn: *xcb.connection_t, win: u32, prop: u32, gpa: Allocator) void {
+    const sizes = [_]u32{ 32, 48 };
+    var total: usize = 0;
+    for (sizes) |size| total += 2 + @as(usize, size) * size;
+    const data = gpa.alloc(u32, total) catch return;
+    defer gpa.free(data);
+    var at: usize = 0;
+    for (sizes) |size| {
+        var img = icon_ico.decodeSquare(gpa, icon_ico.app_ico, size) catch return;
+        defer img.deinit(gpa);
+        data[at] = img.width;
+        data[at + 1] = img.height;
+        @memcpy(data[at + 2 ..][0..img.pixels.len], img.pixels);
+        at += 2 + img.pixels.len;
+    }
+    _ = f.change_property(conn, xcb.PROP_MODE_REPLACE, win, prop, xcb.ATOM_CARDINAL, 32, @intCast(total), data.ptr);
+}
 
 fn xcbInternAtom(f: *const xcb.Fns, conn: *xcb.connection_t, only_if_exists: u8, name: []const u8) u32 {
     const cookie = f.intern_atom(conn, only_if_exists, @intCast(name.len), name.ptr);
@@ -1487,6 +1513,10 @@ const win32 = struct {
     extern "user32" fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) callconv(.c) isize;
     extern "user32" fn GetWindowLongPtrW(hwnd: HWND, index: i32) callconv(.c) isize;
     extern "user32" fn LoadCursorW(hinst: ?*anyopaque, name: usize) callconv(.c) ?*anyopaque;
+    /// `MAKEINTRESOURCE(1)`: the icon of `assets/icon/zvr.rc` (`014` FR-015).
+    /// Null when the executable has none; Windows then uses its default icon.
+    extern "user32" fn LoadIconW(hinst: ?*anyopaque, name: usize) callconv(.c) ?*anyopaque;
+    const app_icon_id: usize = 1;
     extern "user32" fn GetClientRect(hwnd: HWND, rect: *RECT) callconv(.c) i32;
     extern "user32" fn AdjustWindowRectEx(rect: *RECT, style: u32, menu: i32, ex_style: u32) callconv(.c) i32;
     extern "user32" fn ScreenToClient(hwnd: HWND, pt: *POINT) callconv(.c) i32;
@@ -1542,12 +1572,12 @@ const Win32Native = struct {
             .cbClsExtra = 0,
             .cbWndExtra = 0,
             .hInstance = hinst,
-            .hIcon = null,
+            .hIcon = win32.LoadIconW(hinst, win32.app_icon_id),
             .hCursor = win32.LoadCursorW(null, win32.IDC_ARROW),
             .hbrBackground = null,
             .lpszMenuName = null,
             .lpszClassName = &win32_class_name,
-            .hIconSm = null,
+            .hIconSm = win32.LoadIconW(hinst, win32.app_icon_id),
         };
         // A failure here usually means the class already exists (second window);
         // CreateWindowExW reports any real problem.
@@ -2010,6 +2040,24 @@ const CocoaNative = struct {
         return f(obj, self.sel(name));
     }
 
+    /// Sets the Dock icon to the application icon (`014` FR-015): an `NSImage`
+    /// made from the `.ico` bytes. Nothing happens when AppKit cannot read them.
+    fn setAppIcon(self: *const CocoaNative, app: objc.id) void {
+        const bytes = icon_ico.app_ico;
+        const ns_data_cls = self.cls("NSData") catch return;
+        const ns_image_cls = self.cls("NSImage") catch return;
+        const F = *const fn (objc.id, objc.SEL, [*]const u8, objc.NSUInteger) callconv(.c) objc.id;
+        const with_bytes: F = @ptrCast(@alignCast(self.fns.msg_send));
+        const data = with_bytes(ns_data_cls, self.sel("dataWithBytes:length:"), bytes.ptr, bytes.len);
+        if (data == null) return;
+        const alloc = self.send0(objc.id, ns_image_cls, "alloc");
+        if (alloc == null) return;
+        const image = self.send1(objc.id, objc.id, alloc, "initWithData:", data);
+        if (image == null) return;
+        self.send1(void, objc.id, app, "setApplicationIconImage:", image);
+        self.send0(void, image, "release");
+    }
+
     fn nsString(self: *const CocoaNative, s: [*:0]const u8) Error!objc.id {
         return self.send1(objc.id, [*:0]const u8, try self.cls("NSString"), "stringWithUTF8String:", s);
     }
@@ -2066,13 +2114,14 @@ const CocoaNative = struct {
         self.app = app;
         self.send1(void, objc.NSInteger, app, "setActivationPolicy:", 0); // Regular
         self.send0(void, app, "finishLaunching");
+        self.setAppIcon(app);
 
-        const view_cls = try self.defineClass("NSView", "P3MetalView", &.{
+        const view_cls = try self.defineClass("NSView", "ZvrMetalView", &.{
             .{ .name = "draggingEntered:", .imp = @ptrCast(&cocoaDraggingEntered), .types = "Q@:@" },
             .{ .name = "performDragOperation:", .imp = @ptrCast(&cocoaPerformDragOperation), .types = "c@:@" },
             .{ .name = "acceptsFirstResponder", .imp = @ptrCast(&cocoaYes), .types = "c@:" },
         });
-        const delegate_cls = try self.defineClass("NSObject", "P3WindowDelegate", &.{
+        const delegate_cls = try self.defineClass("NSObject", "ZvrWindowDelegate", &.{
             .{ .name = "windowShouldClose:", .imp = @ptrCast(&cocoaWindowShouldClose), .types = "c@:@" },
         });
 
