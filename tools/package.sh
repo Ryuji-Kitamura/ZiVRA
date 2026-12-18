@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds the p3 bundle of one target (PLAT-007): the p3 executable, the bundled
+# Builds the zvr bundle of one target (PLAT-007): the zvr executable, the bundled
 # ffmpeg next to it, LICENSE, README.md and licenses/, as a zip (Windows) or a
 # tar.gz (Linux, macOS) in dist/packages/.
 #
-# Run inside the p3-dev image from the repository root, after
+# Run inside the zvr-dev image from the repository root, after
 # tools/ffmpeg/build.sh <target> has written dist/ffmpeg/<target>/:
-#   docker run --rm -v "$PWD":/work p3-dev bash -c 'cd /work && tools/package.sh x86_64-linux'
+#   docker run --rm -v "$PWD":/work zvr-dev bash -c 'cd /work && tools/package.sh x86_64-linux'
 set -euo pipefail
 
 usage() {
@@ -30,20 +30,20 @@ if [[ ! -f "${ffmpeg_bin}" ]]; then
     exit 1
 fi
 
-prefix="dist/p3-build/${target}"
+prefix="dist/zvr-build/${target}"
 # Linux needs glibc: Zig's default for `*-linux` is static musl, which cannot
 # load libvulkan.so.1 at run time.
 zig_target="${target}"
 [[ "${target}" == *-linux ]] && zig_target="${target}-gnu"
 zig build -Dtarget="${zig_target}" -Doptimize=ReleaseFast --prefix "${prefix}"
 
-name="p3-${target}"
+name="zvr-${target}"
 stage_root="dist/packages/stage"
 stage="${stage_root}/${name}"
 rm -rf -- "${stage:?}"
 mkdir -p -- "${stage}/licenses"
 
-cp -- "${prefix}/bin/p3${exe_suffix}" "${stage}/"
+cp -- "${prefix}/bin/zvr${exe_suffix}" "${stage}/"
 cp -- "${ffmpeg_bin}" "${stage}/"
 cp -- LICENSE README.md "${stage}/"
 cp -- licenses/* "${stage}/licenses/"

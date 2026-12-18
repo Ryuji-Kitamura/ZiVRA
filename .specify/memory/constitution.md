@@ -1,4 +1,4 @@
-# P3 (VTK / CSV 大規模科学データ高速処理・3D ビューア＆CLI) Constitution
+# ZiVRA (VTK / CSV 大規模科学データ高速処理・3D ビューア＆CLI) Constitution
 
 ## Core Principles
 

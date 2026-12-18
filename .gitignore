@@ -6,8 +6,8 @@ _apalache-out/
 !shaders/spv/*.spv
 *.ppm
 # Local GUI export outputs.
-p3_snapshot*.png
-p3_export_frames/
+zvr_snapshot*.png
+zvr_export_frames/
 # Bundled ffmpeg builds and release bundles (tools/ffmpeg, tools/package).
 dist/
 # Local archive of old copies, patches and core dumps (not part of the repo).

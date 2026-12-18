@@ -1,9 +1,9 @@
 # Build environment for the bundled LGPL ffmpeg (PLAT-006).
 #
 # Build the image:
-#   docker build -t p3-ffmpeg-build tools/ffmpeg
+#   docker build -t zvr-ffmpeg-build tools/ffmpeg
 # Build one target (writes dist/ffmpeg/<target>/ and dist/ffmpeg/sources/):
-#   docker run --rm -v "$PWD":/work p3-ffmpeg-build tools/ffmpeg/build.sh x86_64-linux
+#   docker run --rm -v "$PWD":/work zvr-ffmpeg-build tools/ffmpeg/build.sh x86_64-linux
 FROM ubuntu:26.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -16,7 +16,7 @@ RUN apt-get update \
       llvm \
  && rm -rf /var/lib/apt/lists/*
 
-# --- Zig 0.17.1 as the macOS cross compiler (`zig cc`), same tarball as p3-dev ---
+# --- Zig 0.17.1 as the macOS cross compiler (`zig cc`), same tarball as zvr-dev ---
 ARG ZIG_VERSION=0.17.1
 ARG ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 RUN set -eu; \

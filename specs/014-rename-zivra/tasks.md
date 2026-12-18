@@ -45,7 +45,7 @@
 
 ## Phase 4: US3 — 設定と既定の出力が新しい名前（P2、担当 code と ui）
 
-- [ ] T009 [US3] 試験を先に直す: 設定のフォルダが `ZiVRA`（Linux・Windows・macOS の 3 つ、`src/export_config/export_config.zig`・`src/media/video_exporter.zig` の試験）、既定の出力が `zvr_snapshot`・`zvr_export_frames`。赤を確かめる。担当 code。根拠: FR-005・FR-006
+- [ ] T009 [US3] 試験を先に直す: 設定のフォルダが `ZiVRA`（Linux・Windows・macOS の 3 つ、`src/export_config/export_config.zig`・`src/media/video_exporter.zig` の試験）、既定の出力の名前の例が `zvr_export`（`src/media/video_exporter.zig` の連番の試験など）。GUI の既定の名前（`src/ui/overlay_layout.zig:631`）は担当 ui。赤を確かめる。担当 code。根拠: FR-005・FR-006
 - [ ] T010 [US3] 実装: `src/export_config/export_config.zig:983-1003` のフォルダ名、既定の出力の名前。T009 が緑。担当 code。根拠: FR-005・FR-006
 - [ ] T011 [P] [US3] `src/ui/studio_overlay.zig:9110` の設定のフォルダ名を `ZiVRA` にする（試験も）。担当 ui。根拠: FR-005
 

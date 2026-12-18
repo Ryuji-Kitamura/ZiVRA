@@ -1,14 +1,14 @@
-# p3 development environment (Zig 0.17.1 / Vulkan lavapipe / shader tools /
+# ZiVRA development environment (Zig 0.17.1 / Vulkan lavapipe / shader tools /
 # Quint + Apalache / GUI over WSLg / spec-kit).
 #
 # Build:
-#   docker build -t p3-dev /home/kitamura/projects/p3/tools/devenv
+#   docker build -t zvr-dev tools/devenv
 #
-# Run (mount the p3 checkout at /work; GUI goes to WSLg):
+# Run (mount the repository checkout at /work; GUI goes to WSLg):
 #   docker run --rm -it \
-#     -v /home/kitamura/projects/p3:/work \
+#     -v "$PWD":/work \
 #     -e DISPLAY="$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix \
-#     p3-dev
+#     zvr-dev
 #
 # Inside the container:
 #   vulkaninfo --summary          # lavapipe must report apiVersion 1.4.x
@@ -21,13 +21,13 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # --- Base, shader tools, Vulkan runtime, GUI libraries, Java for Apalache ---
 # - glslang-tools / spirv-tools: build.zig finds glslangValidator / spirv-val on PATH.
-# - libvulkan1 + mesa-vulkan-drivers: p3 dlopens libvulkan.so.1; lavapipe is the
+# - libvulkan1 + mesa-vulkan-drivers: zvr dlopens libvulkan.so.1; lavapipe is the
 #   CPU Vulkan device used when no GPU is passed through.
 # - vulkan-validationlayers: counted as `validation_errors` by the test suite.
-# - libxcb1: p3 dlopens libxcb.so.1 for the GUI window.
+# - libxcb1: zvr dlopens libxcb.so.1 for the GUI window.
 # - zenity / kdialog: native file dialogs (kdialog pulls in KDE libraries).
 # - openjdk-21-jre-headless: `quint verify` runs Apalache, which needs JDK >= 21.
-# - ffmpeg: MP4 / WebM / MKV export (without it p3 falls back to a PNG sequence).
+# - ffmpeg: MP4 / WebM / MKV export (without it zvr falls back to a PNG sequence).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils git bash python3 \

@@ -13,7 +13,7 @@
 - MCP: サーバーの名前 `p3-mcp`（`src/mcp/server.zig:36`）と、ツール 13 個（`p3_add_layer`・`p3_configure_comparison`・`p3_configure_layer`・`p3_export`・`p3_export_media`・`p3_inspect_dataset`・`p3_load_dataset`・`p3_render_snapshot`・`p3_set_camera`・`p3_set_display`・`p3_set_slice`・`p3_set_timestep`・`p3_set_time_variable`）。
 - 環境変数 4 つ: `P3_FFMPEG`（ffmpeg の場所）、`P3_UI_SCREENSHOT_DIR`・`P3_XDND_DATA`（試験と開発用）、`P3_BIN`（`tools/` のスクリプト）。
 - 設定のフォルダ: `~/.config/p3`（`$XDG_CONFIG_HOME/p3`）・`%APPDATA%\p3`・`~/Library/Application Support/p3`（`src/export_config/export_config.zig:983-1003`、`src/ui/studio_overlay.zig:9110`）。
-- 既定の出力の名前: `p3_snapshot*.png`・`p3_export_frames/`（`.gitignore:9-10`）。
+- 既定の出力の名前: GUI の書き出しの既定の名前 `p3_export`（`src/ui/overlay_layout.zig:631`。`p3_export.png`、連番PNG は `p3_export_frames/`）。`.gitignore:9-10` は `p3_snapshot*.png`・`p3_export_frames/` を外している（2026-12-18 に足した。最初の版は `.gitignore` だけを見て `p3_snapshot` を既定の名前と書いていた）。
 - Vulkan に渡す名前 `p3`・`p3-vulkan`（`src/render/vk_context.zig:543-545`）。
 - Zig のモジュール名 `p3`（`build.zig:31`・`:56`、`src/main.zig:2`）とパッケージ名 `.p3`（`build.zig.zon:2`）。
 - 配布: `packaging/windows/zivra.iss` の `AppExeName "p3.exe"`、`.github/workflows/release.yml` の `p3.exe`・`p3-win64.exe`・tar に入れる `p3`。
@@ -68,7 +68,7 @@
 
 ### User Story 3 — 設定と既定の出力が新しい名前の場所に置かれる（Priority: P2）
 
-最後に書き出したフォルダなどの設定は、`ZiVRA` のフォルダに置かれる。名前を指定しない書き出しは `zvr_snapshot*.png`・`zvr_export_frames/` になる。
+最後に書き出したフォルダなどの設定は、`ZiVRA` のフォルダに置かれる。GUI の書き出しの既定の名前は `zvr_export`（例: `zvr_export.png`、連番PNG は `zvr_export_frames/`）になる。
 
 **Why this priority**: 利用者のディスクに残る名前で、後から変えると利用者の手間が増えるから。
 
@@ -78,7 +78,7 @@
 
 1. **Given** Linux で `XDG_CONFIG_HOME` が無い、**When** 書き出しを 1 回する、**Then** 最後に書き出したフォルダは `~/.config/ZiVRA/` の下に書かれる。Windows は `%APPDATA%\ZiVRA\`、macOS は `~/Library/Application Support/ZiVRA/`。
 2. **Given** 古い `~/.config/p3/` に設定がある、**When** 起動する、**Then** それは読まず、設定が無いときと同じに動く。古いフォルダは消さない。
-3. **Given** 名前を指定しない静止画の書き出し、**When** 書き出す、**Then** ファイルの名前が `zvr_snapshot` で始まる。
+3. **Given** GUI の書き出しのモーダル、**When** 名前の欄を見る、**Then** 既定の名前が `zvr_export`。同じ名前があると `zvr_export_001.png` のように連番が付く。
 
 ---
 
@@ -131,7 +131,7 @@ Windows のエクスプローラー・タスクバー・ショートカット、
 - **FR-003**: MCP のサーバーの名前は `zvr-mcp`、ツールの名前は `zvr_` で始める（13 個。`p3_` の部分だけを `zvr_` に変え、残りの名前・引数・返り値は変えない）。
 - **FR-004**: 環境変数は `ZVR_FFMPEG`・`ZVR_UI_SCREENSHOT_DIR`・`ZVR_XDND_DATA`・`ZVR_BIN` とする。意味は今の `P3_*` と同じ。
 - **FR-005**: 設定のフォルダは、Linux・BSD は `$XDG_CONFIG_HOME/ZiVRA`（無ければ `~/.config/ZiVRA`）、Windows は `%APPDATA%\ZiVRA`（無ければ `%USERPROFILE%\AppData\Roaming\ZiVRA`）、macOS は `~/Library/Application Support/ZiVRA` とする。中のファイルの名前は変えない。
-- **FR-006**: 名前を指定しない書き出しの既定の名前は `zvr_snapshot*.png`・`zvr_export_frames/` とする（今の `p3_` の部分だけを変える）。
+- **FR-006**: GUI の書き出しの既定の名前は `zvr_export` とする（今の `p3_export` の `p3_` の部分だけを変える。連番PNG のフォルダは `zvr_export_frames/`）。`.gitignore` の `p3_snapshot*.png`・`p3_export_frames/` も `zvr_` にする。
 - **FR-007**: 古い名前（`p3` の実行ファイル名、`p3_*` の MCP ツール、`P3_*` の環境変数、`p3` の設定フォルダ）は受け付けず、別名や読み替えも作らない。古い設定フォルダは読まず、消しもしない。
 - **FR-008**: Vulkan に渡すアプリとエンジンの名前、Zig のモジュール名とパッケージ名も `zvr` にする。
 - **FR-009**: Windows のインストーラー（`packaging/windows/zivra.iss`）とリリースの workflow（`.github/workflows/release.yml`）は、実行ファイル `zvr.exe`・`zvr` を前提にする。配布物の名前の `ZiVRA-…` はそのまま。

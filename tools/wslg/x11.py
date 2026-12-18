@@ -1,4 +1,4 @@
-"""WSLg の X11 で、p3 の窓（名前に "p3" を含む、表示中の窓）を操作する。
+"""WSLg の X11 で、ZiVRA の窓（名前に "zivra" を含む、表示中の窓。大文字と小文字は区別しない）を操作する。
 
 使い方（DISPLAY=:0 が要る）::
 
@@ -58,8 +58,8 @@ def find():
     o=[]; walk(root,o)
     for w,n in o:
         a=Attr(); X.XGetWindowAttributes(d,w,C.byref(a))
-        if "p3" in n.lower() and a.map_state==2: return w,a
-    sys.exit("p3 window not found: %r" % o)
+        if "zivra" in n.lower() and a.map_state==2: return w,a
+    sys.exit("ZiVRA window not found: %r" % o)
 def png(path,w,h,rows):
     def ck(t,b): return struct.pack(">I",len(b))+t+b+struct.pack(">I",zlib.crc32(t+b)&0xffffffff)
     raw=b"".join(b"\0"+r for r in rows)

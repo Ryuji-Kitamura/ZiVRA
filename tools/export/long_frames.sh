@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Long one-off checks of frame-count-independent export (SC-010-3, SC-010-4).
 # Not part of `zig build test`; run by hand on the host (it needs /usr/bin/time
-# for the peak memory, which the p3-dev image lacks). Uses the zig-out/bin/p3
-# built in p3-dev, with --software. Neither ffmpeg nor ffprobe is used; frames
+# for the peak memory, which the zvr-dev image lacks). Uses the zig-out/bin/zvr
+# built in zvr-dev, with --software. Neither ffmpeg nor ffprobe is used; frames
 # inside the files are counted with the host's `python3 -I`.
 #
 #   tools/export/long_frames.sh memory   # SC-010-3: 256x144, 200 and 1,600 frames (minutes)
@@ -10,7 +10,7 @@
 #
 # Environment (to try the script itself against a build that cannot write
 # 20,000 frames):
-#   P3_BIN             p3 executable                       (default: zig-out/bin/p3)
+#   ZVR_BIN             zvr executable                       (default: zig-out/bin/zvr)
 #   MEM_FRAMES_SMALL   memory: small frame count           (default: 200)
 #   MEM_FRAMES_LARGE   memory: large frame count           (default: 1600)
 #   HD_FRAMES          memory: 1280x720 Animated SVG counts (default: "50 600")
@@ -25,7 +25,7 @@ trap 'rc=$?; echo "error: long_frames.sh stopped at stage \"${stage}\" (line ${L
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${repo}"
 
-p3="${P3_BIN:-${repo}/zig-out/bin/p3}"
+zvr="${ZVR_BIN:-${repo}/zig-out/bin/zvr}"
 mem_small="${MEM_FRAMES_SMALL:-200}"
 mem_large="${MEM_FRAMES_LARGE:-1600}"
 hd_frames="${HD_FRAMES:-50 600}"
@@ -42,8 +42,8 @@ command="$1"
 [[ "${command}" == "memory" || "${command}" == "long" ]] || usage
 
 stage="preflight"
-[[ -x "${p3}" ]] || { echo "error: p3 executable not found or not executable: ${p3} (set P3_BIN)" >&2; exit 2; }
-[[ -x /usr/bin/time ]] || { echo "error: /usr/bin/time is missing (run on the host, not in p3-dev)" >&2; exit 2; }
+[[ -x "${zvr}" ]] || { echo "error: zvr executable not found or not executable: ${zvr} (set ZVR_BIN)" >&2; exit 2; }
+[[ -x /usr/bin/time ]] || { echo "error: /usr/bin/time is missing (run on the host, not in zvr-dev)" >&2; exit 2; }
 command -v python3 > /dev/null || { echo "error: python3 is missing" >&2; exit 2; }
 
 # Environment values: reject nonsense before any export runs (exit 2, like the checks above).
@@ -229,15 +229,15 @@ run_p3() { # run_p3 <fmt> <out> <frames> <width> <height>
     local timef="${tmp}/time.txt" stdoutf="${tmp}/stdout.txt"
     r_rc=0
     /usr/bin/time -f '%M %e' -o "${timef}" \
-        "${p3}" export "${grid}" -o "${out}" --format "${fmt}" --mode turntable \
+        "${zvr}" export "${grid}" -o "${out}" --format "${fmt}" --mode turntable \
         --frames "${frames}" --width "${w}" --height "${h}" --software \
         > "${stdoutf}" 2> "${tmp}/stderr.txt" || r_rc=$?
     if [[ ! -s "${timef}" ]]; then
-        echo "error: stage \"${stage}\": /usr/bin/time wrote nothing (p3 exit ${r_rc}); stderr: $(head -c 300 "${tmp}/stderr.txt")" >&2
+        echo "error: stage \"${stage}\": /usr/bin/time wrote nothing (zvr exit ${r_rc}); stderr: $(head -c 300 "${tmp}/stderr.txt")" >&2
         exit 1
     fi
     if [[ "${r_rc}" -ne 0 ]]; then
-        echo "info ${fmt} ${frames} frames: p3 exited ${r_rc}; stderr: $(head -c 300 "${tmp}/stderr.txt")"
+        echo "info ${fmt} ${frames} frames: zvr exited ${r_rc}; stderr: $(head -c 300 "${tmp}/stderr.txt")"
     fi
     # /usr/bin/time prints a "Command exited with non-zero status" line first on failure.
     read -r r_kb r_sec < <(tail -n 1 "${timef}")

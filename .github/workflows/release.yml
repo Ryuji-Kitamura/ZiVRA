@@ -29,16 +29,16 @@ jobs:
         run: |
           mkdir -p dist
           zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast
-          cp zig-out/bin/p3.exe dist/p3-win64.exe
+          cp zig-out/bin/zvr.exe dist/zvr-win64.exe
 
           zig build -Dtarget=x86_64-linux -Doptimize=ReleaseFast
-          tar -C zig-out/bin -czf dist/ZiVRA-linux-x86_64.tar.gz p3
+          tar -C zig-out/bin -czf dist/ZiVRA-linux-x86_64.tar.gz zvr
 
           zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
-          tar -C zig-out/bin -czf dist/ZiVRA-macos-arm64.tar.gz p3
+          tar -C zig-out/bin -czf dist/ZiVRA-macos-arm64.tar.gz zvr
 
           zig build -Dtarget=x86_64-macos -Doptimize=ReleaseFast
-          tar -C zig-out/bin -czf dist/ZiVRA-macos-x86_64.tar.gz p3
+          tar -C zig-out/bin -czf dist/ZiVRA-macos-x86_64.tar.gz zvr
 
       - uses: actions/upload-artifact@v4
         with:
@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\win64 | Out-Null
-          Copy-Item dist\p3-win64.exe dist\win64\p3.exe
+          Copy-Item dist\zvr-win64.exe dist\win64\zvr.exe
           # Download LGPL ffmpeg.exe from GitHub Releases (BtbN/FFmpeg-Builds)
           $ffUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
           try {

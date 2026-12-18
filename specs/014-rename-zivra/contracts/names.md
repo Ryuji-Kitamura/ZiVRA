@@ -27,4 +27,4 @@
 
 ## 既定の出力の名前
 
-- `zvr_snapshot*.png`・`zvr_export_frames/`
+- GUI の書き出しの既定の名前: `zvr_export`（例: `zvr_export.png`、連番PNG は `zvr_export_frames/`、重なると `zvr_export_001.png`）
