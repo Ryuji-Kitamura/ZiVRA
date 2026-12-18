@@ -81,7 +81,7 @@
 ## Phase 8: まとめと確かめ
 
 - [ ] T024 4 つの担当のブランチを `014-rename-zivra` にまとめる（ぶつかったら担当の分け方に沿って直す）。worktree を片付ける。
-- [ ] T025 `zig build test --summary all` がすべて通る（775 と、T016 で足した試験）。根拠: SC-002、FR-012
+- [ ] T025 `zig build test --summary all` がすべて通る（分岐元の 855 と、T016 で足した試験）。根拠: SC-002、FR-012
 - [ ] T026 [P] 5 つのクロスビルド（x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos）が通り、x86_64-windows の `zvr.exe` に ICON のリソースが入っている。根拠: 憲章 VI、FR-015
 - [ ] T027 [P] 名前の残り: `quickstart.md` 1 の `git grep` が 0 件（残すものは件数と理由を記録）。根拠: SC-001
 - [ ] T028 `quickstart.md` 4〜7・9・10 を確かめる（CLI・MCP・環境変数・設定のフォルダ・配布物・アイコンの作り直し）。根拠: SC-004
