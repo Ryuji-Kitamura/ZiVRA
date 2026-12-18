@@ -33,7 +33,7 @@ pub fn translateMvp(vp: [16]f32, offset: [3]f32) [16]f32 {
 // Camera / MVP math (Vulkan column-major, Y-flipped, [0, 1] depth)
 // ---------------------------------------------------------------------------
 
-/// Distance of the default orbit view (no `orbit_camera`, `p3 view
+/// Distance of the default orbit view (no `orbit_camera`, `zvr view
 /// --headless`) of a bounding sphere of `radius` drawn at `width` x `height`
 /// (a side-by-side pane's size for a pane), `FR-032` and plan Design 1.1:
 /// max(the 010 distance, radius / sin(horizontal half angle)) / zoom. From

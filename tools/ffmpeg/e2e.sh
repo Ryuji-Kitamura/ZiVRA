@@ -2,9 +2,9 @@
 # End-to-end test of video export with the bundled ffmpeg (SC-007-1, SC-007-2,
 # EXP-014..016). Not part of `zig build test`: it needs dist/ffmpeg/x86_64-linux/
 # from tools/ffmpeg/build.sh, and an ffprobe / full ffmpeg on PATH to check the
-# output (the p3-dev image has Ubuntu's).
+# output (the zvr-dev image has Ubuntu's).
 #
-#   docker run --rm -v "$PWD":/work p3-dev bash -c 'cd /work && tools/ffmpeg/e2e.sh'
+#   docker run --rm -v "$PWD":/work zvr-dev bash -c 'cd /work && tools/ffmpeg/e2e.sh'
 set -eEuo pipefail
 trap 'rc=$?; echo "error: e2e.sh stopped at line ${LINENO} (exit ${rc}): ${BASH_COMMAND}" >&2' ERR
 
@@ -74,7 +74,7 @@ expected_a='error: 足りない道具があります（ターゲット: x86_64-w
 for t in "${windows_tools[@]}"; do expected_a+=$'\n'"  足りない道具: ${t}（パッケージ: mingw-w64）"; done
 expected_a+='
 入れ方の例: sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config curl coreutils tar perl xz-utils gzip mingw-w64
-または、tools/ffmpeg/Dockerfile のイメージ（p3-ffmpeg-build）の中で実行してください。'
+または、tools/ffmpeg/Dockerfile のイメージ（zvr-ffmpeg-build）の中で実行してください。'
 check "no tools: exit code" "3" "$(run_build x86_64-windows "${tc}/only-dirname")"
 check_text "no tools: message" "${expected_a}" "$(cat -- "${tc}/err")"
 check "no tools: nothing created" "none" "$([[ -e "${tc}/repo/dist" || -e "${tc}/work" ]] && echo created || echo none)"
@@ -84,7 +84,7 @@ rm -- "${tc}/no-ar/x86_64-w64-mingw32-ar"
 expected_b='error: 足りない道具があります（ターゲット: x86_64-windows）
   足りない道具: x86_64-w64-mingw32-ar（パッケージ: mingw-w64）
 入れ方の例: sudo apt-get install -y mingw-w64
-または、tools/ffmpeg/Dockerfile のイメージ（p3-ffmpeg-build）の中で実行してください。'
+または、tools/ffmpeg/Dockerfile のイメージ（zvr-ffmpeg-build）の中で実行してください。'
 check "only ar missing: exit code" "3" "$(run_build x86_64-windows "${tc}/no-ar")"
 check_text "only ar missing: message" "${expected_b}" "$(cat -- "${tc}/err")"
 
@@ -94,7 +94,7 @@ expected_c='error: 足りない道具があります（ターゲット: aarch64-
   足りない道具: llvm-nm（パッケージ: llvm）
   足りない道具: llvm-strip（パッケージ: llvm）
 入れ方の例: sudo apt-get install -y llvm
-または、tools/ffmpeg/Dockerfile のイメージ（p3-ffmpeg-build）の中で実行してください。'
+または、tools/ffmpeg/Dockerfile のイメージ（zvr-ffmpeg-build）の中で実行してください。'
 check "macos: exit code" "3" "$(run_build aarch64-macos "${tc}/macos")"
 check_text "macos: only zig / llvm-nm / llvm-strip" "${expected_c}" "$(cat -- "${tc}/err")"
 check "macos: no wrapper folder" "none" "$([[ -e "${tc}/work" ]] && echo created || echo none)"
@@ -117,14 +117,14 @@ zig build -Doptimize=ReleaseFast
 bundle="${tmp}/bundle"
 out="${tmp}/out"
 mkdir -p -- "${bundle}" "${out}"
-cp -- zig-out/bin/p3 "${bundle}/p3"
+cp -- zig-out/bin/zvr "${bundle}/zvr"
 cp -- "${bundled_src}" "${bundle}/ffmpeg"
-p3="${bundle}/p3"
-no_path="/nonexistent-p3-e2e"
+zvr="${bundle}/zvr"
+no_path="/nonexistent-zvr-e2e"
 
 cat > "${tmp}/model.vtk" <<'EOF'
 # vtk DataFile Version 3.0
-p3 e2e
+zvr e2e
 ASCII
 DATASET POLYDATA
 POINTS 4 float
@@ -146,18 +146,18 @@ EOF
 field() { # field <result file> <key>
     sed -n "s/^$2:[[:space:]]*//p" "$1" | head -n 1
 }
-export_with() { # export_with <result name> <env...> -- <p3 args...>
+export_with() { # export_with <result name> <env...> -- <zvr args...>
     local name="$1"
     shift
     local envs=()
     while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
     shift
     local code=0
-    env "${envs[@]}" "${p3}" export "${tmp}/model.vtk" --software --mode turntable --frames 12 \
+    env "${envs[@]}" "${zvr}" export "${tmp}/model.vtk" --software --mode turntable --frames 12 \
         --width 321 --height 241 "$@" > "${out}/${name}.txt" 2> "${out}/${name}.err" || code=$?
     # Not a failure by itself (the checks decide); shown so that a failed check has its cause.
     if [[ "${code}" -ne 0 ]]; then
-        echo "note: p3 export (${name}) exited ${code}; its stderr:"
+        echo "note: zvr export (${name}) exited ${code}; its stderr:"
         sed 's/^/    /' "${out}/${name}.err"
     fi
 }
@@ -190,11 +190,11 @@ echo "== SC-009-1: the MP4 has the size that was asked for (--mode turntable --f
 # Even sizes only, so the pad filter adds nothing. Checked with the real ffprobe.
 for size in 1280x720 1920x1080 2560x1440 3840x2160 64x64 7680x4320; do
     size_code=0
-    env "PATH=${no_path}" "${p3}" export "${tmp}/model.vtk" --software --mode turntable --frames 2 \
+    env "PATH=${no_path}" "${zvr}" export "${tmp}/model.vtk" --software --mode turntable --frames 2 \
         --width "${size%x*}" --height "${size#*x}" -o "${out}/size-${size}.mp4" \
         > "${out}/size-${size}.txt" 2> "${out}/size-${size}.err" || size_code=$?
     if [[ "${size_code}" -ne 0 ]]; then
-        echo "note: p3 export (${size}) exited ${size_code}; its stderr:"
+        echo "note: zvr export (${size}) exited ${size_code}; its stderr:"
         sed 's/^/    /' "${out}/size-${size}.err"
     fi
     check "mp4 ${size} format" "mp4" "$(field "${out}/size-${size}.txt" actual_format)"
@@ -202,14 +202,14 @@ for size in 1280x720 1920x1080 2560x1440 3840x2160 64x64 7680x4320; do
     rm -f -- "${out}/size-${size}.mp4"
 done
 
-echo "== EXP-014: --ffmpeg and P3_FFMPEG come first; an explicit one is used alone"
-export_with env "PATH=${no_path}" "P3_FFMPEG=${system_ffmpeg}" -- -o "${out}/env.webm"
-check "P3_FFMPEG" "env ${system_ffmpeg}" "$(field "${out}/env.txt" ffmpeg)"
-export_with opt "PATH=${no_path}" "P3_FFMPEG=${system_ffmpeg}" -- -o "${out}/opt.webm" --ffmpeg "${bundle}/ffmpeg"
-check "--ffmpeg over P3_FFMPEG" "option ${bundle}/ffmpeg" "$(field "${out}/opt.txt" ffmpeg)"
-export_with missing "PATH=${no_path}" "P3_FFMPEG=${tmp}/no-such-ffmpeg" -- -o "${out}/missing.mp4"
-check "missing P3_FFMPEG: fallback" "ffmpeg_not_found" "$(field "${out}/missing.txt" fallback_reason)"
-check "missing P3_FFMPEG: no other ffmpeg" "env ${tmp}/no-such-ffmpeg" "$(field "${out}/missing.txt" ffmpeg)"
+echo "== EXP-014: --ffmpeg and ZVR_FFMPEG come first; an explicit one is used alone"
+export_with env "PATH=${no_path}" "ZVR_FFMPEG=${system_ffmpeg}" -- -o "${out}/env.webm"
+check "ZVR_FFMPEG" "env ${system_ffmpeg}" "$(field "${out}/env.txt" ffmpeg)"
+export_with opt "PATH=${no_path}" "ZVR_FFMPEG=${system_ffmpeg}" -- -o "${out}/opt.webm" --ffmpeg "${bundle}/ffmpeg"
+check "--ffmpeg over ZVR_FFMPEG" "option ${bundle}/ffmpeg" "$(field "${out}/opt.txt" ffmpeg)"
+export_with missing "PATH=${no_path}" "ZVR_FFMPEG=${tmp}/no-such-ffmpeg" -- -o "${out}/missing.mp4"
+check "missing ZVR_FFMPEG: fallback" "ffmpeg_not_found" "$(field "${out}/missing.txt" fallback_reason)"
+check "missing ZVR_FFMPEG: no other ffmpeg" "env ${tmp}/no-such-ffmpeg" "$(field "${out}/missing.txt" ffmpeg)"
 
 echo "== EXP-014 / EXP-016: H.264 uses the PATH ffmpeg and warns"
 export_with h264 "PATH=$(dirname "${system_ffmpeg}"):/usr/bin:/bin" -- -o "${out}/h264.mp4" --codec h264
@@ -218,7 +218,7 @@ check "h264 stream" "h264,322,242,12" "$(probe "${out}/h264.mp4" || echo missing
 h264_warning_count="$(grep -cxF 'warning: H.264・H.265 は同梱の ffmpeg に含まれていません。指定した ffmpeg か、PATH にある ffmpeg を使います。' "${out}/h264.err" || true)"
 check "h264 warning" "1" "${h264_warning_count}"
 if [[ "${h264_warning_count}" != 1 ]]; then
-    echo "     h264 stderr of p3:"
+    echo "     h264 stderr of zvr:"
     sed 's/^/    /' -- "${out}/h264.err"
 fi
 export_with h264none "PATH=${no_path}" -- -o "${out}/h264none.mp4" --codec h264

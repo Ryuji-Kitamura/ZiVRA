@@ -1,5 +1,5 @@
 const std = @import("std");
-const p3 = @import("p3");
+const zvr = @import("zvr");
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
@@ -15,12 +15,12 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr_fw: std.Io.File.Writer = .init(.stderr(), io, &stderr_buf);
     const stderr = &stderr_fw.interface;
 
-    // `P3_FFMPEG` / `PATH` for locating ffmpeg (`EXP-014`).
-    p3.commands.setProcessEnviron(init.environ_map);
-    const code = try p3.commands.run(io, gpa, args, stdout, stderr);
+    // `ZVR_FFMPEG` / `PATH` for locating ffmpeg (`EXP-014`).
+    zvr.commands.setProcessEnviron(init.environ_map);
+    const code = try zvr.commands.run(io, gpa, args, stdout, stderr);
     return code;
 }
 
 test "main version smoke test" {
-    try std.testing.expectEqualStrings("0.1.0", p3.versionString());
+    try std.testing.expectEqualStrings("0.1.0", zvr.versionString());
 }

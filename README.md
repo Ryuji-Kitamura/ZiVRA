@@ -1,10 +1,10 @@
-# p3
+# ZiVRA
 
 VTK（`.vtk` / `.vtu` / `.vtp` / `.vti` / `.vts` / `.vtr`）・CSV・PVD・ZIP・TAR の科学データを読み込み、断面の計算、3D 表示、画像と動画の書き出し、MCP サーバーとしての利用ができるツールです。仕様は `specs/current/spec.md` にあります。
 
 ## ライセンス
 
-p3 は GNU General Public License v3.0 or later（GPL-3.0-or-later）で配布します。全文は `LICENSE` にあります。
+ZiVRA は GNU General Public License v3.0 or later（GPL-3.0-or-later）で配布します。全文は `LICENSE` にあります。
 
 ## 同梱しているもの
 
@@ -12,9 +12,9 @@ p3 は GNU General Public License v3.0 or later（GPL-3.0-or-later）で配布�
 
 - Gen Interface JP（Medium）
   - ライセンス: SIL Open Font License 1.1（`licenses/GenInterfaceJP-OFL.txt`）
-  - p3 の実行ファイルに埋め込んでいます。
+  - ZiVRA の実行ファイルに埋め込んでいます。
   - 入手先: https://github.com/yamatoiizuka/gen-interface-jp
-- FFmpeg 9.1（`ffmpeg` / `ffmpeg.exe`。p3 とは別の実行ファイルで、p3 にはリンクしていません）
+- FFmpeg 9.1（`ffmpeg` / `ffmpeg.exe`。ZiVRA とは別の実行ファイルで、ZiVRA にはリンクしていません）
   - ライセンス: GNU Lesser General Public License 2.1 or later（`licenses/FFmpeg-COPYING.LGPLv2.1.txt`・`licenses/FFmpeg-LICENSE.md`）
   - 入手先: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
 - libvpx 1.17.0（FFmpeg に静的リンク。VP9 のエンコーダ）
@@ -35,27 +35,27 @@ p3 は GNU General Public License v3.0 or later（GPL-3.0-or-later）で配布�
 - ビルドすると、`dist/ffmpeg/<target>/configure.txt` に FFmpeg の configure の引数が、`dist/ffmpeg/sources/` にビルドに使ったソースの tarball が出力されます。配布物を公開するときは、この 2 つも一緒に公開します。
 
 ```
-docker build -t p3-ffmpeg-build tools/ffmpeg
-docker run --rm -v "$PWD":/work p3-ffmpeg-build tools/ffmpeg/build.sh x86_64-linux
+docker build -t zvr-ffmpeg-build tools/ffmpeg
+docker run --rm -v "$PWD":/work zvr-ffmpeg-build tools/ffmpeg/build.sh x86_64-linux
 ```
 
 - 対象は `x86_64-linux`・`aarch64-linux`・`x86_64-windows`・`aarch64-macos`・`x86_64-macos` です（macOS 向けは `zig cc` でクロスコンパイルします）。
-- 配布物は `tools/package.sh <target>` で `dist/packages/` に作ります（開発用の Docker イメージ `p3-dev` の中で実行します）。配布物の `licenses/FFmpeg-configure.txt` には、同梱の FFmpeg の configure の引数が入っています。
+- 配布物は `tools/package.sh <target>` で `dist/packages/` に作ります（開発用の Docker イメージ `zvr-dev` の中で実行します）。配布物の `licenses/FFmpeg-configure.txt` には、同梱の FFmpeg の configure の引数が入っています。
 - 同梱の FFmpeg を使った書き出しの試験は `tools/ffmpeg/e2e.sh` です（`zig build test` には入っていません）。
 
 ## 動画の書き出しと ffmpeg
 
 - MP4・WebM・MKV の書き出しには ffmpeg を使います。既定のコーデックは、MP4 と MKV が AV1、WebM が VP9 です。
-- p3 は、次の順に ffmpeg を探します。
-  1. `--ffmpeg <path>`（`p3 view`・`p3 export`・`p3 mcp`・サブコマンドなしの起動）
-  2. 環境変数 `P3_FFMPEG`
-  3. p3 の実行ファイルと同じフォルダの `ffmpeg`（Windows は `ffmpeg.exe`）
+- ZiVRA は、次の順に ffmpeg を探します。
+  1. `--ffmpeg <path>`（`zvr view`・`zvr export`・`zvr mcp`・サブコマンドなしの起動）
+  2. 環境変数 `ZVR_FFMPEG`
+  3. ZiVRA の実行ファイルと同じフォルダの `ffmpeg`（Windows は `ffmpeg.exe`）
   4. `PATH` の `ffmpeg`
 - 1 か 2 で指定したときは、その ffmpeg だけを使います。指定が無いときは、3・4 の順に、選んだコーデックのエンコーダを持つ ffmpeg を使います。
 - 書き出しの結果（CLI の出力、MCP の応答、GUI の書き出し完了の表示）に、使った ffmpeg が出ます。
 - H.264・H.265 も選べますが、同梱の ffmpeg には入っていないため、指定した ffmpeg か PATH にある ffmpeg を使います。どちらも特許の対象になっている形式のため、利用の条件はご自身で確かめてください。
 - 使える ffmpeg が無いとき（見つからない、選んだコーデックのエンコーダが無い、書き出しの途中で失敗した）は、黙って別の形式にはしません。
   - GUI: 書き出しを始める前（途中で失敗したときはその時点）に知らせ、連番PNG（`<名前>_frames`）で書き出すかを尋ねます。
-  - CLI（`p3 export`）: エラーで終わります（終了コード 1）。`--ffmpeg-fallback png-seq` を付けたときだけ、連番PNG で保存します。
-  - MCP（`p3_export_media`）: エラーを返します。`ffmpeg_fallback: "png_sequence"` を付けたときだけ、連番PNG で保存します。
+  - CLI（`zvr export`）: エラーで終わります（終了コード 1）。`--ffmpeg-fallback png-seq` を付けたときだけ、連番PNG で保存します。
+  - MCP（`zvr_export_media`）: エラーを返します。`ffmpeg_fallback: "png_sequence"` を付けたときだけ、連番PNG で保存します。
 - VP9・AV1 の MP4 は、古い OS や、機能拡張を入れていない環境では再生できないことがあります。

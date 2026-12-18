@@ -40,7 +40,7 @@ const testWriteTriangleVtk = vk_context.testWriteTriangleVtk;
 
 /// Options for launching the interactive 3D Studio window.
 pub const StudioWindowOptions = struct {
-    title: [*:0]const u8 = "P3 3D Studio",
+    title: [*:0]const u8 = "ZiVRA",
     initial_slice_enabled: bool = false,
     initial_slice_axis: plane_slice.Axis = .z,
     initial_slice_pos: f32 = 0.5,
@@ -4700,7 +4700,7 @@ test "GUI export progress: 60 frames count up one by one to 60 / 60 and keep red
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-vk-export-progress-test";
+    const tmp_dir = "/tmp/zvr-vk-export-progress-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -5298,8 +5298,8 @@ test "GUI export asks before a video no ffmpeg can encode: PNG sequence, ［や�
     try env.init(io, gpa, steps);
     defer env.deinit();
     const missing = [_]ffmpeg_locator.Candidate{
-        .{ .path = "/nonexistent/p3-012/ffmpeg", .source = .bundled },
-        .{ .path = "/nonexistent/p3-012/bin/ffmpeg", .source = .path },
+        .{ .path = "/nonexistent/zvr-012/ffmpeg", .source = .bundled },
+        .{ .path = "/nonexistent/zvr-012/bin/ffmpeg", .source = .path },
     };
     var host: StudioHost = .{ .ffmpeg_candidates = &missing };
     defer host.dropUndo(gpa);
@@ -5320,7 +5320,7 @@ test "GUI export asks before a video no ffmpeg can encode: PNG sequence, ［や�
     const prompt = env.overlay.export_fallback.?;
     try std.testing.expectEqual(video_exporter.FallbackReason.ffmpeg_not_found, prompt.reason);
     try std.testing.expectEqual(@as(u8, 2), prompt.tried_count);
-    try std.testing.expectEqualStrings("/nonexistent/p3-012/bin/ffmpeg", prompt.tried[1].path);
+    try std.testing.expectEqualStrings("/nonexistent/zvr-012/bin/ffmpeg", prompt.tried[1].path);
     try std.testing.expectEqual(settings_before.video_codec, prompt.codec);
     try test012Absent(io, out, "clip.mp4");
     try test012Absent(io, out, "clip_frames");
@@ -6060,7 +6060,7 @@ test "UI scale of the GUI does not change exported PNG pixels (SC-008-6, FR-011)
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-vk-export-ui-scale-test";
+    const tmp_dir = "/tmp/zvr-vk-export-ui-scale-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -6484,7 +6484,7 @@ test "UI segments: each draw keeps to its clip, and a null clip draws over the w
 
 /// `std.hash.Wyhash.hash(0, bytes)` of the PNG with the grid floor and the
 /// bounding box on (011 T044, SC-011-10, FR-014), the value the GUI export,
-/// `p3 export`, and `p3_export_media` must all write: the conditions of
+/// `zvr export`, and `zvr_export_media` must all write: the conditions of
 /// `sc011_3_gui_png_isometric_hud_off` (one 1-step cube layer of
 /// `testWriteGuiCubeStep(0)`, 64 x 64, `applyPreset(.isometric)` on the cube's
 /// box, every HUD element off, dark theme, default background, llvmpipe) with
@@ -6752,9 +6752,9 @@ test "Ctrl+B closes both panels when either is open and opens both when both are
     for (cases) |c_| try std.testing.expectEqual(c_.want, studioSidePanelsToggled(.{ .left_open = c_.left, .right_open = c_.right }));
 }
 
-test "the window title stays P3 3D Studio (011 T064, FR-019)" {
+test "the window title is ZiVRA (011 T064, FR-019; 014 FR-001)" {
     const opts: StudioWindowOptions = .{};
-    try std.testing.expectEqualStrings("P3 3D Studio", std.mem.span(opts.title));
+    try std.testing.expectEqualStrings("ZiVRA", std.mem.span(opts.title));
 }
 
 test "studioSceneRect: each open panel narrows the scene (011 T065, FR-001; 013 FR-024)" {
@@ -7409,7 +7409,7 @@ test "013 T013: 「自動・面・線・点」 of the second layer changes only 
     try std.testing.expectEqual(@as(u32, 0), env.ctx.validationErrorCount());
 }
 
-test "013 T013: `p3 view --repr wireframe` sets the first layer to wireframe, the global default stays .auto, and a later layer starts in .auto (FR-009, research.md 1.3)" {
+test "013 T013: `zvr view --repr wireframe` sets the first layer to wireframe, the global default stays .auto, and a later layer starts in .auto (FR-009, research.md 1.3)" {
     const RepresentationMode = layer_manager.RepresentationMode;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -7427,7 +7427,7 @@ test "013 T013: `p3 view --repr wireframe` sets the first layer to wireframe, th
     var env: GuiExportTestEnv = undefined;
     try env.init(io, gpa, &[_][]const u8{a});
     defer env.deinit();
-    // `p3 view` presets the context's display (`commands.zig`, `setDisplayConfig`).
+    // `zvr view` presets the context's display (`commands.zig`, `setDisplayConfig`).
     env.ctx.display.representation = .wireframe;
     applyStudioStartupRepresentation(&env.ctx, &env.loader);
 
@@ -8842,7 +8842,7 @@ test "video_exporter headless snapshot and animation export on llvmpipe with val
     defer gpa.free(seq_dir);
     try std.testing.expectEqualStrings("/tmp/demo/video_frames", seq_dir);
 
-    const tmp_dir = "/tmp/p3-vk-video-exporter-test";
+    const tmp_dir = "/tmp/zvr-vk-video-exporter-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -9091,7 +9091,7 @@ test "VkContext GUI event-to-redraw pixel-diff integration tests" {
     const height: u32 = 720;
 
     const screenshot_dir: ?[]const u8 = if (builtin.link_libc) blk: {
-        const raw = std.c.getenv("P3_UI_SCREENSHOT_DIR");
+        const raw = std.c.getenv("ZVR_UI_SCREENSHOT_DIR");
         break :blk if (raw) |ptr| std.mem.span(ptr) else null;
     } else null;
 
@@ -9335,7 +9335,7 @@ test "VkContext GUI event-to-redraw pixel-diff integration tests" {
 
     try overlay.finishExportCompleted("C:\\Users\\kitamura\\Downloads\\rbc_overlay.mp4");
     // Which ffmpeg wrote it (`EXP-015`).
-    try overlay.setExportResultFfmpeg(.{ .path = "C:\\Program Files\\p3\\ffmpeg.exe", .source = .bundled });
+    try overlay.setExportResultFfmpeg(.{ .path = "C:\\Program Files\\ZiVRA\\ffmpeg.exe", .source = .bundled });
     try ctx.uploadUiOverlay(overlay.atlasPtr(), try overlay.buildVertices(ui_state));
     const frame_export_done = try ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = cam });
     defer gpa.free(frame_export_done);
@@ -9484,7 +9484,7 @@ test "005 multi-simulation comparison: side-by-side, unified color scale, transl
     const height: u32 = 720;
 
     const screenshot_dir: ?[]const u8 = if (builtin.link_libc) blk: {
-        const raw = std.c.getenv("P3_UI_SCREENSHOT_DIR");
+        const raw = std.c.getenv("ZVR_UI_SCREENSHOT_DIR");
         break :blk if (raw) |ptr| std.mem.span(ptr) else null;
     } else null;
 

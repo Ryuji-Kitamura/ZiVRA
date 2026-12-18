@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the bundled LGPL ffmpeg for one target (PLAT-006).
 #
-# Usage (inside the p3-ffmpeg-build image, repository mounted at /work):
+# Usage (inside the zvr-ffmpeg-build image, repository mounted at /work):
 #   tools/ffmpeg/build.sh <x86_64-linux|aarch64-linux|x86_64-windows|aarch64-macos|x86_64-macos>
 #
 # Output:
@@ -17,7 +17,7 @@ target="${1:?usage: build.sh <target>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "${here}/../.." && pwd)"
 dist="${repo}/dist/ffmpeg"
-work="${FFMPEG_BUILD_DIR:-/tmp/p3-ffmpeg-build}/${target}"
+work="${FFMPEG_BUILD_DIR:-/tmp/zvr-ffmpeg-build}/${target}"
 static_ldflag="-static"
 
 # --- Required tools (PLAT-008) -------------------------------------------------
@@ -71,7 +71,7 @@ if [[ -n "${missing_lines}" ]]; then
     echo "error: 足りない道具があります（ターゲット: ${target}）"
     printf '%s' "${missing_lines}"
     [[ -z "${install_pkgs}" ]] || echo "入れ方の例: sudo apt-get install -y ${install_pkgs}"
-    echo "または、tools/ffmpeg/Dockerfile のイメージ（p3-ffmpeg-build）の中で実行してください。"
+    echo "または、tools/ffmpeg/Dockerfile のイメージ（zvr-ffmpeg-build）の中で実行してください。"
   } >&2
   exit 3
 fi
@@ -225,8 +225,8 @@ cmake -S "${src}/svtav1" -B "${work}/build-svt" "${cmake_common[@]}" \
 cmake --build "${work}/build-svt" -j"${jobs}"
 cmake --install "${work}/build-svt"
 
-# --- ffmpeg (LGPL, only what p3 uses) ----------------------------------------
-# p3 pipes `-f rawvideo -pix_fmt rgba -i -` and may add `-vf pad=...`; the
+# --- ffmpeg (LGPL, only what zvr uses) ----------------------------------------
+# zvr pipes `-f rawvideo -pix_fmt rgba -i -` and may add `-vf pad=...`; the
 # rgba -> yuv420p conversion inserts scale/format automatically.
 ff_args=(
   "--prefix=${prefix}"

@@ -53,17 +53,17 @@ const DisplayCliOptions = cli_flags.DisplayCliOptions;
 const FlagParse = cli_flags.FlagParse;
 
 /// Process environment from `main` (`std.process.Init.environ_map`); `null` in
-/// tests, so `P3_FFMPEG` and `PATH` are not read there.
+/// tests, so `ZVR_FFMPEG` and `PATH` are not read there.
 var process_environ: ?*const std.process.Environ.Map = null;
 
-/// Called once by `main` before `run`, so `P3_FFMPEG` / `PATH` can be read (`EXP-014`).
+/// Called once by `main` before `run`, so `ZVR_FFMPEG` / `PATH` can be read (`EXP-014`).
 pub fn setProcessEnviron(env: *const std.process.Environ.Map) void {
     process_environ = env;
 }
 
 const parseFfmpegFlag = cli_flags.parseFfmpegFlag;
 
-/// ffmpeg candidates for `--ffmpeg` (or null), `P3_FFMPEG`, the executable's
+/// ffmpeg candidates for `--ffmpeg` (or null), `ZVR_FFMPEG`, the executable's
 /// folder, and `PATH` (`ffmpeg_locator.resolve`).
 fn resolveFfmpegCandidates(arena: std.mem.Allocator, io: std.Io, option: ?[]const u8) ![]const ffmpeg_locator.Candidate {
     return ffmpeg_locator.resolve(arena, io, ffmpeg_locator.inputsFromProcess(arena, io, option, process_environ));
@@ -160,7 +160,7 @@ pub const Subcommand = enum { inspect, slice, convert, view, @"export", mcp };
 
 /// Startup routing decision made by `classifyLaunch` (FR-003).
 pub const LaunchKind = union(enum) {
-    /// No arguments (e.g. double-clicking `p3.exe`): Studio GUI in the welcome state.
+    /// No arguments (e.g. double-clicking `zvr.exe`): Studio GUI in the welcome state.
     gui_welcome,
     /// `--help` / `-h` / `help`: print usage and exit 0.
     help,
@@ -190,7 +190,7 @@ pub fn classifyLaunch(args: []const []const u8) LaunchKind {
     if (std.mem.eql(u8, cmd, "view")) return .{ .subcommand = .view };
     if (std.mem.eql(u8, cmd, "export")) return .{ .subcommand = .@"export" };
     if (std.mem.eql(u8, cmd, "mcp")) return .{ .subcommand = .mcp };
-    // GUI launch with an ffmpeg choice: `p3 --ffmpeg <path> [<path>...]` (`EXP-014`).
+    // GUI launch with an ffmpeg choice: `zvr --ffmpeg <path> [<path>...]` (`EXP-014`).
     if (std.mem.eql(u8, cmd, "--ffmpeg")) return .{ .direct_view = args[1..] };
 
     if (std.mem.startsWith(u8, cmd, "-")) return .{ .unknown_flag = cmd };
@@ -222,7 +222,7 @@ fn pathExists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
-/// `p3 <word>` where `<word>` does not exist and has neither a path separator nor a
+/// `zvr <word>` where `<word>` does not exist and has neither a path separator nor a
 /// supported extension: reported as an unknown subcommand (exit 2) instead of
 /// opening the GUI (D2, `contracts/cli-and-mcp.md` §1.1).
 fn isUnknownBareWord(io: std.Io, word: []const u8) bool {
@@ -362,7 +362,7 @@ const win_console = struct {
 
 /// Executes CLI subcommands based on `args` (`args[0]` is executable name).
 /// No arguments open the Studio GUI welcome screen; positional paths without a
-/// subcommand open them directly in the Studio GUI (same as `p3 view <path>...`).
+/// subcommand open them directly in the Studio GUI (same as `zvr view <path>...`).
 /// On Windows, CLI launches first attach to the parent console (FR-005).
 pub fn run(
     io: std.Io,
@@ -417,7 +417,7 @@ fn runLaunch(
             return 0;
         },
         .version => {
-            try stdout.print("p3 0.1.0\n", .{});
+            try stdout.print("zvr 0.1.0\n", .{});
             try stdout.flush();
             return 0;
         },
@@ -1053,7 +1053,7 @@ fn onWindowSliceDelta(user_ctx: ?*anyopaque, delta: f32) void {
     });
 }
 
-/// `p3` / `p3 view` with nothing to open and no display (D2): usage on `stdout`, exit 0.
+/// `zvr` / `zvr view` with nothing to open and no display (D2): usage on `stdout`, exit 0.
 fn welcomeWithoutDisplay(stdout: *std.Io.Writer) !u8 {
     try printUsage(stdout);
     try stdout.flush();
@@ -1330,7 +1330,7 @@ fn runView(
     }
     // The offscreen renderer below draws raw slots without `LayerManager`.
     if (cmp.hasSettings()) {
-        try stderr.writeAll("warning: comparison flags (--layout, --color-scale, --compare-hud, --layer-*, --auto-space-x) are not applied to view --headless; use p3 export\n");
+        try stderr.writeAll("warning: comparison flags (--layout, --color-scale, --compare-hud, --layer-*, --auto-space-x) are not applied to view --headless; use zvr export\n");
         try stderr.flush();
     }
     const input_path = paths.items[0];
@@ -2118,11 +2118,11 @@ fn runMcp(
 }
 
 test "classifyLaunch: --ffmpeg first starts the GUI with the rest (EXP-014)" {
-    const k = classifyLaunch(&.{ "p3", "--ffmpeg", "/opt/ff/ffmpeg", "model.vtu" });
+    const k = classifyLaunch(&.{ "zvr", "--ffmpeg", "/opt/ff/ffmpeg", "model.vtu" });
     try std.testing.expectEqual(@as(usize, 3), k.direct_view.len);
     try std.testing.expectEqualStrings("--ffmpeg", k.direct_view[0]);
-    try std.testing.expect(!launchWantsConsole(k, &.{ "p3", "--ffmpeg", "/opt/ff/ffmpeg", "model.vtu" }));
-    try std.testing.expect(classifyLaunch(&.{ "p3", "--frobnicate" }) == .unknown_flag);
+    try std.testing.expect(!launchWantsConsole(k, &.{ "zvr", "--ffmpeg", "/opt/ff/ffmpeg", "model.vtu" }));
+    try std.testing.expect(classifyLaunch(&.{ "zvr", "--frobnicate" }) == .unknown_flag);
 }
 
 test "cli inspect slice convert and headless view e2e" {
@@ -2190,7 +2190,7 @@ test "cli inspect slice convert and headless view e2e" {
 
     // 1. inspect --json on CSV
     {
-        const argv = [_][]const u8{ "p3", "inspect", csv_path, "--json" };
+        const argv = [_][]const u8{ "zvr", "inspect", csv_path, "--json" };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "\"vertices\":4") != null);
@@ -2200,7 +2200,7 @@ test "cli inspect slice convert and headless view e2e" {
 
     // 2. slice on VTK tetrahedron
     {
-        const argv = [_][]const u8{ "p3", "slice", vtk_path, "--axis", "z", "--pos", "0.5", "--out", out_slice_vtk };
+        const argv = [_][]const u8{ "zvr", "slice", vtk_path, "--axis", "z", "--pos", "0.5", "--out", out_slice_vtk };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "intersection_points:   3") != null);
@@ -2210,12 +2210,12 @@ test "cli inspect slice convert and headless view e2e" {
 
     // 3. convert VTK -> CSV and inspect converted CSV
     {
-        const argv = [_][]const u8{ "p3", "convert", vtk_path, out_csv };
+        const argv = [_][]const u8{ "zvr", "convert", vtk_path, out_csv };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
         out_aw.clearRetainingCapacity();
 
-        const argv2 = [_][]const u8{ "p3", "inspect", out_csv };
+        const argv2 = [_][]const u8{ "zvr", "inspect", out_csv };
         const rc2 = try run(io, gpa, &argv2, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc2);
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "vertices:     4") != null);
@@ -2226,7 +2226,7 @@ test "cli inspect slice convert and headless view e2e" {
     // 4. view --headless with JobQueue + Vulkan 1.4 llvmpipe
     {
         const argv = [_][]const u8{
-            "p3",
+            "zvr",
             "view",
             vtk_path,
             "--headless",
@@ -2250,7 +2250,7 @@ test "cli inspect slice convert and headless view e2e" {
 
     // 5. Missing file exits safely with status 1
     {
-        const argv = [_][]const u8{ "p3", "inspect", "/tmp/does_not_exist_p3_999.vtk" };
+        const argv = [_][]const u8{ "zvr", "inspect", "/tmp/does_not_exist_zvr_999.vtk" };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 1), rc);
         try std.testing.expect(std.mem.indexOf(u8, err_aw.written(), "error:") != null);
@@ -2420,7 +2420,7 @@ test "cli zip inspect, export png/sequence e2e" {
 
     // 1. inspect --all-steps --json on ZIP (verifies natural sort step_1 < step_2 < step_10)
     {
-        const argv = [_][]const u8{ "p3", "inspect", zip_path, "--all-steps", "--json" };
+        const argv = [_][]const u8{ "zvr", "inspect", zip_path, "--all-steps", "--json" };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const s = out_aw.written();
@@ -2435,7 +2435,7 @@ test "cli zip inspect, export png/sequence e2e" {
 
     // 2. slice step 1 of ZIP
     {
-        const argv = [_][]const u8{ "p3", "slice", zip_path, "--step", "1", "--axis", "z", "--pos", "0.5", "-o", sliced_vtk };
+        const argv = [_][]const u8{ "zvr", "slice", zip_path, "--step", "1", "--axis", "z", "--pos", "0.5", "-o", sliced_vtk };
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "intersection_points:   3") != null);
@@ -2446,7 +2446,7 @@ test "cli zip inspect, export png/sequence e2e" {
     // 3. export snapshot PNG with HUD
     {
         const argv = [_][]const u8{
-            "p3",
+            "zvr",
             "export",
             zip_path,
             "-o",
@@ -2476,7 +2476,7 @@ test "cli zip inspect, export png/sequence e2e" {
     // 4. export timeseries video (MP4, or png_sequence with `--ffmpeg-fallback png-seq`)
     {
         const argv = [_][]const u8{
-            "p3",
+            "zvr",
             "export",
             zip_path,
             "-o",
@@ -2628,7 +2628,7 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
 
     // 1. inspect --json on .vtp reports the XML kind, scalar fields, and topology.
     {
-        const argv = [_][]const u8{ "p3", "inspect", vtp_path, "--json" };
+        const argv = [_][]const u8{ "zvr", "inspect", vtp_path, "--json" };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         const s = out_aw.written();
         try std.testing.expect(std.mem.indexOf(u8, s, "\"dataset_format\":\"vtp_xml\"") != null);
@@ -2645,7 +2645,7 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
 
     // 2. inspect --time-var TimeValue on a Legacy file with CELL_DATA.
     {
-        const argv = [_][]const u8{ "p3", "inspect", vtk_path, "--time-var", "TimeValue", "--json" };
+        const argv = [_][]const u8{ "zvr", "inspect", vtk_path, "--time-var", "TimeValue", "--json" };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         const s = out_aw.written();
         try std.testing.expect(std.mem.indexOf(u8, s, "\"dataset_format\":\"vtk_unstructured_grid\"") != null);
@@ -2658,7 +2658,7 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
 
     // 3. Plain-text inspect keeps the existing lines and adds the new ones.
     {
-        const argv = [_][]const u8{ "p3", "inspect", vtk_path };
+        const argv = [_][]const u8{ "zvr", "inspect", vtk_path };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         const s = out_aw.written();
         try std.testing.expect(std.mem.indexOf(u8, s, "vertices:     4") != null);
@@ -2670,7 +2670,7 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
 
     // 4. slice --scalar cell:pressure writes the projected cell value.
     {
-        const argv = [_][]const u8{ "p3", "slice", vtk_path, "--axis", "z", "--pos", "0.5", "--scalar", "cell:pressure", "-o", sliced_csv };
+        const argv = [_][]const u8{ "zvr", "slice", vtk_path, "--axis", "z", "--pos", "0.5", "--scalar", "cell:pressure", "-o", sliced_csv };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "scalar_range:          [7.500000, 7.500000]") != null);
         out_aw.clearRetainingCapacity();
@@ -2680,35 +2680,35 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
     // 5. Invalid values exit with status 2 before any file, Vulkan, or ffmpeg work.
     {
         const bad_argvs = [_][]const []const u8{
-            &.{ "p3", "inspect", vtk_path, "--time-var", "no_such_axis" },
-            &.{ "p3", "inspect", vtk_path, "--time-var" },
-            &.{ "p3", "slice", vtk_path, "--scalar", "no_such_field" },
-            &.{ "p3", "view", vtk_path, "--headless", "--point-size", "0" },
-            &.{ "p3", "view", vtk_path, "--headless", "--point-size", "40" },
-            &.{ "p3", "view", vtk_path, "--headless", "--point-size", "nan" },
-            &.{ "p3", "view", vtk_path, "--headless", "--line-width", "9" },
-            &.{ "p3", "view", vtk_path, "--headless", "--bg", "#12345" },
-            &.{ "p3", "view", vtk_path, "--headless", "--bg", "navy" },
-            &.{ "p3", "view", vtk_path, "--headless", "--repr", "mesh" },
-            &.{ "p3", "view", vtk_path, "--headless", "--theme", "blue" },
-            &.{ "p3", "view", vtk_path, "--headless", "--repr" },
-            &.{ "p3", "view", vtk_path, "--headless", "--software", "--scalar", "no_such_field" },
-            &.{ "p3", "view", vtk_path, "--headless", "--software", "--time-var", "no_such_axis" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--format", "tiff" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--jpg-quality", "0" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--jpg-quality", "101" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--png-level", "max" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--svg-mode", "raster" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--svg-max-primitives", "0" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--codec", "mpeg2" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--crf", "64" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--encoder-preset", "ultra" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--loop", "-1" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--codec", "h264" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--ffmpeg" },
-            &.{ "p3", "mcp", "--ffmpeg" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--scalar", "no_such_field" },
-            &.{ "p3", "export", vtk_path, "-o", out_png, "--time-var", "no_such_axis" },
+            &.{ "zvr", "inspect", vtk_path, "--time-var", "no_such_axis" },
+            &.{ "zvr", "inspect", vtk_path, "--time-var" },
+            &.{ "zvr", "slice", vtk_path, "--scalar", "no_such_field" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--point-size", "0" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--point-size", "40" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--point-size", "nan" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--line-width", "9" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--bg", "#12345" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--bg", "navy" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--repr", "mesh" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--theme", "blue" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--repr" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--software", "--scalar", "no_such_field" },
+            &.{ "zvr", "view", vtk_path, "--headless", "--software", "--time-var", "no_such_axis" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--format", "tiff" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--jpg-quality", "0" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--jpg-quality", "101" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--png-level", "max" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--svg-mode", "raster" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--svg-max-primitives", "0" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--codec", "mpeg2" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--crf", "64" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--encoder-preset", "ultra" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--loop", "-1" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--codec", "h264" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--ffmpeg" },
+            &.{ "zvr", "mcp", "--ffmpeg" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--scalar", "no_such_field" },
+            &.{ "zvr", "export", vtk_path, "-o", out_png, "--time-var", "no_such_axis" },
         };
         for (bad_argvs) |argv| {
             const rc = try run(io, gpa, argv, &out_aw.writer, &err_aw.writer);
@@ -2723,10 +2723,10 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
     {
         const cases = [_]struct { argv: []const []const u8, err_name: []const u8 }{
             // H.264 stops at CRF 51 (the MP4 default is AV1 since 007, which accepts 60).
-            .{ .argv = &.{ "p3", "export", vtk_path, "-o", out_mp4, "--mode", "turntable", "--codec", "h264", "--crf", "60" }, .err_name = "InvalidCrf" },
-            .{ .argv = &.{ "p3", "export", vtk_path, "-o", out_mp4, "--mode", "turntable", "--format", "webm", "--codec", "h265" }, .err_name = "UnsupportedCodecForContainer" },
+            .{ .argv = &.{ "zvr", "export", vtk_path, "-o", out_mp4, "--mode", "turntable", "--codec", "h264", "--crf", "60" }, .err_name = "InvalidCrf" },
+            .{ .argv = &.{ "zvr", "export", vtk_path, "-o", out_mp4, "--mode", "turntable", "--format", "webm", "--codec", "h265" }, .err_name = "UnsupportedCodecForContainer" },
             // Without `--mode` a GIF is a moving export (009 FR-012); `snapshot` still mismatches.
-            .{ .argv = &.{ "p3", "export", vtk_path, "-o", out_gif, "--mode", "snapshot" }, .err_name = "FormatModeMismatch" },
+            .{ .argv = &.{ "zvr", "export", vtk_path, "-o", out_gif, "--mode", "snapshot" }, .err_name = "FormatModeMismatch" },
         };
         for (cases) |case| {
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, case.argv, &out_aw.writer, &err_aw.writer));
@@ -2762,7 +2762,7 @@ test "cli 003 export jpg with display options and headless view with representat
     // 1. JPG snapshot with wireframe on a white background.
     {
         const argv = [_][]const u8{
-            "p3",           "export",    vtk_path,  "-o",       out_jpg,
+            "zvr",           "export",    vtk_path,  "-o",       out_jpg,
             "--jpg-quality", "80",       "--repr",  "wireframe", "--bg",
             "white",        "--theme",   "light",   "--line-width", "2",
             "--width",      "160",       "--height", "120",     "--software",
@@ -2785,7 +2785,7 @@ test "cli 003 export jpg with display options and headless view with representat
     // 2. Headless view with points, an explicit point size, a cell scalar, and TimeValue.
     {
         const argv = [_][]const u8{
-            "p3",       "view",         vtk_path,  "--headless", "--software",
+            "zvr",       "view",         vtk_path,  "--headless", "--software",
             "--frames", "2",            "--repr",  "points",     "--point-size",
             "6",        "--scalar",     "cell:pressure", "--time-var", "TimeValue",
         };
@@ -2801,24 +2801,24 @@ test "cli 003 export jpg with display options and headless view with representat
 
 test "classifyLaunch routes no-args, help, subcommands and bare paths (FR-003)" {
     try std.testing.expect(classifyLaunch(&.{}) == .gui_welcome);
-    try std.testing.expect(classifyLaunch(&.{"p3.exe"}) == .gui_welcome);
+    try std.testing.expect(classifyLaunch(&.{"zvr.exe"}) == .gui_welcome);
 
     for ([_][]const u8{ "--help", "-h", "help" }) |flag| {
-        try std.testing.expect(classifyLaunch(&.{ "p3", flag }) == .help);
+        try std.testing.expect(classifyLaunch(&.{ "zvr", flag }) == .help);
     }
-    try std.testing.expect(classifyLaunch(&.{ "p3", "--version" }) == .version);
-    try std.testing.expect(classifyLaunch(&.{ "p3", "-V" }) == .version);
+    try std.testing.expect(classifyLaunch(&.{ "zvr", "--version" }) == .version);
+    try std.testing.expect(classifyLaunch(&.{ "zvr", "-V" }) == .version);
 
-    switch (classifyLaunch(&.{ "p3", "inspect", "x" })) {
+    switch (classifyLaunch(&.{ "zvr", "inspect", "x" })) {
         .subcommand => |sub| try std.testing.expectEqual(Subcommand.inspect, sub),
         else => return error.TestUnexpectedResult,
     }
-    switch (classifyLaunch(&.{ "p3", "export", "x", "-o", "y.png" })) {
+    switch (classifyLaunch(&.{ "zvr", "export", "x", "-o", "y.png" })) {
         .subcommand => |sub| try std.testing.expectEqual(Subcommand.@"export", sub),
         else => return error.TestUnexpectedResult,
     }
 
-    switch (classifyLaunch(&.{ "p3", "a.vtk", "b.vtk" })) {
+    switch (classifyLaunch(&.{ "zvr", "a.vtk", "b.vtk" })) {
         .direct_view => |rest| {
             try std.testing.expectEqual(@as(usize, 2), rest.len);
             try std.testing.expectEqualStrings("a.vtk", rest[0]);
@@ -2826,7 +2826,7 @@ test "classifyLaunch routes no-args, help, subcommands and bare paths (FR-003)" 
         },
         else => return error.TestUnexpectedResult,
     }
-    switch (classifyLaunch(&.{ "p3", "C:\\data\\run" })) {
+    switch (classifyLaunch(&.{ "zvr", "C:\\data\\run" })) {
         .direct_view => |rest| {
             try std.testing.expectEqual(@as(usize, 1), rest.len);
             try std.testing.expectEqualStrings("C:\\data\\run", rest[0]);
@@ -2834,7 +2834,7 @@ test "classifyLaunch routes no-args, help, subcommands and bare paths (FR-003)" 
         else => return error.TestUnexpectedResult,
     }
 
-    switch (classifyLaunch(&.{ "p3", "--bogus" })) {
+    switch (classifyLaunch(&.{ "zvr", "--bogus" })) {
         .unknown_flag => |flag| try std.testing.expectEqualStrings("--bogus", flag),
         else => return error.TestUnexpectedResult,
     }
@@ -3011,16 +3011,16 @@ test "D2 exit codes: unknown bare word exits 2, invalid comparison flags exit 2 
     try std.testing.expect(!isBareWordCandidate("RUN.TAR.GZ"));
     try std.testing.expect(!isBareWordCandidate("results/run1"));
     try std.testing.expect(!isBareWordCandidate("C:\\data\\run"));
-    try std.testing.expect(isUnknownBareWord(io, "inspct_p3_no_such_word"));
+    try std.testing.expect(isUnknownBareWord(io, "inspct_zvr_no_such_word"));
 
     // Every case returns before Vulkan or a window is created.
     const Case = struct { argv: []const []const u8, code: u8, stderr_has: []const u8 };
     const cases = [_]Case{
-        .{ .argv = &.{ "p3", "inspct_p3_no_such_word", "x.vtk" }, .code = 2, .stderr_has = "unknown subcommand: inspct_p3_no_such_word" },
-        .{ .argv = &.{ "p3", "view", "--layout", "grid" }, .code = 2, .stderr_has = "invalid --layout" },
-        .{ .argv = &.{ "p3", "view", "--layer-opacity", "0:0.5" }, .code = 2, .stderr_has = "layer index 0 is out of range" },
-        .{ .argv = &.{ "p3", "export", "missing_p3.vtk", "-o", "o.png", "--color-scale", "x" }, .code = 2, .stderr_has = "invalid --color-scale" },
-        .{ .argv = &.{ "p3", "export", "missing_p3.vtk", "--layer", "b.vtk", "-o", "o.png", "--layer-tint", "2:#000000" }, .code = 2, .stderr_has = "layer index 2 is out of range" },
+        .{ .argv = &.{ "zvr", "inspct_zvr_no_such_word", "x.vtk" }, .code = 2, .stderr_has = "unknown subcommand: inspct_zvr_no_such_word" },
+        .{ .argv = &.{ "zvr", "view", "--layout", "grid" }, .code = 2, .stderr_has = "invalid --layout" },
+        .{ .argv = &.{ "zvr", "view", "--layer-opacity", "0:0.5" }, .code = 2, .stderr_has = "layer index 0 is out of range" },
+        .{ .argv = &.{ "zvr", "export", "missing_zvr.vtk", "-o", "o.png", "--color-scale", "x" }, .code = 2, .stderr_has = "invalid --color-scale" },
+        .{ .argv = &.{ "zvr", "export", "missing_zvr.vtk", "--layer", "b.vtk", "-o", "o.png", "--layer-tint", "2:#000000" }, .code = 2, .stderr_has = "layer index 2 is out of range" },
     };
     for (cases) |case| {
         out_aw.clearRetainingCapacity();
@@ -3030,7 +3030,7 @@ test "D2 exit codes: unknown bare word exits 2, invalid comparison flags exit 2 
         try std.testing.expect(std.mem.indexOf(u8, err_aw.written(), case.stderr_has) != null);
     }
 
-    // Headless `p3` (the DisplayUnavailable branch of `runView`) prints usage and exits 0.
+    // Headless `zvr` (the DisplayUnavailable branch of `runView`) prints usage and exits 0.
     out_aw.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try welcomeWithoutDisplay(&out_aw.writer));
     try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "Usage:") != null);
@@ -3040,19 +3040,19 @@ test "D2 exit codes: unknown bare word exits 2, invalid comparison flags exit 2 
 test "launchWantsConsole attaches only CLI launches (FR-005)" {
     const Case = struct { argv: []const []const u8, want: bool };
     const cases = [_]Case{
-        .{ .argv = &.{"p3"}, .want = false },
-        .{ .argv = &.{ "p3", "a.vtk" }, .want = false },
-        .{ .argv = &.{ "p3", "C:\\data\\run" }, .want = false },
-        .{ .argv = &.{ "p3", "view", "a.vtk" }, .want = false },
-        .{ .argv = &.{ "p3", "view", "a.vtk", "--headless" }, .want = true },
-        .{ .argv = &.{ "p3", "a.vtk", "--headless" }, .want = true },
-        .{ .argv = &.{ "p3", "inspct" }, .want = true },
-        .{ .argv = &.{ "p3", "--help" }, .want = true },
-        .{ .argv = &.{ "p3", "--version" }, .want = true },
-        .{ .argv = &.{ "p3", "--bogus" }, .want = true },
-        .{ .argv = &.{ "p3", "inspect", "a.vtk" }, .want = true },
-        .{ .argv = &.{ "p3", "export", "a.vtk", "-o", "a.png" }, .want = true },
-        .{ .argv = &.{ "p3", "mcp" }, .want = true },
+        .{ .argv = &.{"zvr"}, .want = false },
+        .{ .argv = &.{ "zvr", "a.vtk" }, .want = false },
+        .{ .argv = &.{ "zvr", "C:\\data\\run" }, .want = false },
+        .{ .argv = &.{ "zvr", "view", "a.vtk" }, .want = false },
+        .{ .argv = &.{ "zvr", "view", "a.vtk", "--headless" }, .want = true },
+        .{ .argv = &.{ "zvr", "a.vtk", "--headless" }, .want = true },
+        .{ .argv = &.{ "zvr", "inspct" }, .want = true },
+        .{ .argv = &.{ "zvr", "--help" }, .want = true },
+        .{ .argv = &.{ "zvr", "--version" }, .want = true },
+        .{ .argv = &.{ "zvr", "--bogus" }, .want = true },
+        .{ .argv = &.{ "zvr", "inspect", "a.vtk" }, .want = true },
+        .{ .argv = &.{ "zvr", "export", "a.vtk", "-o", "a.png" }, .want = true },
+        .{ .argv = &.{ "zvr", "mcp" }, .want = true },
     };
     for (cases) |case| {
         try std.testing.expectEqual(case.want, launchWantsConsole(classifyLaunch(case.argv), case.argv));
@@ -3155,7 +3155,7 @@ test "cli slice and convert write .vtu output that vtu_xml parses back" {
 
     // 1. slice -o x.vtu: three intersection points with the active point scalar.
     {
-        const argv = [_][]const u8{ "p3", "slice", vtk_path, "--axis", "z", "--pos", "0.5", "-o", sliced_vtu };
+        const argv = [_][]const u8{ "zvr", "slice", vtk_path, "--axis", "z", "--pos", "0.5", "-o", sliced_vtu };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "intersection_points:   3") != null);
         const data = try tmp.dir.readFileAlloc(io, "sliced.vtu", gpa, .limited(1024 * 1024));
@@ -3170,7 +3170,7 @@ test "cli slice and convert write .vtu output that vtu_xml parses back" {
 
     // 2. convert x.vtk -o x.vtu keeps the tetra and its point scalar.
     {
-        const argv = [_][]const u8{ "p3", "convert", vtk_path, "-o", converted_vtu };
+        const argv = [_][]const u8{ "zvr", "convert", vtk_path, "-o", converted_vtu };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         const data = try tmp.dir.readFileAlloc(io, "converted.vtu", gpa, .limited(1024 * 1024));
         defer gpa.free(data);
@@ -3187,10 +3187,10 @@ test "cli slice and convert write .vtu output that vtu_xml parses back" {
 
     // 3. convert x.vtp x.vtu (positional output) and inspect the result through the CLI.
     {
-        const argv = [_][]const u8{ "p3", "convert", vtp_path, poly_vtu };
+        const argv = [_][]const u8{ "zvr", "convert", vtp_path, poly_vtu };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         out_aw.clearRetainingCapacity();
-        const argv2 = [_][]const u8{ "p3", "inspect", poly_vtu, "--json" };
+        const argv2 = [_][]const u8{ "zvr", "inspect", poly_vtu, "--json" };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv2, &out_aw.writer, &err_aw.writer));
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "\"vertices\":4") != null);
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "\"dataset_format\":\"vtu_xml\"") != null);
@@ -3226,7 +3226,7 @@ test "cli view --fps outside 5..120 exits 2; 5 and 120 are accepted" {
     defer err_aw.deinit();
 
     for ([_][]const u8{ "4.9", "121" }) |v| {
-        const argv = [_][]const u8{ "p3", "view", vtk_path, "--headless", "--software", "--frames", "1", "--fps", v };
+        const argv = [_][]const u8{ "zvr", "view", vtk_path, "--headless", "--software", "--frames", "1", "--fps", v };
         try std.testing.expectEqual(@as(u8, 2), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         const want = try std.fmt.allocPrint(gpa, "error: invalid --fps '{s}' (expected 5..120)", .{v});
         defer gpa.free(want);
@@ -3236,7 +3236,7 @@ test "cli view --fps outside 5..120 exits 2; 5 and 120 are accepted" {
     }
 
     for ([_][]const u8{ "5", "120" }) |v| {
-        const argv = [_][]const u8{ "p3", "view", vtk_path, "--headless", "--software", "--frames", "1", "--fps", v };
+        const argv = [_][]const u8{ "zvr", "view", vtk_path, "--headless", "--software", "--frames", "1", "--fps", v };
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "validation_errors: 0") != null);
         try std.testing.expect(std.mem.indexOf(u8, err_aw.written(), "--fps") == null);
@@ -3343,7 +3343,7 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
     for ([_][]const u8{ "a.png", "a.svg", "a.gif" }, [_][]const u8{ "snapshot", "snapshot", "turntable" }) |name, mode| {
         const out = try std.fmt.allocPrint(gpa, "{s}/new/{s}/deep/{s}", .{ dir_path, name, name });
         defer gpa.free(out);
-        const argv = [_][]const u8{ "p3", "export", vtk_path, "-o", out, "--mode", mode, "--frames", "2" } ++ size;
+        const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out, "--mode", mode, "--frames", "2" } ++ size;
         const rc = try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer);
         if (rc != 0) std.debug.print("{s}: {s}\n", .{ name, err_aw.written() });
         try std.testing.expectEqual(@as(u8, 0), rc);
@@ -3359,7 +3359,7 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
         defer gpa.free(out);
         const folder = try std.fmt.allocPrint(gpa, "{s}/blocker/sub", .{dir_path});
         defer gpa.free(folder);
-        const argv = [_][]const u8{ "p3", "export", vtk_path, "-o", out } ++ size;
+        const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out } ++ size;
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try expectSentenceWithName(err_aw.written(), "error: export failed: 保存先のフォルダがありません: ", folder, &folder_error_names, "）\n");
         out_aw.clearRetainingCapacity();
@@ -3368,7 +3368,7 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
 
     // 3. No space left: `/dev/full` opens and fails every write.
     if (testPathExists(io, "/dev/full")) {
-        const argv = [_][]const u8{ "p3", "export", vtk_path, "--format", "png", "-o", "/dev/full" } ++ size;
+        const argv = [_][]const u8{ "zvr", "export", vtk_path, "--format", "png", "-o", "/dev/full" } ++ size;
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try std.testing.expectEqualStrings("error: export failed: ディスクの空きが足りません: /dev/full（NoSpaceLeft）\n", err_aw.written());
         out_aw.clearRetainingCapacity();
@@ -3382,7 +3382,7 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
         _ = try tmp.dir.createDirPathStatus(io, "ro", .fromMode(0o555));
         const out = try std.fmt.allocPrint(gpa, "{s}/ro/a.png", .{dir_path});
         defer gpa.free(out);
-        const argv = [_][]const u8{ "p3", "export", vtk_path, "-o", out } ++ size;
+        const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out } ++ size;
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try expectSentenceWithName(err_aw.written(), "error: export failed: 保存先に書き込む権限がありません: ", out, &permission_error_names, "）\n");
         out_aw.clearRetainingCapacity();
@@ -3395,7 +3395,7 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
     {
         const out = try std.fmt.allocPrint(gpa, "{s}/never.gif", .{dir_path});
         defer gpa.free(out);
-        const argv = [_][]const u8{ "p3", "export", vtk_path, "-o", out, "--mode", "snapshot" } ++ size;
+        const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out, "--mode", "snapshot" } ++ size;
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try std.testing.expectEqualStrings("error: export failed: FormatModeMismatch\n", err_aw.written());
         out_aw.clearRetainingCapacity();
@@ -3428,7 +3428,7 @@ test "SC-010-6 (CLI, T023): APNG and Animated SVG print the sentence of the writ
     for ([_][]const u8{ "apng", "animated-svg" }, [_][]const u8{ "a.apng", "a.svg" }) |format, name| {
         // No space left: `/dev/full` opens and fails every write.
         if (testPathExists(io, "/dev/full")) {
-            const argv = [_][]const u8{ "p3", "export", vtk_path, "--format", format, "-o", "/dev/full" } ++ common;
+            const argv = [_][]const u8{ "zvr", "export", vtk_path, "--format", format, "-o", "/dev/full" } ++ common;
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
             try std.testing.expectEqualStrings("error: export failed: ディスクの空きが足りません: /dev/full（NoSpaceLeft）\n", err_aw.written());
             out_aw.clearRetainingCapacity();
@@ -3441,7 +3441,7 @@ test "SC-010-6 (CLI, T023): APNG and Animated SVG print the sentence of the writ
         if (can_chmod) {
             const out = try std.fmt.allocPrint(gpa, "{s}/ro/{s}", .{ dir_path, name });
             defer gpa.free(out);
-            const argv = [_][]const u8{ "p3", "export", vtk_path, "--format", format, "-o", out } ++ common;
+            const argv = [_][]const u8{ "zvr", "export", vtk_path, "--format", format, "-o", out } ++ common;
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
             try expectSentenceWithName(err_aw.written(), "error: export failed: 保存先に書き込む権限がありません: ", out, &permission_error_names, "）\n");
             try std.testing.expect(!testPathExists(io, out));
@@ -3457,7 +3457,7 @@ test "SC-010-6 (CLI, T023): APNG and Animated SVG print the sentence of the writ
     {
         const out = try std.fmt.allocPrint(gpa, "{s}/big.apng", .{dir_path});
         defer gpa.free(out);
-        const argv = [_][]const u8{ "p3", "export", vtk_path, "-o", out, "--mode", "turntable", "--frames", "1073741825", "--width", "64", "--height", "64", "--software" };
+        const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out, "--mode", "turntable", "--frames", "1073741825", "--width", "64", "--height", "64", "--software" };
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try std.testing.expectEqualStrings("error: export failed: InvalidFrameCount\n", err_aw.written());
         try std.testing.expect(!testPathExists(io, out));
@@ -3508,7 +3508,7 @@ test "012 FR-028 (CLI, T049): a video into a folder without write permission fai
         defer gpa.free(out);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", vtk_path, "-o", out });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", vtk_path, "-o", out });
         try argv.appendSlice(gpa, &common);
         try argv.appendSlice(gpa, case.extra);
         const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
@@ -3531,7 +3531,7 @@ test "012 FR-028 (CLI, T049): a video into a folder without write permission fai
         defer gpa.free(out);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", vtk_path, "-o", out });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", vtk_path, "-o", out });
         try argv.appendSlice(gpa, &common);
         const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
         if (rc != 0) std.debug.print("ok.mp4: exit {d}: {s}\n", .{ rc, err_aw.written() });
@@ -3576,7 +3576,7 @@ test "SC-009-8 (CLI): --svg-mode vector over the limit warns once on stderr and 
         defer gpa.free(out);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", vtk_path, "-o", out });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", vtk_path, "-o", out });
         try argv.appendSlice(gpa, case.extra);
         try argv.appendSlice(gpa, &size);
         try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
@@ -3632,7 +3632,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
     defer err_aw.deinit();
     // A missing ffmpeg sends a video to `<name>_frames` quickly with
     // `--ffmpeg-fallback png-seq` (012 FR-005a); the flag does nothing for other formats.
-    const common = [_][]const u8{ "--width", "64", "--height", "64", "--software", "--ffmpeg", "p3-no-such-ffmpeg-binary-for-test", "--ffmpeg-fallback", "png-seq" };
+    const common = [_][]const u8{ "--width", "64", "--height", "64", "--software", "--ffmpeg", "zvr-no-such-ffmpeg-binary-for-test", "--ffmpeg-fallback", "png-seq" };
 
     const Case = struct {
         /// Name under the temp folder; a trailing `/` stays.
@@ -3673,7 +3673,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
         defer gpa.free(out);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", case.data, "-o", out });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", case.data, "-o", out });
         try argv.appendSlice(gpa, case.extra);
         try argv.appendSlice(gpa, &common);
         const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
@@ -3719,13 +3719,13 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
         defer gpa.free(out);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", ten, "-o", out });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", ten, "-o", out });
         try argv.appendSlice(gpa, extra);
         try argv.appendSlice(gpa, common[0 .. common.len - 2]);
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
         const want = try std.fmt.allocPrint(gpa,
             \\error: export failed: ffmpeg not found
-            \\tried ffmpeg: option p3-no-such-ffmpeg-binary-for-test
+            \\tried ffmpeg: option zvr-no-such-ffmpeg-binary-for-test
             \\hint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}/nofb_frames) instead
             \\
         , .{d});
@@ -3759,7 +3759,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
             defer gpa.free(out);
             var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(gpa);
-            try argv.appendSlice(gpa, &.{ "p3", "export", ten, "-o", out, "--width", "64", "--height", "64", "--software", "--ffmpeg", case.ffmpeg });
+            try argv.appendSlice(gpa, &.{ "zvr", "export", ten, "-o", out, "--width", "64", "--height", "64", "--software", "--ffmpeg", case.ffmpeg });
             try argv.appendSlice(gpa, case.extra);
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
             const want = try std.fmt.allocPrint(gpa, "error: export failed: {s}\ntried ffmpeg: option {s}\nhint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}/nofb2_frames) instead\n", .{ case.reason, case.ffmpeg, d });
@@ -3792,7 +3792,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
         for ([_][]const u8{ "png_sequence", "maybe", "" }) |value| {
             const out = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ d, name });
             defer gpa.free(out);
-            const argv = [_][]const u8{ "p3", "export", ten, "-o", out, "--software", "--ffmpeg-fallback", value };
+            const argv = [_][]const u8{ "zvr", "export", ten, "-o", out, "--software", "--ffmpeg-fallback", value };
             try std.testing.expectEqual(@as(u8, 2), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
             const want = try std.fmt.allocPrint(gpa, "error: invalid --ffmpeg-fallback '{s}' (expected fail or png-seq)\n", .{value});
             defer gpa.free(want);
@@ -3812,7 +3812,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
             defer gpa.free(out);
             var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(gpa);
-            try argv.appendSlice(gpa, &.{ "p3", "export", ten, "-o", out });
+            try argv.appendSlice(gpa, &.{ "zvr", "export", ten, "-o", out });
             try argv.appendSlice(gpa, extra);
             try argv.appendSlice(gpa, &common);
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
@@ -3856,7 +3856,7 @@ test "SC-010-1 (CLI, T015): --frames has no upper bound; without --frames a time
     defer out_aw.deinit();
     var err_aw: std.Io.Writer.Allocating = .init(gpa);
     defer err_aw.deinit();
-    const common = [_][]const u8{ "--width", "64", "--height", "64", "--software", "--ffmpeg", "p3-no-such-ffmpeg-binary-for-test" };
+    const common = [_][]const u8{ "--width", "64", "--height", "64", "--software", "--ffmpeg", "zvr-no-such-ffmpeg-binary-for-test" };
 
     // Without drawing: `--codec h264` with a GIF fails right after
     // `validateConfig` (before Vulkan), so this sentence means the frame count
@@ -3877,7 +3877,7 @@ test "SC-010-1 (CLI, T015): --frames has no upper bound; without --frames a time
     for (cases) |case| {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", ten, "-o", gif, "--codec", "h264", "--frames", case.frames });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", ten, "-o", gif, "--codec", "h264", "--frames", case.frames });
         try argv.appendSlice(gpa, &common);
         const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
         if (rc != case.rc or !std.mem.eql(u8, case.err, err_aw.written())) {
@@ -3907,7 +3907,7 @@ test "SC-010-1 (CLI, T015): --frames has no upper bound; without --frames a time
         defer gpa.free(out);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "p3", "export", e.data, "-o", out });
+        try argv.appendSlice(gpa, &.{ "zvr", "export", e.data, "-o", out });
         try argv.appendSlice(gpa, e.extra);
         try argv.appendSlice(gpa, &common);
         const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
@@ -3950,7 +3950,7 @@ test "SC-010-1 (CLI, T015): --frames has no upper bound; without --frames a time
 // 1.2 節); `sc011_3NormalizeAlloc` drops exactly that line, so the constants hold
 // before and after the change. The temporary folder, `elapsed_ms`, and the device
 // name change from run to run or from machine to machine and are masked.
-const sc011_3_help_stdout: u64 = 0xf8351f8e4826d327;
+const sc011_3_help_stdout: u64 = 0x408432b8565e678c;
 const sc011_3_view_stdout: u64 = 0x25c1fec1930311e3;
 const sc011_3_view_ppm: u64 = 0x2a58353f408f91ef;
 const sc011_3_export_stdout: u64 = 0xd68c5b3d5b786bfd;
@@ -4043,10 +4043,10 @@ test "SC-011-3 (CLI, T009): --help, view --headless, and export match the 010 ba
         file_want: u64,
     };
     const cases = [_]Case{
-        .{ .name = "help", .argv = &.{ "p3", "--help" }, .stdout_want = sc011_3_help_stdout, .file = null, .file_want = 0 },
+        .{ .name = "help", .argv = &.{ "zvr", "--help" }, .stdout_want = sc011_3_help_stdout, .file = null, .file_want = 0 },
         // The default 1280x720 (landscape).
-        .{ .name = "view", .argv = &.{ "p3", "view", vtk_path, "--headless", "--software", "--out", ppm_path }, .stdout_want = sc011_3_view_stdout, .file = "view.ppm", .file_want = sc011_3_view_ppm },
-        .{ .name = "export", .argv = &.{ "p3", "export", vtk_path, "-o", png_path, "--software", "--width", "640", "--height", "360" }, .stdout_want = sc011_3_export_stdout, .file = "export.png", .file_want = sc011_3_export_png },
+        .{ .name = "view", .argv = &.{ "zvr", "view", vtk_path, "--headless", "--software", "--out", ppm_path }, .stdout_want = sc011_3_view_stdout, .file = "view.ppm", .file_want = sc011_3_view_ppm },
+        .{ .name = "export", .argv = &.{ "zvr", "export", vtk_path, "-o", png_path, "--software", "--width", "640", "--height", "360" }, .stdout_want = sc011_3_export_stdout, .file = "export.png", .file_want = sc011_3_export_png },
     };
     var mismatch = false;
     for (cases) |c| {
@@ -4177,7 +4177,7 @@ test "T046 (green in T049): view, view --headless, and export accept the guide f
     {
         var out_aw: std.Io.Writer.Allocating = .init(arena);
         var err_aw: std.Io.Writer.Allocating = .init(arena);
-        const rc = try run(io, gpa, &.{ "p3", "view", vtk_path, "--grid-floor", "--no-bounding-box", "--bounding-box", "--no-grid-floor", "--layout", "grid" }, &out_aw.writer, &err_aw.writer);
+        const rc = try run(io, gpa, &.{ "zvr", "view", vtk_path, "--grid-floor", "--no-bounding-box", "--bounding-box", "--no-grid-floor", "--layout", "grid" }, &out_aw.writer, &err_aw.writer);
         try std.testing.expectEqual(@as(u8, 2), rc);
         if (std.mem.indexOf(u8, err_aw.written(), "invalid --layout") == null) {
             std.debug.print("T046 view: {s}\n", .{err_aw.written()});
@@ -4195,11 +4195,11 @@ test "T046 (green in T049): view, view --headless, and export accept the guide f
         file_want: ?u64,
     };
     const cases = [_]Case{
-        .{ .name = "view off", .argv = &.{ "p3", "view", vtk_path, "--headless", "--software", "--no-grid-floor", "--out", ppm_path, "--no-bounding-box" }, .stdout_want = sc011_3_view_stdout, .file = "view.ppm", .file_want = sc011_3_view_ppm },
-        .{ .name = "export off", .argv = &.{ "p3", "export", vtk_path, "--grid-floor", "--no-grid-floor", "-o", png_path, "--software", "--width", "640", "--height", "360", "--bounding-box", "--no-bounding-box" }, .stdout_want = sc011_3_export_stdout, .file = "export.png", .file_want = sc011_3_export_png },
+        .{ .name = "view off", .argv = &.{ "zvr", "view", vtk_path, "--headless", "--software", "--no-grid-floor", "--out", ppm_path, "--no-bounding-box" }, .stdout_want = sc011_3_view_stdout, .file = "view.ppm", .file_want = sc011_3_view_ppm },
+        .{ .name = "export off", .argv = &.{ "zvr", "export", vtk_path, "--grid-floor", "--no-grid-floor", "-o", png_path, "--software", "--width", "640", "--height", "360", "--bounding-box", "--no-bounding-box" }, .stdout_want = sc011_3_export_stdout, .file = "export.png", .file_want = sc011_3_export_png },
         // Turned on: accepted and written (the pixels are checked with `sc011_10_*`).
-        .{ .name = "view on", .argv = &.{ "p3", "view", vtk_path, "--headless", "--software", "--grid-floor", "--bounding-box", "--out", ppm_path }, .stdout_want = null, .file = "view.ppm", .file_want = null },
-        .{ .name = "export on", .argv = &.{ "p3", "export", vtk_path, "-o", png_path, "--software", "--width", "640", "--height", "360", "--bounding-box", "--grid-floor" }, .stdout_want = null, .file = "export.png", .file_want = null },
+        .{ .name = "view on", .argv = &.{ "zvr", "view", vtk_path, "--headless", "--software", "--grid-floor", "--bounding-box", "--out", ppm_path }, .stdout_want = null, .file = "view.ppm", .file_want = null },
+        .{ .name = "export on", .argv = &.{ "zvr", "export", vtk_path, "-o", png_path, "--software", "--width", "640", "--height", "360", "--bounding-box", "--grid-floor" }, .stdout_want = null, .file = "export.png", .file_want = null },
     };
     var mismatch = false;
     for (cases) |c| {
@@ -4231,7 +4231,7 @@ test "T046 (green in T049): view, view --headless, and export accept the guide f
     try std.testing.expect(!mismatch);
 }
 
-test "T046 (green in T049): p3 --help changes from 010 only by one guide line after the display flags of view and export (contracts/cli-and-mcp.md 1.2)" {
+test "T046 (green in T049): zvr --help changes from 010 only by one guide line after the display flags of view and export (contracts/cli-and-mcp.md 1.2)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -4240,7 +4240,7 @@ test "T046 (green in T049): p3 --help changes from 010 only by one guide line af
 
     var out_aw: std.Io.Writer.Allocating = .init(arena);
     var err_aw: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &.{ "p3", "--help" }, &out_aw.writer, &err_aw.writer));
+    try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &.{ "zvr", "--help" }, &out_aw.writer, &err_aw.writer));
     try std.testing.expectEqualStrings("", err_aw.written());
     const help = out_aw.written();
 
@@ -4252,7 +4252,7 @@ test "T046 (green in T049): p3 --help changes from 010 only by one guide line af
         std.debug.print("T046 --help:\n{s}\n", .{help});
         return error.TestUnexpectedResult;
     }
-    const export_at = std.mem.indexOf(u8, help, "  p3 export ").?;
+    const export_at = std.mem.indexOf(u8, help, "  zvr export ").?;
     const first = std.mem.indexOf(u8, help, sc011_3_usage_line).?;
     const second = std.mem.lastIndexOf(u8, help, sc011_3_usage_line).?;
     try std.testing.expect(first < export_at and second > export_at);
@@ -4300,7 +4300,7 @@ const t046_cube_vtk =
     \\
 ;
 
-test "T046 (green in T047, T049): p3 export with --grid-floor --bounding-box writes the PNG of the GUI export (SC-011-10)" {
+test "T046 (green in T047, T049): zvr export with --grid-floor --bounding-box writes the PNG of the GUI export (SC-011-10)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -4317,13 +4317,13 @@ test "T046 (green in T047, T049): p3 export with --grid-floor --bounding-box wri
 
     var out_aw: std.Io.Writer.Allocating = .init(arena);
     var err_aw: std.Io.Writer.Allocating = .init(arena);
-    const rc = try run(io, gpa, &.{ "p3", "export", vtk_path, "-o", png_path, "--software", "--width", "64", "--height", "64", "--preset", "isometric", "--no-hud", "--grid-floor", "--bounding-box" }, &out_aw.writer, &err_aw.writer);
+    const rc = try run(io, gpa, &.{ "zvr", "export", vtk_path, "-o", png_path, "--software", "--width", "64", "--height", "64", "--preset", "isometric", "--no-hud", "--grid-floor", "--bounding-box" }, &out_aw.writer, &err_aw.writer);
     if (rc != 0) std.debug.print("T046 export: {s}\n", .{err_aw.written()});
     try std.testing.expectEqual(@as(u8, 0), rc);
     try std.testing.expectEqualStrings("", err_aw.written());
     const got = std.hash.Wyhash.hash(0, try tmp.dir.readFileAlloc(io, "guides.png", arena, .limited(16 * 1024 * 1024)));
     if (got != sc011_10_png_guides_on) {
-        std.debug.print("sc011_10 p3 export: got 0x{x:0>16}, want 0x{x:0>16}\n", .{ got, sc011_10_png_guides_on });
+        std.debug.print("sc011_10 zvr export: got 0x{x:0>16}, want 0x{x:0>16}\n", .{ got, sc011_10_png_guides_on });
         return error.TestUnexpectedResult;
     }
 }
@@ -4363,7 +4363,7 @@ fn t049FixDrawnRows(ppm: []const u8) !?[2]usize {
     return if (top) |t| .{ t, bottom } else null;
 }
 
-test "T049 fix: p3 export with a slice draws the bounding box over the range before the cut (FR-014, spec Edge Cases)" {
+test "T049 fix: zvr export with a slice draws the bounding box over the range before the cut (FR-014, spec Edge Cases)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -4388,7 +4388,7 @@ test "T049 fix: p3 export with a slice draws the bounding box over the range bef
     for (cases, 0..) |c, n| {
         const out = try std.fmt.allocPrint(arena, "{s}/{s}.ppm", .{ tmp_dir, c.name });
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ "p3", "export", vtk_path, "-o", out, "--software", "--width", "64", "--height", "64", "--preset", "isometric", "--no-hud" });
+        try argv.appendSlice(arena, &.{ "zvr", "export", vtk_path, "-o", out, "--software", "--width", "64", "--height", "64", "--preset", "isometric", "--no-hud" });
         try argv.appendSlice(arena, c.extra);
         var out_aw: std.Io.Writer.Allocating = .init(arena);
         var err_aw: std.Io.Writer.Allocating = .init(arena);
@@ -4470,7 +4470,7 @@ fn t052RunEdge(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, tmp
     }
 }
 
-test "T052 (green in T053): p3 export --preset front at 720x1280 keeps both ends of the wide plate inside (FR-032, SC-011-12)" {
+test "T052 (green in T053): zvr export --preset front at 720x1280 keeps both ends of the wide plate inside (FR-032, SC-011-12)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -4483,10 +4483,10 @@ test "T052 (green in T053): p3 export --preset front at 720x1280 keeps both ends
     const tmp_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
     const vtk_path = try std.fmt.allocPrint(arena, "{s}/wide.vtk", .{tmp_dir});
     const out = try std.fmt.allocPrint(arena, "{s}/tall.ppm", .{tmp_dir});
-    try t052RunEdge(io, gpa, arena, tmp, "p3 export", &.{ "p3", "export", vtk_path, "-o", out, "--software", "--preset", "front", "--width", "720", "--height", "1280", "--no-hud" }, "tall.ppm");
+    try t052RunEdge(io, gpa, arena, tmp, "zvr export", &.{ "zvr", "export", vtk_path, "-o", out, "--software", "--preset", "front", "--width", "720", "--height", "1280", "--no-hud" }, "tall.ppm");
 }
 
-test "T052 (green in T054a): p3 view --headless at 720x1280 with yaw 0 and pitch 0 keeps both ends of the wide plate inside (FR-032, SC-011-12)" {
+test "T052 (green in T054a): zvr view --headless at 720x1280 with yaw 0 and pitch 0 keeps both ends of the wide plate inside (FR-032, SC-011-12)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -4499,7 +4499,7 @@ test "T052 (green in T054a): p3 view --headless at 720x1280 with yaw 0 and pitch
     const tmp_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
     const vtk_path = try std.fmt.allocPrint(arena, "{s}/wide.vtk", .{tmp_dir});
     const out = try std.fmt.allocPrint(arena, "{s}/view.ppm", .{tmp_dir});
-    try t052RunEdge(io, gpa, arena, tmp, "p3 view --headless", &.{ "p3", "view", vtk_path, "--headless", "--software", "--width", "720", "--height", "1280", "--yaw", "0", "--pitch", "0", "--out", out }, "view.ppm");
+    try t052RunEdge(io, gpa, arena, tmp, "zvr view --headless", &.{ "zvr", "view", vtk_path, "--headless", "--software", "--width", "720", "--height", "1280", "--yaw", "0", "--pitch", "0", "--out", out }, "view.ppm");
 }
 
 /// Runs one MCP tool call on `server` and returns its `result` object (T036).
@@ -4516,7 +4516,7 @@ fn t036McpCall(server: *mcp_server.McpServer, arena: std.mem.Allocator, id: u32,
     return result;
 }
 
-test "T036: --preset fit frames like MCP p3_set_camera preset fit and draws the same pixels (FR-016, SC-001a)" {
+test "T036: --preset fit frames like MCP zvr_set_camera preset fit and draws the same pixels (FR-016, SC-001a)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -4542,7 +4542,7 @@ test "T036: --preset fit frames like MCP p3_set_camera preset fit and draws the 
     defer server.deinit();
     var vtk_json: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(vtk_path, .{}, &vtk_json.writer);
-    _ = try t036McpCall(&server, arena, 1, "p3_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_json.written()}));
+    _ = try t036McpCall(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{vtk_json.written()}));
 
     const Case = struct { w: u32, h: u32, yaw: ?f32, pitch: ?f32 };
     // The first case keeps the orientation after loading (the default one).
@@ -4562,25 +4562,25 @@ test "T036: --preset fit frames like MCP p3_set_camera preset fit and draws the 
             mcp_angles = try std.fmt.allocPrint(arena, ",\"yaw_deg\":{d},\"pitch_deg\":{d}", .{ y, c.pitch.? });
         }
 
-        // MCP: `p3_set_camera {preset: "fit"}`, then draw.
-        _ = try t036McpCall(&server, arena, id, "p3_set_camera", try std.fmt.allocPrint(arena, "{{\"preset\":\"fit\"{s}}}", .{mcp_angles}));
+        // MCP: `zvr_set_camera {preset: "fit"}`, then draw.
+        _ = try t036McpCall(&server, arena, id, "zvr_set_camera", try std.fmt.allocPrint(arena, "{{\"preset\":\"fit\"{s}}}", .{mcp_angles}));
         const mcp_sub = try std.fmt.allocPrint(arena, "mcp{d}.ppm", .{n});
         var mcp_out: std.Io.Writer.Allocating = .init(arena);
         try std.json.Stringify.value(try std.fmt.allocPrint(arena, "{s}/{s}", .{ tmp_dir, mcp_sub }), .{}, &mcp_out.writer);
-        _ = try t036McpCall(&server, arena, id + 1, "p3_export_media", try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":{d},\"height\":{d},\"mode\":\"snapshot\",\"show_hud\":false}}", .{ mcp_out.written(), c.w, c.h }));
+        _ = try t036McpCall(&server, arena, id + 1, "zvr_export_media", try std.fmt.allocPrint(arena, "{{\"output_path\":{s},\"width\":{d},\"height\":{d},\"mode\":\"snapshot\",\"show_hud\":false}}", .{ mcp_out.written(), c.w, c.h }));
 
         // CLI: `--preset fit`, and `--preset isometric` (what `fit` meant before 012).
         var ppm: [2][]const u8 = undefined;
         for ([_][]const u8{ "fit", "isometric" }, 0..) |preset, k| {
             const sub = try std.fmt.allocPrint(arena, "cli{d}_{s}.ppm", .{ n, preset });
             var argv: std.ArrayList([]const u8) = .empty;
-            try argv.appendSlice(arena, &.{ "p3", "export", vtk_path, "-o", try std.fmt.allocPrint(arena, "{s}/{s}", .{ tmp_dir, sub }), "--software", "--no-hud", "--preset", preset });
+            try argv.appendSlice(arena, &.{ "zvr", "export", vtk_path, "-o", try std.fmt.allocPrint(arena, "{s}/{s}", .{ tmp_dir, sub }), "--software", "--no-hud", "--preset", preset });
             try argv.appendSlice(arena, &size);
             try argv.appendSlice(arena, angles.items);
             var out_aw: std.Io.Writer.Allocating = .init(arena);
             var err_aw: std.Io.Writer.Allocating = .init(arena);
             const rc = try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer);
-            if (rc != 0) std.debug.print("T036 p3 export --preset {s}: {s}\n", .{ preset, err_aw.written() });
+            if (rc != 0) std.debug.print("T036 zvr export --preset {s}: {s}\n", .{ preset, err_aw.written() });
             try std.testing.expectEqual(@as(u8, 0), rc);
             ppm[k] = try tmp.dir.readFileAlloc(io, sub, arena, .limited(64 * 1024 * 1024));
         }
@@ -4624,16 +4624,34 @@ test "pin (refactor step 6): setProcessEnviron stores the given map" {
 
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    try env.put("P3_FFMPEG", "/opt/ffmpeg/bin/ffmpeg");
+    try env.put("ZVR_FFMPEG", "/opt/ffmpeg/bin/ffmpeg");
 
     setProcessEnviron(&env);
     try std.testing.expect(process_environ != null);
     try std.testing.expect(process_environ.? == &env);
-    try std.testing.expectEqualStrings("/opt/ffmpeg/bin/ffmpeg", process_environ.?.get("P3_FFMPEG").?);
+    try std.testing.expectEqualStrings("/opt/ffmpeg/bin/ffmpeg", process_environ.?.get("ZVR_FFMPEG").?);
 
     var other = std.process.Environ.Map.init(std.testing.allocator);
     defer other.deinit();
     setProcessEnviron(&other);
     try std.testing.expect(process_environ.? == &other);
-    try std.testing.expectEqual(@as(?[]const u8, null), process_environ.?.get("P3_FFMPEG"));
+    try std.testing.expectEqual(@as(?[]const u8, null), process_environ.?.get("ZVR_FFMPEG"));
+}
+
+test "014 FR-002: --version prints the zvr name, and the usage names the zvr command" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var out_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer out_aw.deinit();
+    var err_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer err_aw.deinit();
+
+    try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &.{ "zvr", "--version" }, &out_aw.writer, &err_aw.writer));
+    try std.testing.expectEqualStrings("zvr 0.1.0\n", out_aw.written());
+
+    out_aw.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try run(io, gpa, &.{ "zvr", "--help" }, &out_aw.writer, &err_aw.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "  zvr inspect ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "ZVR_FFMPEG") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "p3") == null);
 }

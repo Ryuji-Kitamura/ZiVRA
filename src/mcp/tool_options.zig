@@ -45,7 +45,7 @@ pub fn getOptionalU32(args: std.json.ObjectMap, key: []const u8) ArgError!?u32 {
 }
 
 /// Parses `auto|surface|wireframe|points` (case-insensitive).
-/// `p3_configure_layer` actions.
+/// `zvr_configure_layer` actions.
 pub const LayerAction = enum { update, remove, set_active };
 
 /// Layer named in a layer load error (`FR-015`). `name` is copied and cut at a
@@ -76,7 +76,7 @@ pub const LayerLoadFailure = struct {
     }
 };
 
-/// Parses the `p3_configure_comparison` `layout` values `overlay` / `side-by-side`.
+/// Parses the `zvr_configure_comparison` `layout` values `overlay` / `side-by-side`.
 pub fn parseComparisonLayout(text: []const u8) ?layer_manager.ComparisonLayoutMode {
     if (std.ascii.eqlIgnoreCase(text, "overlay")) return .overlay;
     if (std.ascii.eqlIgnoreCase(text, "side-by-side")) return .side_by_side;
@@ -90,7 +90,7 @@ pub fn comparisonLayoutLabel(mode: layer_manager.ComparisonLayoutMode) []const u
     };
 }
 
-/// Parses the `p3_configure_comparison` `color_scale` values `unified` / `per-layer`.
+/// Parses the `zvr_configure_comparison` `color_scale` values `unified` / `per-layer`.
 pub fn parseColorScale(text: []const u8) ?layer_manager.ColorScaleMode {
     if (std.ascii.eqlIgnoreCase(text, "unified")) return .global_unified;
     if (std.ascii.eqlIgnoreCase(text, "per-layer")) return .per_layer;
@@ -104,7 +104,7 @@ pub fn colorScaleLabel(mode: layer_manager.ColorScaleMode) []const u8 {
     };
 }
 
-/// Parses the `p3_configure_layer` `color_mode` values `scalar` / `tint`.
+/// Parses the `zvr_configure_layer` `color_mode` values `scalar` / `tint`.
 pub fn parseLayerColorMode(text: []const u8) ?layer_manager.LayerColorMode {
     if (std.ascii.eqlIgnoreCase(text, "scalar")) return .scalar_colormap;
     if (std.ascii.eqlIgnoreCase(text, "tint")) return .solid_tint;
@@ -274,7 +274,7 @@ const ExportOptionParse = union(enum) {
     invalid_ffmpeg_fallback: []const u8,
 };
 
-/// Reads the optional `p3_export_media` format / encoder arguments into `cfg`.
+/// Reads the optional `zvr_export_media` format / encoder arguments into `cfg`.
 pub fn parseExportMediaOptions(args: std.json.ObjectMap, cfg: *video_exporter.ExportConfig) ExportOptionParse {
     if (getOptionalString(args, "format") catch return .{ .invalid = "Invalid 'format' string" }) |text| {
         cfg.format = video_exporter.ExportFormat.parse(text) orelse
@@ -347,7 +347,7 @@ pub fn writeTriedFfmpeg(w: *std.Io.Writer, candidates: []const ffmpeg_locator.Ca
     }
 }
 
-/// Resolves the HUD elements of `p3_render_snapshot` / `p3_export_media` (FR-008):
+/// Resolves the HUD elements of `zvr_render_snapshot` / `zvr_export_media` (FR-008):
 /// `show_hud` (default `true`) sets all three elements, then each of
 /// `show_colorbar`, `show_gizmo`, and `show_info` that is given overrides its own
 /// element. So `show_hud: false` alone hides everything, and
@@ -383,7 +383,7 @@ const PathListParse = union(enum) {
     invalid: []const u8,
 };
 
-/// Reads the dataset paths of `p3_load_dataset` / `p3_add_layer`: `paths` (a
+/// Reads the dataset paths of `zvr_load_dataset` / `zvr_add_layer`: `paths` (a
 /// non-empty array of non-empty strings, one sequential series) or else `path`.
 /// The list is allocated from `arena`.
 pub fn pathListArg(arena: std.mem.Allocator, args: std.json.ObjectMap) PathListParse {
@@ -425,14 +425,14 @@ test "ffmpegFailureReason and writeTriedFfmpeg give the parts of the ffmpeg_fall
 
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
-    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "/opt/p3/ffmpeg", .source = .bundled }});
-    try std.testing.expectEqualStrings("bundled /opt/p3/ffmpeg", aw.written());
+    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "/opt/zvr/ffmpeg", .source = .bundled }});
+    try std.testing.expectEqualStrings("bundled /opt/zvr/ffmpeg", aw.written());
     aw.clearRetainingCapacity();
     try writeTriedFfmpeg(&aw.writer, &.{
-        .{ .path = "/opt/p3/ffmpeg", .source = .bundled },
+        .{ .path = "/opt/zvr/ffmpeg", .source = .bundled },
         .{ .path = "ffmpeg", .source = .path },
     });
-    try std.testing.expectEqualStrings("bundled /opt/p3/ffmpeg, path ffmpeg", aw.written());
+    try std.testing.expectEqualStrings("bundled /opt/zvr/ffmpeg, path ffmpeg", aw.written());
     aw.clearRetainingCapacity();
     try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "C:\\ff\\ffmpeg.exe", .source = .env }});
     try std.testing.expectEqualStrings("env C:\\ff\\ffmpeg.exe", aw.written());

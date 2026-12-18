@@ -387,7 +387,7 @@ fn validateDims(width: u32, height: u32) SvgError!void {
     _ = std.math.mul(usize, @as(usize, width) * 4, @as(usize, height)) catch return error.InvalidDimensions;
 }
 
-const gradient_id = "p3-colorbar-gradient";
+const gradient_id = "zvr-colorbar-gradient";
 
 fn writeHeader(out: *Out, opts: SvgOptions) error{OutOfMemory}!void {
     try out.raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -444,7 +444,7 @@ fn writeText(out: *Out, t: HudText) error{OutOfMemory}!void {
 
 fn writeColorbar(out: *Out, cb: Colorbar) error{OutOfMemory}!void {
     if (!allFinite(&.{ cb.x, cb.y, cb.width, cb.height })) return;
-    try out.raw("<g class=\"p3-colorbar\">\n<rect x=\"");
+    try out.raw("<g class=\"zvr-colorbar\">\n<rect x=\"");
     try out.num(cb.x);
     try out.raw("\" y=\"");
     try out.num(cb.y);
@@ -1099,7 +1099,7 @@ test "HudVisibility hides the colorbar and HUD text in still and animated SVG" {
             var still = try encodeSvgAlloc(gpa, .{ .primitives = &prims, .hud = &frame_hud }, base);
             defer still.deinit(gpa);
             try std.testing.expectEqual(cb_count, countOccurrences(still.bytes, "<linearGradient "));
-            try std.testing.expectEqual(cb_count, countOccurrences(still.bytes, "class=\"p3-colorbar\""));
+            try std.testing.expectEqual(cb_count, countOccurrences(still.bytes, "class=\"zvr-colorbar\""));
             try std.testing.expectEqual(cb_count, countOccurrences(still.bytes, "cb-title"));
             try std.testing.expectEqual(info_count, countOccurrences(still.bytes, "frame-info"));
             try std.testing.expectEqual(info_count, countOccurrences(still.bytes, "static-info"));
@@ -1113,7 +1113,7 @@ test "HudVisibility hides the colorbar and HUD text in still and animated SVG" {
             var anim = try encodeAnimatedSvgAlloc(gpa, &frames, .{ .base = base });
             defer anim.deinit(gpa);
             try std.testing.expectEqual(cb_count, countOccurrences(anim.bytes, "<linearGradient "));
-            try std.testing.expectEqual(cb_count, countOccurrences(anim.bytes, "class=\"p3-colorbar\""));
+            try std.testing.expectEqual(cb_count, countOccurrences(anim.bytes, "class=\"zvr-colorbar\""));
             try std.testing.expectEqual(info_count * 2, countOccurrences(anim.bytes, "frame-info"));
             try std.testing.expectEqual(info_count, countOccurrences(anim.bytes, "static-info"));
             try std.testing.expectEqual(@as(usize, 2), countOccurrences(anim.bytes, "<polygon "));
@@ -1158,11 +1158,11 @@ test "projectPoint maps column-major clip space to pixels and rejects w <= 0" {
 /// Pre-010 bytes of the Animated SVG writer alone, without rendering (taken
 /// before any 010 change, T003). Do not change them during 010.
 const sc010_5_svg_style_n10000: u64 = 0x01ffd5f832f7f0cf;
-const sc010_5_svg_vector_loop0: u64 = 0x09ed60448eca7c22;
-const sc010_5_svg_vector_loop2: u64 = 0x32adaf8dbf2d2d26;
-const sc010_5_svg_raster_loop0: u64 = 0xa3f71d9f255e08bc;
-const sc010_5_svg_raster_loop2: u64 = 0x2fc0d020162703a6;
-const sc010_5_svg_mixed_loop0: u64 = 0xf4ba2f91a2a566ee;
+const sc010_5_svg_vector_loop0: u64 = 0x40638e957f2de86d;
+const sc010_5_svg_vector_loop2: u64 = 0xb4bfa1e91b479896;
+const sc010_5_svg_raster_loop0: u64 = 0x1a4f4e5c5bb8c2c2;
+const sc010_5_svg_raster_loop2: u64 = 0x67dffac324ecc077;
+const sc010_5_svg_mixed_loop0: u64 = 0xf161a85228be8269;
 
 /// Frames for the SC-010-5 snapshots: the vector frames carry HUD text, and
 /// every frame carries a raster so the same frames serve the raster cases.

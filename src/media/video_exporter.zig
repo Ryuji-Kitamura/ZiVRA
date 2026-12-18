@@ -699,7 +699,7 @@ test "parseEncoderList finds video encoders and pickEncoder prefers SVT-AV1" {
 test "missing ffmpeg is detected and handled per ffmpeg_fallback" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try std.testing.expect(probeFfmpeg(io, gpa, "p3-no-such-ffmpeg-binary-for-test") == null);
+    try std.testing.expect(probeFfmpeg(io, gpa, "zvr-no-such-ffmpeg-binary-for-test") == null);
 
     try std.testing.expectEqual(ExportFormat.png_sequence, try applyVideoFallback(.png_sequence, .ffmpeg_not_found));
     try std.testing.expectEqual(ExportFormat.png_sequence, try applyVideoFallback(.png_sequence, .ffmpeg_failed));
@@ -751,19 +751,19 @@ test "nonClobberPathAlloc numbers _001.._999 before the extension" {
     };
 
     // Free: the desired path as is.
-    const free = try nonClobberPathAlloc(gpa, "out/p3_export.png", Taken{ .names = &.{} }, Taken.taken);
+    const free = try nonClobberPathAlloc(gpa, "out/zvr_export.png", Taken{ .names = &.{} }, Taken.taken);
     defer gpa.free(free);
-    try std.testing.expectEqualStrings("out/p3_export.png", free);
+    try std.testing.expectEqualStrings("out/zvr_export.png", free);
 
-    const one = try nonClobberPathAlloc(gpa, "out/p3_export.png", Taken{ .names = &.{"out/p3_export.png"} }, Taken.taken);
+    const one = try nonClobberPathAlloc(gpa, "out/zvr_export.png", Taken{ .names = &.{"out/zvr_export.png"} }, Taken.taken);
     defer gpa.free(one);
-    try std.testing.expectEqualStrings("out/p3_export_001.png", one);
+    try std.testing.expectEqualStrings("out/zvr_export_001.png", one);
 
-    const two = try nonClobberPathAlloc(gpa, "out/p3_export.png", Taken{
-        .names = &.{ "out/p3_export.png", "out/p3_export_001.png" },
+    const two = try nonClobberPathAlloc(gpa, "out/zvr_export.png", Taken{
+        .names = &.{ "out/zvr_export.png", "out/zvr_export_001.png" },
     }, Taken.taken);
     defer gpa.free(two);
-    try std.testing.expectEqualStrings("out/p3_export_002.png", two);
+    try std.testing.expectEqualStrings("out/zvr_export_002.png", two);
 
     // No extension (PNG sequence); a dot in a folder name is not an extension.
     const no_ext = try nonClobberPathAlloc(gpa, "run.v2/frames", Taken{ .names = &.{"run.v2/frames"} }, Taken.taken);
@@ -776,7 +776,7 @@ test "nonClobberPathAlloc numbers _001.._999 before the extension" {
             return true;
         }
     };
-    try std.testing.expectError(error.PathAlreadyExists, nonClobberPathAlloc(gpa, "p3_export.png", {}, All.taken));
+    try std.testing.expectError(error.PathAlreadyExists, nonClobberPathAlloc(gpa, "zvr_export.png", {}, All.taken));
 }
 
 test "resolveNonClobberPathAlloc skips existing files and PNG-sequence folders" {
@@ -788,16 +788,16 @@ test "resolveNonClobberPathAlloc skips existing files and PNG-sequence folders" 
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
     const root = dir_buf[0..dir_len];
 
-    const desired = try std.fs.path.join(gpa, &.{ root, "p3_export.png" });
+    const desired = try std.fs.path.join(gpa, &.{ root, "zvr_export.png" });
     defer gpa.free(desired);
     const fresh = try resolveNonClobberPathAlloc(io, gpa, desired);
     defer gpa.free(fresh);
     try std.testing.expectEqualStrings(desired, fresh);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "p3_export.png", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zvr_export.png", .data = "old" });
     const next = try resolveNonClobberPathAlloc(io, gpa, desired);
     defer gpa.free(next);
-    const want_next = try std.fs.path.join(gpa, &.{ root, "p3_export_001.png" });
+    const want_next = try std.fs.path.join(gpa, &.{ root, "zvr_export_001.png" });
     defer gpa.free(want_next);
     try std.testing.expectEqualStrings(want_next, next);
 
@@ -839,26 +839,26 @@ test "lastExportDirStatePathAlloc picks the per-OS config folder" {
 
     const xdg = (try lastExportDirStatePathAlloc(gpa, .linux, .{ .xdg_config_home = "/xdg", .home = "/home/u" })).?;
     defer gpa.free(xdg);
-    const xdg_expected = try std.fs.path.join(gpa, &.{ "/xdg", "p3", last_export_dir_file_name });
+    const xdg_expected = try std.fs.path.join(gpa, &.{ "/xdg", "ZiVRA", last_export_dir_file_name });
     defer gpa.free(xdg_expected);
     try std.testing.expectEqualStrings(xdg_expected, xdg);
 
     // A relative XDG_CONFIG_HOME is ignored (XDG Base Directory spec).
     const home = (try lastExportDirStatePathAlloc(gpa, .linux, .{ .xdg_config_home = "rel", .home = "/home/u" })).?;
     defer gpa.free(home);
-    const home_expected = try std.fs.path.join(gpa, &.{ "/home/u", ".config", "p3", last_export_dir_file_name });
+    const home_expected = try std.fs.path.join(gpa, &.{ "/home/u", ".config", "ZiVRA", last_export_dir_file_name });
     defer gpa.free(home_expected);
     try std.testing.expectEqualStrings(home_expected, home);
 
     const mac = (try lastExportDirStatePathAlloc(gpa, .macos, .{ .home = "/Users/u" })).?;
     defer gpa.free(mac);
-    const mac_expected = try std.fs.path.join(gpa, &.{ "/Users/u", "Library", "Application Support", "p3", last_export_dir_file_name });
+    const mac_expected = try std.fs.path.join(gpa, &.{ "/Users/u", "Library", "Application Support", "ZiVRA", last_export_dir_file_name });
     defer gpa.free(mac_expected);
     try std.testing.expectEqualStrings(mac_expected, mac);
 
     const win = (try lastExportDirStatePathAlloc(gpa, .windows, .{ .appdata = "C:\\Users\\u\\AppData\\Roaming" })).?;
     defer gpa.free(win);
-    const win_expected = try std.fs.path.join(gpa, &.{ "C:\\Users\\u\\AppData\\Roaming", "p3", last_export_dir_file_name });
+    const win_expected = try std.fs.path.join(gpa, &.{ "C:\\Users\\u\\AppData\\Roaming", "ZiVRA", last_export_dir_file_name });
     defer gpa.free(win_expected);
     try std.testing.expectEqualStrings(win_expected, win);
 
@@ -875,7 +875,7 @@ test "saveLastExportDir and loadLastExportDir round-trip an existing folder" {
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
     const root = dir_buf[0..dir_len];
 
-    const state_path = try std.fs.path.join(gpa, &.{ root, "config", "p3", last_export_dir_file_name });
+    const state_path = try std.fs.path.join(gpa, &.{ root, "config", "ZiVRA", last_export_dir_file_name });
     defer gpa.free(state_path);
 
     try std.testing.expect((try loadLastExportDir(io, gpa, state_path)) == null);
@@ -1037,7 +1037,7 @@ test "all 8 ExportHudOptions combinations control the SVG colorbar and info text
                     const want_info = show_hud and info;
                     for ([_][]const u8{ still.bytes, anim.bytes }) |svg| {
                         try std.testing.expectEqual(want_cb, std.mem.indexOf(u8, svg, "<linearGradient ") != null);
-                        try std.testing.expectEqual(want_cb, std.mem.indexOf(u8, svg, "class=\"p3-colorbar\"") != null);
+                        try std.testing.expectEqual(want_cb, std.mem.indexOf(u8, svg, "class=\"zvr-colorbar\"") != null);
                         try std.testing.expectEqual(want_info, std.mem.indexOf(u8, svg, "dataset-label") != null);
                         try std.testing.expectEqual(want_info, std.mem.indexOf(u8, svg, "step 3/5") != null);
                         try std.testing.expect(std.mem.indexOf(u8, svg, "<polygon ") != null);
@@ -1140,7 +1140,7 @@ test "MeshCache projects the requested scalar per step and keeps the default for
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-scalar-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-scalar-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -1206,7 +1206,7 @@ test "MeshCache projects the requested scalar per step and keeps the default for
 test "013 FR-025: the SVG HUD shows a Float32 VTU time as written (t = 0.1) on llvmpipe" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const dir = "/tmp/p3-video-exporter-013-fr025-svg-test";
+    const dir = "/tmp/zvr-video-exporter-013-fr025-svg-test";
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dir) catch {};
     defer cwd.deleteTree(io, dir) catch {};
@@ -1247,7 +1247,7 @@ test "013 FR-025: the SVG HUD shows a Float32 VTU time as written (t = 0.1) on l
 test "013 FR-025: the SVG HUD shows a NaN VTU time as written (t = nan, not t = 0) on llvmpipe" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const dir = "/tmp/p3-video-exporter-013-fr025-nan-svg-test";
+    const dir = "/tmp/zvr-video-exporter-013-fr025-nan-svg-test";
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dir) catch {};
     defer cwd.deleteTree(io, dir) catch {};
@@ -1289,7 +1289,7 @@ test "013 FR-025: a PNG export of two layers with NaN VTU times hands nan, not 0
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const ui_state = @import("ui").ui_state;
-    const dir = "/tmp/p3-video-exporter-013-fr025-nan-layers-test";
+    const dir = "/tmp/zvr-video-exporter-013-fr025-nan-layers-test";
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dir) catch {};
     defer cwd.deleteTree(io, dir) catch {};
@@ -1336,7 +1336,7 @@ test "013 FR-025: a PNG export of two layers with NaN VTU times hands nan, not 0
 test "013 FR-025: MeshCache keeps step_time_float32 of a Float32 VTU step on the TimeValue axis, for the export HUD" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const dir = "/tmp/p3-video-exporter-013-fr025-test";
+    const dir = "/tmp/zvr-video-exporter-013-fr025-test";
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dir) catch {};
     defer cwd.deleteTree(io, dir) catch {};
@@ -1368,7 +1368,7 @@ test "T107 MeshCache.bbox is the bounds of the loaded mesh after the scalar is a
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-t107-bbox-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-t107-bbox-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -1419,7 +1419,7 @@ test "exportMedia writes JPG, SVG, APNG, GIF, Animated SVG, and WebM-or-fallback
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-formats-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-formats-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -1517,16 +1517,16 @@ test "exportMedia writes JPG, SVG, APNG, GIF, Animated SVG, and WebM-or-fallback
     // With `.fail` and a missing executable, the error is explicit.
     var fail_cfg = anim;
     fail_cfg.ffmpeg_fallback = .fail;
-    fail_cfg.ffmpeg_candidates = &.{.{ .path = "p3-no-such-ffmpeg-binary-for-test", .source = .option }};
+    fail_cfg.ffmpeg_candidates = &.{.{ .path = "zvr-no-such-ffmpeg-binary-for-test", .source = .option }};
     try std.testing.expectError(error.FfmpegNotFound, exportMedia(io, gpa, &seq, &vk, &overlay, tmp_dir ++ "/never.mkv", fail_cfg, null));
 
     // A fallback names the ffmpeg it tried (`EXP-015`).
     var missing_cfg = anim;
-    missing_cfg.ffmpeg_candidates = &.{.{ .path = "p3-no-such-ffmpeg-binary-for-test", .source = .env }};
+    missing_cfg.ffmpeg_candidates = &.{.{ .path = "zvr-no-such-ffmpeg-binary-for-test", .source = .env }};
     var res_missing = try exportMedia(io, gpa, &seq, &vk, &overlay, tmp_dir ++ "/missing.mkv", missing_cfg, null);
     defer res_missing.deinit(gpa);
     try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, res_missing.fallback_reason);
-    try std.testing.expectEqualStrings("p3-no-such-ffmpeg-binary-for-test", res_missing.ffmpeg.?.path);
+    try std.testing.expectEqualStrings("zvr-no-such-ffmpeg-binary-for-test", res_missing.ffmpeg.?.path);
     try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.env, res_missing.ffmpeg.?.source);
 
     try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
@@ -1546,7 +1546,7 @@ test "exportMedia with cfg.layers draws every visible layer and syncs heterogene
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-layers-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-layers-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir ++ "/series");
@@ -2013,7 +2013,7 @@ test "progress hook: start, every handed frame, and finishing for every format (
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-progress-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-progress-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -2084,7 +2084,7 @@ test "progress hook: calls stay under 0.5 s apart while ffmpeg waits 1 s before 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-progress-slow-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-progress-slow-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -2157,7 +2157,7 @@ test "progress hook: ffmpeg failing mid-way retries as a PNG sequence from 0 wit
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-progress-fail-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-progress-fail-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -2267,7 +2267,7 @@ test "progress hook: a render failure joins the writer and returns the same erro
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-progress-render-fail-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-progress-render-fail-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -2351,7 +2351,7 @@ test "progress hook: a writer failure returns the same error and files as withou
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-progress-writer-fail-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-progress-writer-fail-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -2500,7 +2500,7 @@ test "progress hook: the card uploaded by the hook never reaches the exported by
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-progress-bytes-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-progress-bytes-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -2875,16 +2875,16 @@ const sc009_13_snapshot_png: u64 = 0xb1e3d6026dedd40f;
 const sc009_13_turntable_png_seq: u64 = 0xec21921001c6c00e;
 const sc009_13_timeseries_png_seq: u64 = 0x3402b26dc470968a;
 const sc009_13_slice_sweep_gif: u64 = 0xfd6737a263622596;
-const sc009_13_svg_vector: u64 = 0x0d5dab3cca2aee8c;
-const sc009_13_svg_auto_over_limit: u64 = 0x101750c8c7d373d2;
-const sc009_13_svg_hybrid: u64 = 0x206cdbba5593f48f;
-const sc009_13_animated_svg: u64 = 0xb25345e0a49cc8b4;
+const sc009_13_svg_vector: u64 = 0x45347ea03eec3071;
+const sc009_13_svg_auto_over_limit: u64 = 0x58f240c9a504bb35;
+const sc009_13_svg_hybrid: u64 = 0x4412cd8d1f49854f;
+const sc009_13_animated_svg: u64 = 0xa2ff5dc1795240f4;
 
 test "SC-009-13: exports with an explicit mode keep their pre-009 pixels and SVG bytes on llvmpipe" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp_dir = "/tmp/p3-video-exporter-sc009-13-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc009-13-test";
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
@@ -3001,16 +3001,16 @@ const sc010_5_apng_default_loop2: u64 = 0x4991ca5c696862f1;
 const sc010_5_apng_store_loop0: u64 = 0xf17c6166fbdffbb4;
 const sc010_5_apng_store_loop2: u64 = 0x445212b46bf45d40;
 const sc010_5_apng_one_frame: u64 = 0x8ade2ac0d2c2b6b1;
-const sc010_5_animated_svg_hybrid: u64 = 0x7d36d90e1f899713;
-const sc010_5_animated_svg_auto_switch: u64 = 0xcee7654c7383a380;
-const sc010_5_animated_svg_vector_loop2: u64 = 0x19cea970f1e550aa;
+const sc010_5_animated_svg_hybrid: u64 = 0x1a0ed5c999d83e96;
+const sc010_5_animated_svg_auto_switch: u64 = 0x256dcbdc7e25245a;
+const sc010_5_animated_svg_vector_loop2: u64 = 0xd9e5d5dfdf3c777c;
 
 test "SC-010-5: APNG and Animated SVG exports keep their pre-010 bytes on llvmpipe" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-sc010-5-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc010-5-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
@@ -3140,13 +3140,13 @@ test "SC-010-5: APNG and Animated SVG exports keep their pre-010 bytes on llvmpi
 /// 0x1ede26a3bbc3379b, 0x3d2de7319183d7af, 0xfce757e9d64aa408,
 /// 0x6c4ee16481badb0f, and 0x8bce9e7c13d7f7d1.
 const sc011_3_one_png: u64 = 0x94df29f7f03096eb;
-const sc011_3_one_svg: u64 = 0x72db3b7d35da06cc;
+const sc011_3_one_svg: u64 = 0x23c2c4f26ff71c9d;
 const sc011_3_one_gif: u64 = 0x1fcef833331268cd;
 const sc011_3_overlay3_png: u64 = 0xd79ba590192f708a;
-const sc011_3_overlay3_svg: u64 = 0xcefb0304d196f6b5;
+const sc011_3_overlay3_svg: u64 = 0x93f9078e1e254e03;
 const sc011_3_overlay3_gif: u64 = 0xffd3477e9a5e04f8;
 const sc011_3_side3_png: u64 = 0x94ad626f400090c0;
-const sc011_3_side3_svg: u64 = 0xd45f30dc07e485ac;
+const sc011_3_side3_svg: u64 = 0x48af049554182684;
 const sc011_3_side3_gif: u64 = 0x35f35b738798da3f;
 
 /// Values of the 2-layer side-by-side exports at 640x360 (panes 320x360, 0.89
@@ -3158,7 +3158,7 @@ const sc011_3_side3_gif: u64 = 0x35f35b738798da3f;
 /// the comparison summary `t=0` (T055's values were 0xb8b70e0c287fd040 and
 /// 0xae18e2b0e542ead1).
 const sc011_3_sbs_png: u64 = 0xe07f6a84be6526c3;
-const sc011_3_sbs_svg: u64 = 0x5ae7b3055f306dfb;
+const sc011_3_sbs_svg: u64 = 0x2bb6f820836bb452;
 const sc011_3_sbs_gif: u64 = 0xdc21f3d192b229cb;
 
 /// One SC-011-3 export: `layers == 0` exports the cube series alone, otherwise
@@ -3253,7 +3253,7 @@ fn testRunSc011Cases(io: std.Io, gpa: std.mem.Allocator, comptime tmp_dir: []con
 }
 
 test "SC-011-3: 1-layer and 3-layer PNG, SVG, and GIF exports keep their pre-011 bytes on llvmpipe" {
-    try testRunSc011Cases(std.testing.io, std.testing.allocator, "/tmp/p3-video-exporter-sc011-3-test", &.{
+    try testRunSc011Cases(std.testing.io, std.testing.allocator, "/tmp/zvr-video-exporter-sc011-3-test", &.{
         .{ .name = "one_png", .format = .png, .want = sc011_3_one_png },
         .{ .name = "one_svg", .format = .svg, .want = sc011_3_one_svg },
         .{ .name = "one_gif", .format = .gif, .want = sc011_3_one_gif },
@@ -3267,7 +3267,7 @@ test "SC-011-3: 1-layer and 3-layer PNG, SVG, and GIF exports keep their pre-011
 }
 
 test "SC-011-3: 2-layer side-by-side PNG, SVG, and GIF exports match the T008 values (taken again in T055) on llvmpipe" {
-    try testRunSc011Cases(std.testing.io, std.testing.allocator, "/tmp/p3-video-exporter-sc011-3-sbs-test", &.{
+    try testRunSc011Cases(std.testing.io, std.testing.allocator, "/tmp/zvr-video-exporter-sc011-3-sbs-test", &.{
         .{ .name = "sbs_png", .layers = 2, .layout = .side_by_side, .format = .png, .want = sc011_3_sbs_png },
         .{ .name = "sbs_svg", .layers = 2, .layout = .side_by_side, .format = .svg, .want = sc011_3_sbs_svg },
         .{ .name = "sbs_gif", .layers = 2, .layout = .side_by_side, .format = .gif, .want = sc011_3_sbs_gif },
@@ -3279,10 +3279,10 @@ test "SC-011-3: 2-layer side-by-side PNG, SVG, and GIF exports match the T008 va
 // ---------------------------------------------------------------------------
 
 /// SVG bytes of the cube drawn with `display.representation = .wireframe` (the
-/// `p3 export --repr wireframe` path), as `std.hash.Wyhash.hash(0, bytes)`, taken
+/// `zvr export --repr wireframe` path), as `std.hash.Wyhash.hash(0, bytes)`, taken
 /// before the 013 change (T012), and taken again for the HUD time `t = 0` of
 /// FR-025 (was `t = 0.0000` and 0x087e9533ead63319); only that text differs.
-const fr020_repr_wireframe_svg: u64 = 0x957338b2a87a7658;
+const fr020_repr_wireframe_svg: u64 = 0x1ea567856f617190;
 
 /// Exports the cube of `cube_path` to `path` the way the GUI does with one layer
 /// (`cfg.layers = null`): `display_repr` is the global default and `slot_repr`
@@ -3374,7 +3374,7 @@ test "013 T047: the export draws the side-by-side panes at the column widths of 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
-    const tmp_dir = "/tmp/p3-video-exporter-013-split-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-013-split-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
@@ -3394,7 +3394,7 @@ test "013 T012: one layer set to wireframe is drawn as lines in both PNG and SVG
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-013-repr-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-013-repr-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
@@ -3412,7 +3412,7 @@ test "013 T012: one layer set to wireframe is drawn as lines in both PNG and SVG
         // The GUI after 013: only the layer is wireframe.
         const layer = try testExportCubeRepr(io, gpa, cube_path, p_layer, .auto, .wireframe);
         const auto = try testExportCubeRepr(io, gpa, cube_path, p_auto, .auto, .auto);
-        // The SVG drawn by the global default (the `p3 export --repr` path) keeps its bytes.
+        // The SVG drawn by the global default (the `zvr export --repr` path) keeps its bytes.
         if (std.mem.eql(u8, ext, "svg") and cli != fr020_repr_wireframe_svg) {
             std.debug.print("013 T012 cli svg: got 0x{x:0>16}, want 0x{x:0>16}\n", .{ cli, fr020_repr_wireframe_svg });
             return error.TestUnexpectedResult;
@@ -3541,7 +3541,7 @@ const sc011_three_max: [3]f32 = .{ 4.0, 4.0, 1.0 };
 test "FR-012: with both guides off, SVG and Animated SVG keep the T008 and 009 bytes after guides were on, on llvmpipe" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-fr014-off-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr014-off-test";
     try testSetupGuideSvgDir(io, gpa, tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
@@ -3568,7 +3568,7 @@ test "FR-012: with both guides off, SVG and Animated SVG keep the T008 and 009 b
 test "FR-014: guides add their lines as <line> elements to SVG and Animated SVG, at most 94 per pane (T045, green in T048)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-fr014-lines-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr014-lines-test";
     try testSetupGuideSvgDir(io, gpa, tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
@@ -3604,7 +3604,7 @@ test "FR-014: guides add their lines as <line> elements to SVG and Animated SVG,
 test "FR-014: guide lines count toward the 009 vector limits of SVG and Animated SVG (T045, green in T048)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-fr014-limit-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr014-limit-test";
     try testSetupGuideSvgDir(io, gpa, tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
@@ -3666,7 +3666,7 @@ fn testParseSvgLine(line: []const u8) ![4]f32 {
 test "FR-014 (T048 fix): side-by-side guide lines stay inside their pane in SVG on llvmpipe" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-fr014-pane-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr014-pane-test";
     try testSetupGuideSvgDir(io, gpa, tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
@@ -3738,7 +3738,7 @@ test "FR-014 (T048 fix): side-by-side guide lines stay inside their pane in SVG 
 test "FR-014 (T048 fix): slice sweep SVG draws the bounding box of the range before the cut on llvmpipe" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-fr014-slice-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr014-slice-test";
     try testSetupGuideSvgDir(io, gpa, tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
@@ -3874,7 +3874,7 @@ fn testPlatePixelsInColumn(img: TestPngImage, x: u32) usize {
 test "SC-011-12: portrait and side-by-side front exports keep the wide plate off the edge columns (T051, green in T053)" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-sc011-12-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc011-12-test";
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
@@ -3909,7 +3909,7 @@ test "SC-011-12: portrait and side-by-side front exports keep the wide plate off
 test "SC-011-12: a landscape 1280x720 front export keeps the fitToBounds distance; the unscaled portrait view cuts the plate" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const tmp_dir = "/tmp/p3-video-exporter-sc011-12-keep-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc011-12-keep-test";
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
@@ -4013,7 +4013,7 @@ test "FR-010: exportMedia creates missing parent folders and records the write t
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-fr010-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr010-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
@@ -4229,7 +4229,7 @@ test "FR-011: vector SVG over the limit keeps the vector bytes and reports the c
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-fr011-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-fr011-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
@@ -4498,7 +4498,7 @@ test "SC-009-10: exportMedia writes a PNG sequence into the folder with sequence
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-sc009-10-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc009-10-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir ++ "/existing");
@@ -4539,7 +4539,7 @@ test "SC-009-10: exportMedia writes a PNG sequence into the folder with sequence
     {
         var cfg = anim;
         cfg.sequence_in_place = true;
-        cfg.ffmpeg_candidates = &.{.{ .path = "p3-no-such-ffmpeg-binary-for-test", .source = .option }};
+        cfg.ffmpeg_candidates = &.{.{ .path = "zvr-no-such-ffmpeg-binary-for-test", .source = .option }};
         var res = try exportMedia(io, gpa, &env.seq, &env.vk, &env.overlay, tmp_dir ++ "/clip.mp4", cfg, null);
         defer res.deinit(gpa);
         try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, res.fallback_reason);
@@ -4553,14 +4553,14 @@ test "SC-009-6: resolveNonClobberPathAlloc keeps a path whose way passes through
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
-    const tmp_dir = "/tmp/p3-video-exporter-nonclobber-notdir-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-nonclobber-notdir-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
     try cwd.writeFile(io, .{ .sub_path = tmp_dir ++ "/afile", .data = "not a folder" });
     // Nothing can exist under a file (`NotDir`), so the path is free and the
     // export reaches the folder failure (FR-009) instead of `PathAlreadyExists`.
-    const want = tmp_dir ++ "/afile/sub/p3_export.png";
+    const want = tmp_dir ++ "/afile/sub/zvr_export.png";
     const got = try resolveNonClobberPathAlloc(io, gpa, want);
     defer gpa.free(got);
     try std.testing.expectEqualStrings(want, got);
@@ -4625,12 +4625,12 @@ test "SC-009-6: resolveNonClobberPathAlloc keeps a path in a folder that cannot 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
-    const tmp_dir = "/tmp/p3-video-exporter-nonclobber-noexec-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-nonclobber-noexec-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     const locked = tmp_dir ++ "/locked";
     try cwd.createDirPath(io, locked);
-    const taken = locked ++ "/p3_export.png";
+    const taken = locked ++ "/zvr_export.png";
     try cwd.writeFile(io, .{ .sub_path = taken, .data = "keep me" });
     try testSetDirMode(io, locked, 0o600);
     defer testSetDirMode(io, locked, 0o755) catch {};
@@ -4651,7 +4651,7 @@ test "SC-009-6: resolveNonClobberPathAlloc keeps a path in a folder that cannot 
     // A searchable folder still numbers past the existing file.
     const next = try resolveNonClobberPathAlloc(io, gpa, taken);
     defer gpa.free(next);
-    try std.testing.expectEqualStrings(locked ++ "/p3_export_001.png", next);
+    try std.testing.expectEqualStrings(locked ++ "/zvr_export_001.png", next);
 }
 
 // ---------------------------------------------------------------------------
@@ -4721,7 +4721,7 @@ test "SC-010-7: FrameSink names PNG-sequence frames by the total frame count" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
-    const tmp_dir = "/tmp/p3-video-exporter-sc010-7-sink-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc010-7-sink-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
 
@@ -4848,7 +4848,7 @@ test "SC-010-6: APNG checks the frame count, opens the file first, and keeps wha
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-sc010-6-apng-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc010-6-apng-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);
@@ -4989,7 +4989,7 @@ test "SC-010-6: Animated SVG opens the file first and keeps what it wrote on llv
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
 
-    const tmp_dir = "/tmp/p3-video-exporter-sc010-6-svg-test";
+    const tmp_dir = "/tmp/zvr-video-exporter-sc010-6-svg-test";
     cwd.deleteTree(io, tmp_dir) catch {};
     defer cwd.deleteTree(io, tmp_dir) catch {};
     try cwd.createDirPath(io, tmp_dir);

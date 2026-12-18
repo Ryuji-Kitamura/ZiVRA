@@ -1,4 +1,4 @@
-//! P3 core library root module exporting I/O, data structures, SIMD parsers,
+//! ZiVRA core library root module exporting I/O, data structures, SIMD parsers,
 //! plane slicing, Quint-verified job queue, Vulkan 1.4 renderer, and CLI commands.
 
 const std = @import("std");
