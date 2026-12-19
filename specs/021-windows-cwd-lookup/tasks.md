@@ -147,3 +147,6 @@ US1（T003〜T016）と US2（T017〜T018）と US3（T019〜T020）
 - T025: x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos の `zig build -Dtarget=<t>` がすべて終了コード 0。
 - T026: `specs/current/spec.md`（EXP-014・EXP-015、PowerShell の行、PLAT-001 の DLL、末尾の「021 の反映で分かった、main からの変化」）、`README.md`（Windows の探し方）、`specs/backlog.md`（macOS の名前だけの `dlopen`。`dlopen(3)` の文書で、制限の無いプロセスでは作業フォルダも探すことを確かめた）が入っている。
 - T027: Windows の実機の確かめは未実施（利用者に頼む。`quickstart.md` 4）。FR-006（PowerShell）と FR-007（DLL）は、実機でも直す前と後を見分けにくい（`quickstart.md` 4 の注意）。それまでは、どちらも未確認（Windows の実機が無いため）。
+- 2026-12-19 の相談の結果（利用者が了承）:
+  - PATH のドライブの無い項目（`\tools` など）は、案 A（main と同じく、絶対パスとして扱う）のままにする。
+  - Windows の実機が手元に無いので、`.github/workflows/release.yml` の `package-windows-installer`（windows-latest）に、別の作業フォルダから `zvr.exe --version` を 1 回起動し、終了コードが 0 であることを見る手順を足した。起動の最初（`SetDllDirectoryW`）が実際の Windows で動いて落ちないことまでを見る。T027 の代わりにはならない。このワークフローはタグの push と手動の実行（`workflow_dispatch`）でだけ動くので、PR では動かない。手元では YAML として読めることだけを確かめた（`actionlint` が無いため、ワークフローとしての確かめは未実施）。
