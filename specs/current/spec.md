@@ -997,6 +997,7 @@
 - **PLAT-001（3 OS の抽象層）**: メモリマップのファイル I/O、ウィンドウの生成・ポインタ入力・Vulkan サーフェスの生成、ネイティブのファイルを開く／保存ダイアログ、ドラッグ＆ドロップを、薄い OS 抽象層（`src/platform/`）に閉じ込めなければならない（MUST）。Linux（XCB）・Windows（Win32、`VK_KHR_win32_surface`）・macOS（Cocoa と MoltenVK、`VK_EXT_metal_surface`・`VK_KHR_portability_enumeration`）の 3 つを備え、パーサ・SIMD・SoA・断面計算・TTF と UI のレイアウト・画像とアニメーションの書き出し・MCP は OS による分岐を 1 行も持たない（MUST）。
   - ファイルのマッピング: POSIX `mmap` / Win32 `CreateFileMappingW` と `MapViewOfFile`。D&D: `Xdnd` / `WM_DROPFILES` / macOS のドロップ。
   - macOS では MoltenVK（`libvulkan.1.dylib` / `libMoltenVK.dylib`）を動的に読み込む。外部の SDK ヘッダを使わず、明示的な ABI 定義（Objective-C runtime の `objc_msgSend`、Win32 API の `extern "system"`）を `src/platform/` の中に閉じ込める。`@cImport` は使わない（憲章 I。将来の外部 C ライブラリ連携だけに限る）。
+  - macOS では、Vulkan のローダーをフォルダを含まない名前では読まない。候補は `@rpath/` 付きの名前と、`/usr/local/lib`・`/opt/homebrew/lib` の絶対パスだけにする（`src/platform/window.zig` の `macos_vulkan_library_candidates`）。名前だけで読むと、dyld が作業フォルダも探すため（dlopen(3)）。フォルダを含むパスでも、dyld は先に `DYLD_LIBRARY_PATH` をファイル名で探すので、この環境変数で場所を指定した Vulkan SDK は今までどおり読める。今の実行ファイルには LC_RPATH が無いので、`@rpath/` の候補は当たらない。
   - Windows では、起動の最初（DLL を名前で読む前）に、DLL を探す順から作業フォルダを外す（`SetDllDirectoryW` に空の文字列。`src/platform/dll_search.zig`）。`vulkan-1.dll` などを名前で読んでも、作業フォルダに置かれた DLL は読まない。アプリのフォルダ・システムのフォルダ・`PATH` は残るので、`zvr.exe` の隣や `PATH` の `vulkan-1.dll` は今までどおり読める。設定に失敗しても起動は続ける。この設定は、ZiVRA が起動する ffmpeg と PowerShell にも引き継がれる（021 で追加）。
   - 出典: 003/FR-014。参考: 003/Assumptions、004/Assumptions、憲章 I・VI、分析 G1・G2。
 - **PLAT-002（移植できるビルドと 3 OS のクロスビルド）**: `build.zig` に `/usr/bin/glslangValidator` や `/usr/bin/spirv-val` のような OS 固定のパスを書いてはならない（MUST）。ツールはホストの `PATH`、または `-Dglslang` / `-Dspirv-val` から探す。`x86_64-linux`・`aarch64-linux`・`x86_64-windows`・`aarch64-macos`・`x86_64-macos` の 5 ターゲットへのクロスコンパイルがすべて通らなければならない（MUST）。
@@ -1562,3 +1563,12 @@ feature の文書で直したもの:
 - 候補が 0 件になる場合: main では区切りの無い `ffmpeg` が必ず候補に入るので、0 件にはならなかった。021 の後は、実行ファイルのフォルダが取れず `PATH` にも `ffmpeg.exe` が無いと 0 件になる。このとき内蔵の形式は今と同じに書け、動画は `ffmpeg not found` として扱う（書き出しの設定の確かめで、0 件をエラーにしないようにした）。
 - PowerShell（ダイアログの予備の経路）: main は名前 `powershell.exe` で起動していた。021 の後は、システムのフォルダからの絶対パスで起動する。
 - DLL: 起動の最初に、DLL を探す順から作業フォルダを外す。作業フォルダに置いた DLL を読ませて使っていた環境（例: 作業フォルダの `vulkan-1.dll`）では、その DLL が読まれなくなる。
+
+## macOS の Vulkan のローダーの、main からの変化（2026-12-19）
+
+`specs/backlog.md` の「macOS で、Vulkan のローダーを名前だけで読んでいる」を直した。Linux と Windows は変わらない。
+
+- main は、`libvulkan.1.dylib`・`libvulkan.dylib`・`libMoltenVK.dylib` をフォルダを含まない名前で `dlopen` していた。dyld はこの名前を `DYLD_LIBRARY_PATH` → 実行ファイルの LC_RPATH → 作業フォルダ（制限の無いプロセスのとき）→ 予備の場所（`/usr/local/lib`・`/usr/lib`）の順に探すので、作業フォルダに置かれた同じ名前のライブラリが読まれ得た。
+- 直した後は、`@rpath/` 付きの名前と、`/usr/local/lib`・`/opt/homebrew/lib` の絶対パスだけを候補にする（PLAT-001）。
+- 読めなくなる環境: Vulkan のローダーを作業フォルダに置いて使っていた環境と、`/usr/local/lib`・`/opt/homebrew/lib` 以外の場所（例: MacPorts の `/opt/local/lib`）に入れ、`DYLD_LIBRARY_PATH` を指定せずに予備の場所の設定（`DYLD_FALLBACK_LIBRARY_PATH`）で読ませていた環境。後者は、`DYLD_LIBRARY_PATH` を指定すれば読める。
+- macOS の実機では確かめていない（手元に無いため）。確かめたのは、候補に名前だけのものが無いことの試験と、macOS の 2 つのクロスビルドと、実行ファイルに LC_RPATH が無いこと。

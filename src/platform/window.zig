@@ -182,19 +182,33 @@ pub const instance_create_flags: u32 = if (backend == .cocoa) 0x00000001 else 0;
 pub const needs_portability_subset: bool = backend == .cocoa;
 pub const portability_subset_device_extension: [*:0]const u8 = "VK_KHR_portability_subset";
 
+/// macOS candidates. None is a bare file name: dyld searches the working
+/// folder for a bare name (dlopen(3)), so a library left there could be
+/// loaded. `@rpath/` names are found only through the executable's LC_RPATH
+/// (none today); for a path with a slash, dyld still tries
+/// `DYLD_LIBRARY_PATH` with the file name first, so a Vulkan SDK set up through
+/// that variable keeps working.
+const macos_vulkan_library_candidates: []const [:0]const u8 = &.{
+    "@rpath/libvulkan.1.dylib",
+    "/usr/local/lib/libvulkan.1.dylib",
+    "/opt/homebrew/lib/libvulkan.1.dylib",
+    "@rpath/libMoltenVK.dylib",
+    "/usr/local/lib/libMoltenVK.dylib",
+    "/opt/homebrew/lib/libMoltenVK.dylib",
+};
+
 const vulkan_library_candidates: []const [:0]const u8 = switch (builtin.os.tag) {
     .windows => &.{"vulkan-1.dll"},
-    .macos => &.{
-        "libvulkan.1.dylib",
-        "libvulkan.dylib",
-        "/usr/local/lib/libvulkan.1.dylib",
-        "/opt/homebrew/lib/libvulkan.1.dylib",
-        "libMoltenVK.dylib",
-        "/usr/local/lib/libMoltenVK.dylib",
-        "/opt/homebrew/lib/libMoltenVK.dylib",
-    },
+    .macos => macos_vulkan_library_candidates,
     else => &.{ "libvulkan.so.1", "libvulkan.so" },
 };
+
+test "macOS Vulkan loader candidates never use a bare file name" {
+    for (macos_vulkan_library_candidates) |name| {
+        const ok = std.mem.startsWith(u8, name, "/") or std.mem.startsWith(u8, name, "@rpath/");
+        try std.testing.expect(ok);
+    }
+}
 
 /// Runtime-loaded Vulkan loader. Every other Vulkan entry point can be
 /// resolved through `get_instance_proc_addr`.
