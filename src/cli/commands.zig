@@ -1930,7 +1930,9 @@ fn runExport(
         if (try writeFfmpegFailure(gpa, stderr, err, cfg, resolved_format, output_path)) return 1;
         var msg_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
         const msg = video_exporter.formatWriteFailure(&msg_buf, err, &write_failure) orelse @errorName(err);
-        try stderr.print("error: export failed: {s}\n", .{msg});
+        // The sentence is shared with the GUI: no break or join mark here (023 FR-015).
+        var plain_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
+        try stderr.print("error: export failed: {s}\n", .{@import("ui").phrase_break.stripMarks(&plain_buf, msg)});
         try stderr.flush();
         return 1;
     };
@@ -3372,6 +3374,8 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
         const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out } ++ size;
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try expectSentenceWithName(err_aw.written(), "error: export failed: 保存先のフォルダがありません: ", folder, &folder_error_names, "）\n");
+        // 023 FR-015: no break or join mark of the GUI texts on stderr.
+        try std.testing.expect(!@import("ui").phrase_break.hasMark(err_aw.written()));
         out_aw.clearRetainingCapacity();
         err_aw.clearRetainingCapacity();
     }

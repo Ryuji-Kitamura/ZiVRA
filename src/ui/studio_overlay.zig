@@ -10828,6 +10828,52 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
     try t063Invariants(&overlay);
 }
 
+test "023 SC-006: the wrapped GUI texts stay within the line limits of their places" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.frame_scale = 1.0;
+    var lines: [32][]const u8 = undefined;
+
+    // Help tips: title and body together in 12 lines of the widest tip.
+    const tip_inner = tip_max_w - tip_pad * 2.0;
+    for (std.enums.values(help_texts.HelpTopic)) |topic| {
+        const nt = try overlay.wrapByAdvance(help_texts.title(topic), tip_title_px, tip_inner, &lines);
+        const nb = try overlay.wrapByAdvance(help_texts.body(topic), tip_body_px, tip_inner, &lines);
+        if (nt + nb > tip_max_lines) std.debug.print("023 SC-006: tip {s}: {d} lines\n", .{ @tagName(topic), nt + nb });
+        try std.testing.expect(nt + nb <= tip_max_lines);
+    }
+
+    // Welcome: heading and note in 4 lines each at the narrowest card
+    // (`welcome_min_w` 240 minus `welcome_pad` 20 on each side).
+    try std.testing.expect(wrapLineCount(overlay_texts.welcome_heading_text, welcome_heading_px, 200.0) <= welcome_max_lines);
+    try std.testing.expect(wrapLineCount(overlay_texts.welcome_note_text, welcome_note_px, 200.0) <= welcome_max_lines);
+
+    const state = testState(true, false, 10);
+    const layout = overlay.computeLayout(state);
+    // The text width of the result card (`text_box` in the result modals).
+    const result_w = layout.export_result_card.w - 40.0;
+
+    // Result and failure texts: 4 lines (`banner_max_lines`).
+    const results = [_][]const u8{
+        "保存しました: /home/user/simulation/results/run01_frames/",
+        "出力の拡張子から形式を決められません: C:\\data\\out.xyz（UnknownOutputExtension）。--format で形式を指定してください。",
+    };
+    for (results) |text| try std.testing.expect(wrapByEstimate(text, banner_path_px, result_w, &lines) <= banner_max_lines);
+
+    // The completion warning: 3 lines without 「…」 for numbers of 9 digits.
+    const warning = "ベクター SVG の要素が上限を超えました（123,456,789 > 25,000）。ベクターのまま書き出しましたが、開くのに時間がかかることがあります。";
+    try std.testing.expect(wrapByEstimate(warning, 12, result_w, &lines) <= 3);
+
+    // The codec warnings of the export modal: the 2 lines of `emitWarningLines`.
+    const warn_w = StudioOverlay.exportWarningRect(layout.export_card).w;
+    try std.testing.expect(wrapByEstimate(export_config.codecWarning(.mp4, .h264).?, 12, warn_w, &lines) <= 2);
+    try std.testing.expect(wrapByEstimate("WebM では VP9・AV1 だけを選べます", 12, warn_w, &lines) <= 2);
+}
+
 test "export completion modal shows the vector SVG warning in 3 lines on a 248 card; none keeps the 008 modal (T033)" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
@@ -12404,7 +12450,10 @@ test "StudioOverlay side-by-side pane badge moves clear of open cards" {
 //   export_modal         0xa59544e591db3d14
 //   completed            0x5686a6661a452920
 //   completed_warning    0x6002073e75b8ea1c
-const sc0085_hash_welcome: u64 = 0xa3bceb45f08f5b44;
+/// 023 (T021) changed this screen on purpose: the left panel note breaks at
+/// phrase boundaries (「ここに|データの」, not 「ここにデー|タの」). Value before 023:
+/// 0xa3bceb45f08f5b44.
+const sc0085_hash_welcome: u64 = 0x34743f9ef36b1b6a;
 const sc0085_hash_main_variables: u64 = 0xacc1b6de2feee57e;
 const sc0085_hash_display_fps_banner: u64 = 0x621abc9a569f4b4b;
 /// 012 (T022・T026) changed this screen on purpose: the left panel button reads
@@ -12412,13 +12461,17 @@ const sc0085_hash_display_fps_banner: u64 = 0x621abc9a569f4b4b;
 /// its tint dot (the name 14 px right). Value before 012: 0xe6493daa8701b53b.
 const sc0085_hash_layers_side_by_side: u64 = 0x242cf2c0bcf30b45;
 const sc0085_hash_export_modal: u64 = 0x591cd3f950d4dc87;
-const sc0085_hash_picker: u64 = 0x6d8861619a883f1a;
+/// 023 (T021): the left panel note behind the picker changed as in
+/// `sc0085_hash_welcome`. Value before 023: 0x6d8861619a883f1a.
+const sc0085_hash_picker: u64 = 0xee526b93c75803b0;
 const sc0085_hash_exporting: u64 = 0x439eba557bf16fb5;
 const sc0085_hash_completed: u64 = 0xc591f9934cf2ce9d;
 const sc0085_hash_failed: u64 = 0x17386e0121f47431;
 /// 009 (T033 / T038): the completion modal with the vector SVG warning, a new
-/// screen (not one of the nine above). Taken by T038.
-const sc0085_hash_completed_warning: u64 = 0x4aa3000a7a04d198;
+/// screen (not one of the nine above). Taken by T038. 023 (T021) changed it on
+/// purpose: the warning breaks before 「書き出しました」, not inside it. Value
+/// before 023: 0x4aa3000a7a04d198.
+const sc0085_hash_completed_warning: u64 = 0xa9a1295009643a16;
 
 /// Folds the vertices field by field (no padding bytes) into a Wyhash.
 fn sc0085VertexHash(verts: []const UiVertex) u64 {

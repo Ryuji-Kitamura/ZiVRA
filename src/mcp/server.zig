@@ -2472,7 +2472,10 @@ fn writeWriteFailure(
     failure: *const video_exporter.WriteFailure,
 ) !void {
     var sentence_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-    const sentence = video_exporter.formatWriteFailure(&sentence_buf, err, failure) orelse return err;
+    const marked = video_exporter.formatWriteFailure(&sentence_buf, err, failure) orelse return err;
+    // The sentence is shared with the GUI: no break or join mark here (023 FR-015).
+    var plain_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
+    const sentence = @import("ui").phrase_break.stripMarks(&plain_buf, marked);
     writeToolFailedSentence(out_w, id_val, tool, sentence) catch |e| switch (e) {
         error.MessageTooLong => return err,
         else => return e,
@@ -4677,6 +4680,8 @@ test "SC-009-6/SC-009-7 (MCP): zvr_render_snapshot and zvr_export_media create a
             try std.testing.expect(isToolError(result));
             const prefix = try std.fmt.allocPrint(arena, "{s}保存先のフォルダがありません: ", .{fail_prefix});
             try expectSentenceWithName(toolResultText(result), prefix, folder, &folder_error_names);
+            // 023 FR-015: no break or join mark of the GUI texts in the reply.
+            try std.testing.expect(!@import("ui").phrase_break.hasMark(toolResultText(result)));
         }
 
         // 3. No space left: `/dev/full` opens and fails every write.
