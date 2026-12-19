@@ -164,3 +164,12 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 最後: 022
 
 どの feature にも入れないもの: 頂点バッファのメモリの種類の選び直しと、描画を速くする件（上の「相談して決めたもの」で保留にした。GPU のある Windows の PC が要る）。
+
+## macOS で、Vulkan のローダーを名前だけで読んでいる（2026-12-19）
+
+021（Windows で作業フォルダのプログラムや DLL を読まない）の spec を書くときに見つけた。021 は Windows だけを直したので、macOS の分を候補として残す。
+
+- 場所: `src/platform/window.zig:185-196` の `vulkan_library_candidates`。macOS では `libvulkan.1.dylib`・`libvulkan.dylib`・`libMoltenVK.dylib` を、フォルダを含まない名前で `dlopen` している（絶対パスの候補もあるが、名前だけの候補が先）。
+- `dlopen(3)`（dyld のソースにある man page。https://keith.github.io/xcode-man-pages/dlopen.3.html）によると、フォルダを含まない名前は、`DYLD_LIBRARY_PATH` → 呼び出したファイルや実行ファイルの `LC_RPATH` → 作業フォルダ（制限の無いプロセスのときだけ）→ 古い実行ファイル向けの予備の場所、の順に探す。ZiVRA は set-uid でも entitlements 付きの署名でもないので、作業フォルダも探される見込み。macOS の実機では確かめていない。
+- 直し方の案: 名前だけの候補をやめ、`@rpath/` を付けた名前（アプリの中の `Contents/Frameworks`）と、決まった絶対パスだけを候補にする。
+

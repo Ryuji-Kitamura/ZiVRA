@@ -52,6 +52,9 @@ docker run --rm -v "$PWD":/work zvr-ffmpeg-build tools/ffmpeg/build.sh x86_64-li
   3. ZiVRA の実行ファイルと同じフォルダの `ffmpeg`（Windows は `ffmpeg.exe`）
   4. `PATH` の `ffmpeg`
 - 1 か 2 で指定したときは、その ffmpeg だけを使います。指定が無いときは、3・4 の順に、選んだコーデックのエンコーダを持つ ffmpeg を使います。
+- Windows では、4 は `PATH` に書いたフォルダ（絶対パス）にある `ffmpeg.exe` だけを探します。作業フォルダは探しません。
+  - `ffmpeg.cmd`・`ffmpeg.bat` を使うときは、`--ffmpeg` か `ZVR_FFMPEG` でパスを指定してください。
+  - `--ffmpeg ffmpeg` のようにフォルダを含まない名前を指定したときは、Windows がその名前で探します。このときは作業フォルダも探されるため、フォルダを含むパスで指定してください。
 - 書き出しの結果（CLI の出力、MCP の応答、GUI の書き出し完了の表示）に、使った ffmpeg が出ます。
 - H.264・H.265 も選べますが、同梱の ffmpeg には入っていないため、指定した ffmpeg か PATH にある ffmpeg を使います。どちらも特許の対象になっている形式のため、利用の条件はご自身で確かめてください。
 - 使える ffmpeg が無いとき（見つからない、選んだコーデックのエンコーダが無い、書き出しの途中で失敗した）は、知らせずに別の形式にはしません。

@@ -81,7 +81,7 @@
 
 **Independent Test**: Linux では何もしないこと、Windows 向けのビルドが通ること（実機での見分けは `quickstart.md` 4 の注意のとおり）。
 
-- [X] T019 [P] [US3] `src/platform/dll_search.zig`（新規。`src/platform/root.zig` から公開する）: `excludeWorkingDirectory()`。Windows では `extern "kernel32" fn SetDllDirectoryW(?[*:0]const u16) callconv(.winapi) BOOL` に空の文字列を渡し、失敗は捨てる。ほかの OS では何もしない。Linux で呼んで何も起きない試験を 1 つ置き、`zig build test` に入ることを確かめる。根拠: FR-007、`research.md` 6 節
+- [X] T019 [P] [US3] `src/platform/dll_search.zig`（新規。`src/platform/root.zig` から公開する）: `excludeWorkingDirectory()`。Windows では `extern "kernel32" fn SetDllDirectoryW(?[*:0]const u16) callconv(.c) BOOL`（リポジトリの今の kernel32 の宣言と同じ `.c`。x86_64 の Windows では同じ規約） に空の文字列を渡し、失敗は捨てる。ほかの OS では何もしない。Linux で呼んで何も起きない試験を 1 つ置き、`zig build test` に入ることを確かめる。根拠: FR-007、`research.md` 6 節
 - [X] T020 [US3] `src/root.zig`（`platform_dialog` などと同じ形で `platform_dll_search` を公開）・`src/main.zig`: `main` の最初の文で `zvr.platform_dll_search.excludeWorkingDirectory()` を呼ぶ。根拠: FR-007、`contracts/messages.md` 6
 
 **Checkpoint**: US3 だけで確かめられる。
@@ -90,12 +90,12 @@
 
 ## Phase 6: 仕上げ
 
-- [ ] T021 [P] `specs/current/spec.md`: EXP-014（Windows の PATH の探し方、区切りの無い名前に退避しないこと）、EXP-015（失敗の文の PATH の注記、`none`、試したものが無いときは理由だけを出すこと）、PowerShell の行（今 `:253`）、Vulkan のローダーの記述（作業フォルダを外すこと）を直す。根拠: FR-009
-- [ ] T022 [P] `README.md` の「動画の書き出しと ffmpeg」: Windows では PATH の `ffmpeg.exe` だけを探すこと、`.cmd`・`.bat` は `--ffmpeg`・`ZVR_FFMPEG` で指定すること、`--ffmpeg ffmpeg` のような区切りの無い名前の指定は今と同じに動く（作業フォルダも探される）こと。根拠: FR-009、spec の Clarifications
-- [ ] T023 [P] `specs/backlog.md`: macOS の Vulkan のローダーを名前だけで `dlopen` している件（`src/platform/window.zig:185-196`）を、新しい項目として足す。根拠: FR-009
-- [ ] T024 `zig build test --summary all` がすべて通る。試験の数を T001 と比べて記録に書く。根拠: SC-005・SC-006
-- [ ] T025 5 つのクロスビルド（`quickstart.md` 2）が通る。根拠: SC-007、憲章 VI
-- [ ] T026 `quickstart.md` 3 の文書の確かめ。根拠: FR-009
+- [X] T021 [P] `specs/current/spec.md`: EXP-014（Windows の PATH の探し方、区切りの無い名前に退避しないこと）、EXP-015（失敗の文の PATH の注記、`none`、試したものが無いときは理由だけを出すこと）、PowerShell の行（今 `:253`）、Vulkan のローダーの記述（作業フォルダを外すこと）を直す。根拠: FR-009
+- [X] T022 [P] `README.md` の「動画の書き出しと ffmpeg」: Windows では PATH の `ffmpeg.exe` だけを探すこと、`.cmd`・`.bat` は `--ffmpeg`・`ZVR_FFMPEG` で指定すること、`--ffmpeg ffmpeg` のような区切りの無い名前の指定は今と同じに動く（作業フォルダも探される）こと。根拠: FR-009、spec の Clarifications
+- [X] T023 [P] `specs/backlog.md`: macOS の Vulkan のローダーを名前だけで `dlopen` している件（`src/platform/window.zig:185-196`）を、新しい項目として足す。根拠: FR-009
+- [X] T024 `zig build test --summary all` がすべて通る。試験の数を T001 と比べて記録に書く。根拠: SC-005・SC-006
+- [X] T025 5 つのクロスビルド（`quickstart.md` 2）が通る。根拠: SC-007、憲章 VI
+- [X] T026 `quickstart.md` 3 の文書の確かめ。根拠: FR-009
 - [ ] T027 Windows の実機の確かめ（`quickstart.md` 4）は利用者に頼む。結果が出るまで、FR-006・FR-007 を含めて「未確認（理由）」として記録に書く。根拠: SC-008
 
 ---
@@ -128,4 +128,19 @@ US1（T003〜T016）と US2（T017〜T018）と US3（T019〜T020）
 
 ## 記録
 
-（実装のときに、試験の数、期待値を変えた試験とその理由、確かめた結果を書く。）
+- T001: 分岐元（`699133e`）の写しを空のボリュームで流し、863/863 が通った（46/46 steps）。最初に作業ツリーで流した 1 回目は、流している間にファイルを書き換えたので使わない。
+- T002: 8 つの Quint のモデルの sha256 の先頭は、014 の記録と同じ（001 977b1b2c7947f47c、002 cfa7b2be705fd619、003 5c7affd2d6576b64、005 2e06529e9cfec3cd、008 3f330c56b0f46c06、011 1d618432ff665bd5、012 728fa30a9062aa6c、013 9d6299cd66af7778）。モデルは書き換えていないので、前の結果をそのまま使う。
+- 赤の確かめ: `ffmpeg_locator.zig` は単体の `zig test` で、`resolve` の返り値の形が無いことによるコンパイルエラーを確かめた。ほかのファイルはモジュールでつながっていて単体で流せないため、試験と実装をまとめて書き、全体のビルドで確かめた。
+- 期待値を変えた試験（どれも、呼び出しの形が変わったため。期待する値は変えていない）:
+  - `ffmpeg_locator.zig`「no PATH hit keeps the bare name; Windows uses ffmpeg.exe」: Linux の部分を「off Windows, no PATH hit keeps the bare name」として残し、Windows の部分は「on Windows, no PATH hit adds no bare name and sets path_missing」に移した（Windows では区切りの無い名前を入れなくなったため。FR-001）。
+  - `ffmpeg_locator.zig` のほかの試験 3 つ: 返り値が `Resolved` になったので `.candidates` を読む形にした。
+  - `ffmpeg_job.zig`・`video_exporter.zig` の `chooseFfmpeg`・`checkVideoFfmpeg` の呼び出し 12 か所: 引数 `windows` に `false` を渡す。
+  - `tool_options.zig` の `writeTriedFfmpeg` の試験: 引数 `path_missing` に `false` を渡す。
+  - `studio_overlay.zig` の `FallbackPrompt.init` の呼び出し 7 か所: 引数 `path_missing` に `false` を渡す。
+  - `dialog.zig` の `buildArgv` の試験 4 つ: 返り値が `?` になり、引数 `system_dir` を足した（PowerShell は `C:\Windows\System32` を渡し、最初の引数の確かめを新しい試験に分けた）。
+- 試験の途中で直したもの: T004 で足した「`out.mp4` の 0 件の設定が通る」の行は、動画に動きの設定が要るという別の確かめ（`FormatModeMismatch`）に当たったので外した。0 件の動画は llvmpipe の書き出しの試験で確かめている。
+- GUI の配線の試験（T016c）は、`runStudioWindow` が `StudioWindowOptions` から `StudioHost` を作るのと同じ形を試験の中で作って確かめた。`runStudioWindow` の中の 1 行（`var host: StudioHost = .{ ... }`）そのものは、窓が要るので試験で通していない。
+- T024: 空のボリューム（`zvr-021-final`）で 873/873 が通った（46/46 steps）。分岐元の 863 に、足した 10 個（`ffmpeg_locator` 3、`video_exporter` 1、`ffmpeg_job` 1、`tool_options` 1、`studio_overlay` 1、`studio_host` 1、`dialog` 1、`dll_search` 1）を足した数と合う。MCP と CLI の配線の試験は、既存の試験の中に足したので数は増えない。標準エラーの `failed command` の行は分岐元と同じ 3 つで、試験が出した記録の見出し（失敗ではない）。
+- T025: x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos の `zig build -Dtarget=<t>` がすべて終了コード 0。
+- T026: `specs/current/spec.md`（EXP-014・EXP-015、PowerShell の行、PLAT-001 の DLL、末尾の「021 の反映で分かった、main からの変化」）、`README.md`（Windows の探し方）、`specs/backlog.md`（macOS の名前だけの `dlopen`。`dlopen(3)` の文書で、制限の無いプロセスでは作業フォルダも探すことを確かめた）が入っている。
+- T027: Windows の実機の確かめは未実施（利用者に頼む。`quickstart.md` 4）。FR-006（PowerShell）と FR-007（DLL）は、実機でも直す前と後を見分けにくい（`quickstart.md` 4 の注意）。それまでは、どちらも未確認（Windows の実機が無いため）。
