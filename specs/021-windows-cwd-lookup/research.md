@@ -13,6 +13,7 @@
 ## 2. 候補が 0 件のとき（FR-003）
 
 - Decision: `export_config.validateConfig` の「候補が 0 件ならエラー」（`export_config.zig:747`）を外す。「パスが空の候補があればエラー」（`:748`）は残す。動画の書き出しは、`chooseFfmpeg` が候補 0 件で `ffmpeg_not_found` を返す今の動き（ループを 1 回も回らず `any_answered` が偽）をそのまま使う。
+- 0 件になるのは、Windows で指定が無く、実行ファイルのフォルダが取れず（`exe_dir` が `null`）、PATH にも無いときだけ。同梱の候補は、ファイルがあるかを見ずに並びに入る（`ffmpeg_locator.zig:91-93`）。そのため、同梱の ffmpeg が無いインストールでも、ふつうは `bundled <無いパス>` が並び、失敗の文は `tried ffmpeg: bundled <パス>, path (ffmpeg.exe not found on PATH)` と `ffmpeg not found` になる。
 - Rationale: 確かめは形式を決める前に走る（`video_exporter.zig:208`）ので、0 件を許さないと内蔵の形式の書き出しまで失敗する。`chooseFfmpeg` と `checkVideoFfmpeg`（`ffmpeg_job.zig:178-251`）は、0 件でも `ffmpeg_not_found` を返し、`tried` は空になる。
 - Alternatives considered: 動画のときだけ 0 件をエラーにする: 動画の失敗は `ffmpeg_not_found` として扱う決まり（GUI は尋ねる、CLI は終了コード 1）があるので、別のエラーにしない。
 
@@ -26,6 +27,7 @@
 
 - Decision: `ffmpeg_locator.resolve` の結果を、候補の並びと「PATH を探して `ffmpeg.exe` が見つからなかった」の真偽（`path_missing`）の 2 つにする（`Resolved`）。`path_missing` は、Windows で指定が無く、PATH で見つからなかったときだけ真。CLI・MCP・GUI は、候補と一緒にこの真偽を持ち回る（`ExportConfig`・`StudioHost`・`McpServer` に欄を足す）。文の形は `contracts/messages.md`。
 - Rationale: 候補の並びから「PATH の候補が無い」ことを読み取る形は、Linux の試験（PATH の候補を含まない並びを渡すもの。`tool_options.zig:425-435` など）の文を変えてしまい、FR-005 に反する。真偽を別に持てば、Linux では常に偽で、文は今と同じ。
+- 配線の試験: `resolve` が `path_missing` を真にするのは `windows` が真のときだけで、製品の経路（`cli/commands.zig:68` の `resolveFfmpegCandidates`）は `builtin` で決まる。既定が `false` なので、3 つの経路（`commands.zig:1289` GUI、`:1907` export、`:2115` MCP）のどれかで欄を入れ忘れても、Linux の試験は通ってしまう。そこで `resolveFfmpegCandidates` の手前で `Inputs`（`windows` を含む）を差し替えられる形にし、CLI の標準エラー、MCP の text、GUI の `FallbackPrompt` の 3 つに、`path_missing` が真のときの試験を 1 つずつ置く。
 - Alternatives considered:
   - パスの空の候補を「見つからなかった」の印として並びに入れる: `validateConfig` の空のパスの確かめと、`chooseFfmpeg` の起動に紛れ込む。
   - 印を持たず、文に何も足さない: 「PATH を探していない」のか「探して無かった」のかが文から分からない（利用者が足すと決めた）。
@@ -49,7 +51,8 @@
 - Alternatives considered:
   - `LoadLibraryExA` に `LOAD_LIBRARY_SEARCH_SYSTEM32`: `vulkan-1.dll` をシステムのフォルダだけから読む。隣や PATH の Vulkan が読めなくなるので採らない（利用者）。
   - `SetDefaultDllDirectories`: プロセス全体で PATH も外す。GPU のドライバが名前だけで読む DLL に効くおそれがある（未確認。実機が要る）。
-- 確かめられないこと: 子プロセス（ffmpeg・PowerShell）への影響と、ドライバへの影響は、実機が要る（SC-008）。
+- 子プロセス: Microsoft Learn「SetDllDirectoryA function」によると、パッケージ化されていない Win32 のプロセスでは、この設定は呼んだプロセスから起動した子プロセスの DLL を探す順にも効く。ZiVRA から起動する ffmpeg と PowerShell も、起動のときに作業フォルダの DLL を読まなくなる。空の文字列なので、ほかのフォルダを足すことは無く、害は無い見込み（実機では確かめていない）。
+- 確かめられないこと: ドライバへの影響と、子プロセスで実際にどう効くかは、実機が要る（SC-008）。
 
 ## 7. `.bat`・`.cmd` の扱い（spec の Clarifications）
 
@@ -64,4 +67,5 @@
   - Vulkan: shader と描画は変えない。`zig build test` を llvmpipe で流す。
   - 試験: `windows` を引数にした純粋な関数（候補の作り方、起動の手前の確かめ、PowerShell の引数、文の書き方）を Linux で試す。
   - 5 つのクロスビルドで、Windows 向けの `extern` と標準ライブラリの呼び出しがビルドできることを確かめる。
+  - CI（`.github/workflows/release.yml`）は Windows でクロスビルドとインストーラーを作るだけで、Windows の上で `zig build test` は流さない。`builtin.os.tag == .windows` で分かれる所は、どこでも試験されない。そのため、Windows の分かれ目は `windows` の引数を受け取る関数に寄せ、`builtin` を読むのは呼び出しの 1 か所だけにする。
   - Windows の実機の確かめは利用者が行う（SC-008）。

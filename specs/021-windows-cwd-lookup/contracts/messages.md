@@ -39,6 +39,15 @@ hint: add --ffmpeg-fallback png-seq to write a PNG sequence (C:\out\a_frames) in
 
 標準出力の `ffmpeg:` の行は、今と同じく試した ffmpeg（指定したもの、または最後に試したもの）を出す。試したものが無いとき（候補が 0 件）は、今と同じく `ffmpeg:` の行を出さない（`cli/commands.zig:1971` は `res.ffmpeg` が `null` なら出さない）。`fallback_reason:` の行（`ffmpeg_not_found`）は今と同じに出る。
 
+## 2a. 候補が 0 件で、連番PNG に切り替えたとき（CLI・MCP・GUI）
+
+試した ffmpeg が無い（`fallback.ffmpeg` が `null`）。今も、動画でない書き出しでは同じ `null` の経路を通っていて、どの出し方も「出さない」になっている。021 でもそれを使う。
+
+- CLI: `ffmpeg:` の行を出さない（`cli/commands.zig:1971`）。`fallback_reason:   ffmpeg_not_found` は出る。
+- MCP: 応答の `ffmpeg_source`・`ffmpeg_path` の欄を出さない（`mcp/server.zig:1325`）。`fallback_reason` は `ffmpeg_not_found`。
+- GUI: 完了の画面の、使った ffmpeg の表示を出さない（`studio_overlay.zig` の `export_result_ffmpeg` が空のとき）。
+- 現行仕様 EXP-015 は「連番PNG に切り替えたときは、試した ffmpeg … と切り替えの理由を出す（MUST）」としている。試したものが無いときは理由だけを出すことを、FR-009 で EXP-015 に足す。
+
 ## 3. MCP `zvr_export_media`（`ffmpeg_fallback` が `fail`）
 
 ツールのエラーの text の `tried ffmpeg:` の後ろを、1 と同じ書き方にする。
