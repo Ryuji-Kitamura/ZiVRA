@@ -1,6 +1,6 @@
 # ZiVRA
 
-VTK（`.vtk` / `.vtu` / `.vtp` / `.vti` / `.vts` / `.vtr`）・CSV・PVD・ZIP・TAR の科学データを読み込み、断面の計算、3D 表示、画像と動画の書き出し、MCP サーバーとしての利用ができるツールです。仕様は `specs/current/spec.md` にあります。
+VTK（`.vtk` / `.vtu` / `.vtp` / `.vti` / `.vts` / `.vtr`）・CSV・PVD・ZIP・TAR の科学データを読み込み、断面の計算、3D 表示、画像と動画の書き出しができるツールです。MCP サーバーとしても使えます。仕様は `specs/current/spec.md` にあります。
 
 ## ライセンス
 
@@ -27,7 +27,7 @@ ZiVRA は GNU General Public License v3.0 or later（GPL-3.0-or-later）で配�
   - ライセンス: BSD 3-Clause Clear と Alliance for Open Media の特許の許諾（`licenses/SVT-AV1-LICENSE.md`・`licenses/SVT-AV1-PATENTS.md`）
   - 入手先: https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v4.3.0/SVT-AV1-v4.3.0.tar.gz
 
-同梱の FFmpeg は、LGPL の構成でビルドしています（`--enable-gpl` と `--enable-nonfree` は使っていません）。入っているエンコーダは VP9（libvpx）と AV1（SVT-AV1・libaom）だけで、x264・x265 と、FFmpeg 自身の H.264・HEVC のデコーダとパーサーは入っていません。
+同梱の FFmpeg は LGPL の構成でビルドしています（`--enable-gpl` と `--enable-nonfree` は使っていません）。入っているエンコーダは VP9（libvpx）と AV1（SVT-AV1・libaom）だけで、x264・x265 と、FFmpeg 自身の H.264・HEVC のデコーダとパーサーは入っていません。
 
 ### 同梱の FFmpeg の作り方と、ソースの入手
 
@@ -40,13 +40,13 @@ docker run --rm -v "$PWD":/work zvr-ffmpeg-build tools/ffmpeg/build.sh x86_64-li
 ```
 
 - 対象は `x86_64-linux`・`aarch64-linux`・`x86_64-windows`・`aarch64-macos`・`x86_64-macos` です（macOS 向けは `zig cc` でクロスコンパイルします）。
-- 配布物は `tools/package.sh <target>` で `dist/packages/` に作ります（開発用の Docker イメージ `zvr-dev` の中で実行します）。配布物の `licenses/FFmpeg-configure.txt` には、同梱の FFmpeg の configure の引数が入っています。
+- 配布物は開発用の Docker イメージ `zvr-dev` の中で `tools/package.sh <target>` を実行して、`dist/packages/` に作ります。配布物の `licenses/FFmpeg-configure.txt` には同梱の FFmpeg の configure の引数が入っています。
 - 同梱の FFmpeg を使った書き出しの試験は `tools/ffmpeg/e2e.sh` です（`zig build test` には入っていません）。
 
 ## 動画の書き出しと ffmpeg
 
 - MP4・WebM・MKV の書き出しには ffmpeg を使います。既定のコーデックは、MP4 と MKV が AV1、WebM が VP9 です。
-- ZiVRA は、次の順に ffmpeg を探します。
+- ZiVRA は次の順に ffmpeg を探します。
   1. `--ffmpeg <path>`（`zvr view`・`zvr export`・`zvr mcp`・サブコマンドなしの起動）
   2. 環境変数 `ZVR_FFMPEG`
   3. ZiVRA の実行ファイルと同じフォルダの `ffmpeg`（Windows は `ffmpeg.exe`）
@@ -54,8 +54,8 @@ docker run --rm -v "$PWD":/work zvr-ffmpeg-build tools/ffmpeg/build.sh x86_64-li
 - 1 か 2 で指定したときは、その ffmpeg だけを使います。指定が無いときは、3・4 の順に、選んだコーデックのエンコーダを持つ ffmpeg を使います。
 - 書き出しの結果（CLI の出力、MCP の応答、GUI の書き出し完了の表示）に、使った ffmpeg が出ます。
 - H.264・H.265 も選べますが、同梱の ffmpeg には入っていないため、指定した ffmpeg か PATH にある ffmpeg を使います。どちらも特許の対象になっている形式のため、利用の条件はご自身で確かめてください。
-- 使える ffmpeg が無いとき（見つからない、選んだコーデックのエンコーダが無い、書き出しの途中で失敗した）は、黙って別の形式にはしません。
+- 使える ffmpeg が無いとき（見つからない、選んだコーデックのエンコーダが無い、書き出しの途中で失敗した）は、知らせずに別の形式にはしません。
   - GUI: 書き出しを始める前（途中で失敗したときはその時点）に知らせ、連番PNG（`<名前>_frames`）で書き出すかを尋ねます。
   - CLI（`zvr export`）: エラーで終わります（終了コード 1）。`--ffmpeg-fallback png-seq` を付けたときだけ、連番PNG で保存します。
   - MCP（`zvr_export_media`）: エラーを返します。`ffmpeg_fallback: "png_sequence"` を付けたときだけ、連番PNG で保存します。
-- VP9・AV1 の MP4 は、古い OS や、機能拡張を入れていない環境では再生できないことがあります。
+- VP9・AV1 の MP4 は古い OS や、機能拡張を入れていない環境では再生できないことがあります。
