@@ -153,6 +153,7 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 021 Windows で、作業フォルダに置かれたプログラムが動き得る件
   - 中身: 上の「Windows で、作業フォルダに置かれた ffmpeg が動くことがある」の直しと、同じ原因の `powershell.exe`・`vulkan-1.dll`
   - 触る所: `ffmpeg_locator.zig`、`dialog.zig`、`window.zig`
+  - 2026-12-19: spec（`specs/021-windows-cwd-lookup`）を作り、触る所が増えた。失敗の文と、候補が 0 件のときの扱いのために、`export_config.zig`・`ffmpeg_job.zig`・`cli/commands.zig`・`mcp/server.zig`・`studio_host.zig` の書き出しの部分も触る。018 と `src/cli/`・`mcp/server.zig` で重なる。015・019 とは `studio_host.zig` を共有する（触る部分は別）。
 - 022 英語の画面
   - 触る所: 画面のすべての文字列
 
