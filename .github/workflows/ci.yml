@@ -3,7 +3,8 @@ name: CI
 # Checks for pull requests and for master: the test suite on Linux (lavapipe
 # with the Vulkan validation layer), the five cross builds, and one start of
 # zvr.exe on Windows. Standard GitHub-hosted runners, free for this public
-# repository.
+# repository. When a change touches only documents (see the `changes` job),
+# the jobs below are skipped, which counts as passed for the required checks.
 on:
   pull_request:
   push:
@@ -22,8 +23,38 @@ env:
   ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 
 jobs:
+  changes:
+    name: Find code changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Is any changed file outside the documents?
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # Documents only: Markdown files, specs/, licenses/, .specify/, .claude/ and LICENSE.
+          # Any other file, or a base that cannot be read, counts as code.
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; echo "base not found: run everything"; exit 0
+          fi
+          files=$(git diff --name-only "$BASE...$HEAD")
+          printf '%s\n' "$files"
+          other=$(printf '%s\n' "$files" | grep -vE '\.md$|^specs/|^licenses/|^\.specify/|^\.claude/|^LICENSE$' | grep -c . || true)
+          if [ "$other" -gt 0 ]; then echo "code=true" >> "$GITHUB_OUTPUT"; else echo "code=false" >> "$GITHUB_OUTPUT"; fi
+          echo "files outside the documents: $other"
+
   test:
     name: zig build test (Linux, lavapipe)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     # The same Ubuntu as tools/devenv/Dockerfile, so Mesa and the validation
     # layer match the local runs.
@@ -62,6 +93,7 @@ jobs:
 
   cross-build:
     name: zig build -Dtarget=${{ matrix.target }}
+    needs: changes
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     timeout-minutes: 30
@@ -69,16 +101,23 @@ jobs:
       fail-fast: false
       matrix:
         target: [x86_64-linux, aarch64-linux, x86_64-windows, aarch64-macos, x86_64-macos]
+    # A skipped matrix job reports one check with the unexpanded name, so the
+    # five required names would stay pending. Skip the steps here instead.
+    env:
+      RUN: ${{ needs.changes.outputs.code }}
     steps:
       - name: Install the shader tools and Zig's download tools
+        if: env.RUN == 'true'
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl xz-utils git glslang-tools spirv-tools
 
       - uses: actions/checkout@v4
+        if: env.RUN == 'true'
 
       - name: Install Zig
+        if: env.RUN == 'true'
         run: |
           set -eu
           curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
@@ -88,10 +127,11 @@ jobs:
           ln -s /opt/zig/zig /usr/local/bin/zig
 
       - name: Build
+        if: env.RUN == 'true'
         run: zig build -Dtarget=${{ matrix.target }}
 
       - name: Keep zvr.exe for the Windows start check
-        if: matrix.target == 'x86_64-windows'
+        if: env.RUN == 'true' && matrix.target == 'x86_64-windows'
         uses: actions/upload-artifact@v4
         with:
           name: zvr-x86_64-windows
@@ -100,7 +140,8 @@ jobs:
 
   windows-start:
     name: Start zvr.exe on Windows
-    needs: cross-build
+    needs: [changes, cross-build]
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
