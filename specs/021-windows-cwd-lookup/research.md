@@ -34,7 +34,7 @@
 
 ## 5. PowerShell の場所（FR-006）
 
-- Decision: Windows では、標準ライブラリの `std.os.windows.getSystemDirectoryWtf16Le()`（`os/windows.zig:6019-6027`。`GetSystemDirectoryW` と同じ値で、PEB から読む）でシステムのフォルダを取り、`<システムのフォルダ>\WindowsPowerShell\v1.0\powershell.exe` を作る。ファイルが無ければ、PowerShell の経路を飛ばす（`dialog.show` の次の手段へ）。`buildArgv` はシステムのフォルダを引数で受け取る形にして、Linux で試験する。
+- Decision: Windows では、標準ライブラリの `std.os.windows.getSystemDirectoryWtf16Le()`（`os/windows.zig:6019-6027`。`GetSystemDirectoryW` と同じ値で、PEB から読む）でシステムのフォルダを取り、`<システムのフォルダ>\WindowsPowerShell\v1.0\powershell.exe` を作る。ファイルの有無は前もって見ない。そのパスにファイルが無ければ起動に失敗し、今の起動の失敗と同じく次の手段（`dialog.show` のループの `continue`）へ進む。システムのフォルダが取れないときは、`buildArgv` が `null` を返して PowerShell の経路を飛ばす。`buildArgv` はシステムのフォルダを引数で受け取る形にして、Linux で試験する。
 - Rationale: 環境変数（`%SystemRoot%`）は利用者や親のプロセスが変えられる。`dialog.show` は環境変数を受け取っていない（`dialog.zig:89`）。標準ライブラリに関数があるので、新しく `extern` を書かずに済む。
 - Alternatives considered:
   - `%SystemRoot%\System32\…`: 上の理由で採らない。

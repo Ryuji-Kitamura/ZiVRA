@@ -34,7 +34,7 @@ Linux と macOS の振る舞いは変えない（`research.md`）。
 
 - Linux と macOS の候補・探し方・失敗の文は変えない（spec FR-005）。
 - `--ffmpeg`・`ZVR_FFMPEG`・探す順（EXP-014）・出どころの表示は変えない（spec FR-008）。
-- 起動の時間（憲章 IV の 0.2 秒）に効く処理は足さない。足すのは Windows の起動の最初の `SetDllDirectoryW` 1 回と、ダイアログの予備の経路に入ったときのファイルの有無の確かめ 1 回だけ。
+- 起動の時間（憲章 IV の 0.2 秒）に効く処理は足さない。足すのは Windows の起動の最初の `SetDllDirectoryW` 1 回と、ダイアログの予備の経路に入ったときにシステムのフォルダを読む 1 回だけ（PEB から読むので、OS を呼ばない）。
 - MCP の応答の JSON の形は変えない（`contracts/messages.md` の 3）。
 
 **Scale/Scope**: 変えるファイルは、`src/export/ffmpeg_locator.zig`、`src/export_config/export_config.zig`、`src/media/ffmpeg_job.zig`、`src/media/frame_sink.zig`、`src/mcp/tool_options.zig`、`src/mcp/server.zig`、`src/cli/commands.zig`、`src/studio/studio_host.zig`（書き出しの部分）、`src/ui/ui_state.zig`・`src/ui/studio_overlay.zig`（確かめの画面の「探した場所」の行）、`src/platform/dialog.zig`、`src/platform/root.zig`、`src/root.zig`、`src/main.zig`。新しいファイルは `src/platform/dll_search.zig` の 1 つ。文書は `specs/current/spec.md`・`README.md`・`specs/backlog.md`。

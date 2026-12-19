@@ -69,7 +69,7 @@
 **Independent Test**: `buildArgv` にシステムのフォルダを渡した試験で、最初の引数が `<そのフォルダ>\WindowsPowerShell\v1.0\powershell.exe` になる。
 
 - [X] T017 [P] [US2] `src/platform/dialog.zig` の試験: `buildArgv` の `.powershell` にシステムのフォルダ（例 `C:\Windows\System32`）を渡すと、最初の引数が `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` で、ほかの引数は今と同じ（`:896-909` の試験を直す。記録に書く）。システムのフォルダが無い（`null`）ときは `.powershell` の経路を飛ばす。根拠: FR-006、SC-004、`contracts/messages.md` 5
-- [X] T018 [US2] `src/platform/dialog.zig`: Windows で `std.os.windows.getSystemDirectoryWtf16Le()` から UTF-8 のシステムのフォルダを作り、`buildArgv` に渡す。ファイルが無ければ起動せずに次の手段へ（今の `std.process.run` の失敗と同じ扱い、`:93-103`）。T017 が緑。根拠: FR-006、`research.md` 5 節
+- [X] T018 [US2] `src/platform/dialog.zig`: Windows で `std.os.windows.getSystemDirectoryWtf16Le()` から UTF-8 のシステムのフォルダを作り、`buildArgv` に渡す。ファイルが無ければ起動に失敗して次の手段へ（今の `std.process.run` の失敗と同じ扱い、`:93-103`。前もってファイルの有無は見ない）。T017 が緑。根拠: FR-006、`research.md` 5 節
 
 **Checkpoint**: US2 だけで確かめられる。
 
@@ -139,6 +139,9 @@ US1（T003〜T016）と US2（T017〜T018）と US3（T019〜T020）
   - `studio_overlay.zig` の `FallbackPrompt.init` の呼び出し 7 か所: 引数 `path_missing` に `false` を渡す。
   - `dialog.zig` の `buildArgv` の試験 4 つ: 返り値が `?` になり、引数 `system_dir` を足した（PowerShell は `C:\Windows\System32` を渡し、最初の引数の確かめを新しい試験に分けた）。
 - 試験の途中で直したもの: T004 で足した「`out.mp4` の 0 件の設定が通る」の行は、動画に動きの設定が要るという別の確かめ（`FormatModeMismatch`）に当たったので外した。0 件の動画は llvmpipe の書き出しの試験で確かめている。
+- MCP の配線の試験（T016b）は、`McpServer.ffmpeg_path_missing` を試験で直接入れて、そこから失敗の文と応答までを確かめた。`runStdio` の中の代入（`server.ffmpeg_path_missing = ffmpeg.path_missing`）と、`commands.zig` の `zvr mcp` の経路は、標準入出力の MCP の起動が要るので試験で通していない。端から端まで通したのは CLI の `zvr export` の経路（T016a）だけ。
+- T015 の「0 件のとき完了の画面に ffmpeg を出さない」は、試験ではなく次の 2 つで確かめた。`setExportResultFfmpeg`（`studio_overlay.zig:1153-1158`）が `null` なら何も入れずに戻り、表示は中身が空なら描かない（`:7369`）ことをコードで読んだ。`video_exporter.zig` の試験で、0 件の書き出しの `res.ffmpeg` が `null` になることを確かめた。
+- Windows の「絶対パス」の判定（`std.fs.path.isAbsoluteWindows`。`findOnPath` は Windows の上では同じ判定になる、`mayStart` もこれを使う）を Zig 0.17.1 で確かめた。`\tools\ffmpeg.exe`（ドライブ無し）は真、`C:ffmpeg.exe`・`C:tools` は偽、`C:\tools\ffmpeg.exe` と `\\srv\share\ffmpeg.exe` は真。PATH に `\tools` のようなドライブの無い項目があると、作業フォルダのあるドライブの `\tools` が探される。main と同じ振る舞いで、021 では変えていない（相談の項目にする）。
 - GUI の配線の試験（T016c）は、`runStudioWindow` が `StudioWindowOptions` から `StudioHost` を作るのと同じ形を試験の中で作って確かめた。`runStudioWindow` の中の 1 行（`var host: StudioHost = .{ ... }`）そのものは、窓が要るので試験で通していない。
 - T024: 空のボリューム（`zvr-021-final`）で 873/873 が通った（46/46 steps）。分岐元の 863 に、足した 10 個（`ffmpeg_locator` 3、`video_exporter` 1、`ffmpeg_job` 1、`tool_options` 1、`studio_overlay` 1、`studio_host` 1、`dialog` 1、`dll_search` 1）を足した数と合う。MCP と CLI の配線の試験は、既存の試験の中に足したので数は増えない。標準エラーの `failed command` の行は分岐元と同じ 3 つで、試験が出した記録の見出し（失敗ではない）。
 - T025: x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos の `zig build -Dtarget=<t>` がすべて終了コード 0。

@@ -73,7 +73,7 @@ zvr_export_media failed: <理由>. tried ffmpeg: <候補の並び><PATH の注�
 
 - 起動するプログラム: `<システムのフォルダ>\WindowsPowerShell\v1.0\powershell.exe`。システムのフォルダは `std.os.windows.getSystemDirectoryWtf16Le()` の値。
 - 引数（`-NoProfile`・`-STA`・`-Command` とスクリプト）は今と同じ。
-- そのパスにファイルが無いときは起動せず、今の「起動に失敗したとき」と同じく次の手段（アプリ内ピッカー）へ進む。
+- そのパスにファイルが無いときは起動に失敗するので、今の「起動に失敗したとき」と同じく次の手段（アプリ内ピッカー）へ進む（前もってファイルの有無は見ない）。システムのフォルダが取れないときは、PowerShell を起動しない。
 - 画面の順（エクスプローラーの形 → フォルダーの参照 → PowerShell → アプリ内ピッカー）は今と同じ。
 
 ## 6. Windows の DLL を探す順
