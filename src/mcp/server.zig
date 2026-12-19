@@ -2472,10 +2472,8 @@ fn writeWriteFailure(
     failure: *const video_exporter.WriteFailure,
 ) !void {
     var sentence_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-    const marked = video_exporter.formatWriteFailure(&sentence_buf, err, failure) orelse return err;
-    // The sentence is shared with the GUI: no break or join mark here (023 FR-015).
-    var plain_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-    const sentence = @import("ui").phrase_break.stripMarks(&plain_buf, marked);
+    // The sentence is shared with the GUI: without its marks here (023 FR-015).
+    const sentence = video_exporter.formatWriteFailureText(&sentence_buf, err, failure) orelse return err;
     writeToolFailedSentence(out_w, id_val, tool, sentence) catch |e| switch (e) {
         error.MessageTooLong => return err,
         else => return e,

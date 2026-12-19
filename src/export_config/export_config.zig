@@ -408,16 +408,62 @@ pub const svg_over_limit_buf_len = 512;
 /// when `failure` holds no record of `err`, the error has no sentence, or
 /// `buf` is too small (`write_failure_buf_len` never is).
 pub fn formatWriteFailure(buf: []u8, err: anyerror, failure: *const WriteFailure) ?[]const u8 {
+    return formatWriteFailureMarks(buf, err, failure, .keep);
+}
+
+/// `formatWriteFailure` for CLI and MCP: the GUI's break and join marks
+/// (U+200B, U+2060) are dropped from the fixed parts, and the path is kept as
+/// it is (023 FR-015).
+pub fn formatWriteFailureText(buf: []u8, err: anyerror, failure: *const WriteFailure) ?[]const u8 {
+    return formatWriteFailureMarks(buf, err, failure, .drop);
+}
+
+fn formatWriteFailureMarks(buf: []u8, err: anyerror, failure: *const WriteFailure, marks: enum { keep, drop }) ?[]const u8 {
     if (!failure.recorded) return null;
     const name = @errorName(err);
     if (!std.mem.eql(u8, name, failure.err_name)) return null;
     for (write_failure_causes) |cause| {
         for (cause.names) |n| {
             if (!std.mem.eql(u8, n, name)) continue;
-            return std.fmt.bufPrint(buf, "{s}: {s}（{s}）", .{ cause.prefix, failure.path(), name }) catch null;
+            var prefix_buf: [128]u8 = undefined;
+            const prefix = switch (marks) {
+                .keep => cause.prefix,
+                .drop => withoutMarks(&prefix_buf, cause.prefix),
+            };
+            return std.fmt.bufPrint(buf, "{s}: {s}（{s}）", .{ prefix, failure.path(), name }) catch null;
         }
     }
     return null;
+}
+
+/// `s` without U+200B and U+2060, written to `buf` (truncated to `buf.len`).
+/// The same as `ui.phrase_break.stripMarks`, which this module cannot import.
+fn withoutMarks(buf: []u8, s: []const u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const zwsp = "\u{200B}";
+        const wj = "\u{2060}";
+        if (std.mem.startsWith(u8, s[i..], zwsp) or std.mem.startsWith(u8, s[i..], wj)) {
+            i += 3;
+            continue;
+        }
+        if (n == buf.len) break;
+        buf[n] = s[i];
+        n += 1;
+        i += 1;
+    }
+    return buf[0..n];
+}
+
+test "023 FR-015: formatWriteFailureText keeps the marks of the path and drops those of the fixed parts" {
+    var f: WriteFailure = .{};
+    recordWriteFailure(&f, "/data/a\u{200B}b\u{2060}c", error.NoSpaceLeft);
+    var buf: [write_failure_buf_len]u8 = undefined;
+    try std.testing.expectEqualStrings("ディスクの空きが足りません: /data/a\u{200B}b\u{2060}c（NoSpaceLeft）", formatWriteFailureText(&buf, error.NoSpaceLeft, &f).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), formatWriteFailureText(&buf, error.AccessDenied, &f));
+    var plain: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("切り替えの前", withoutMarks(&plain, "切り\u{2060}替えの\u{200B}前"));
 }
 
 /// Entry whose option name `formatUnknownExtension` uses (`--format` / `format`).

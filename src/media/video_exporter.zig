@@ -54,6 +54,7 @@ pub const write_failure_buf_len = export_config.write_failure_buf_len;
 pub const unknown_extension_buf_len = export_config.unknown_extension_buf_len;
 pub const svg_over_limit_buf_len = export_config.svg_over_limit_buf_len;
 pub const formatWriteFailure = export_config.formatWriteFailure;
+pub const formatWriteFailureText = export_config.formatWriteFailureText;
 pub const MessageEntry = export_config.MessageEntry;
 pub const formatUnknownExtension = export_config.formatUnknownExtension;
 pub const hasTimeline = export_config.hasTimeline;

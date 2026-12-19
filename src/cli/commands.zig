@@ -1929,10 +1929,9 @@ fn runExport(
         // Before the write failure: `FfmpegFailed` records the removed video too.
         if (try writeFfmpegFailure(gpa, stderr, err, cfg, resolved_format, output_path)) return 1;
         var msg_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-        const msg = video_exporter.formatWriteFailure(&msg_buf, err, &write_failure) orelse @errorName(err);
-        // The sentence is shared with the GUI: no break or join mark here (023 FR-015).
-        var plain_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-        try stderr.print("error: export failed: {s}\n", .{@import("ui").phrase_break.stripMarks(&plain_buf, msg)});
+        // The sentence is shared with the GUI: without its marks here (023 FR-015).
+        const msg = video_exporter.formatWriteFailureText(&msg_buf, err, &write_failure) orelse @errorName(err);
+        try stderr.print("error: export failed: {s}\n", .{msg});
         try stderr.flush();
         return 1;
     };
