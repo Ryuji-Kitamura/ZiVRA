@@ -26,6 +26,10 @@ ZiVRA は GNU General Public License v3.0 or later（GPL-3.0-or-later）で配�
 - SVT-AV1 4.3.0（FFmpeg に静的リンク。AV1 のエンコーダ）
   - ライセンス: BSD 3-Clause Clear と Alliance for Open Media の特許の許諾（`licenses/SVT-AV1-LICENSE.md`・`licenses/SVT-AV1-PATENTS.md`）
   - 入手先: https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v4.3.0/SVT-AV1-v4.3.0.tar.gz
+- BudouX v0.11.0 の日本語のモデル（`assets/budoux/ja.json`。GUI の折り返しで文節の切れ目を見つけるのに使います）
+  - ライセンス: Apache License 2.0（`licenses/BudouX-LICENSE.txt`）。モデルの学習に使われた KNB コーパスは 3 条項 BSD（`licenses/KNBC-LICENSE.txt`）
+  - ZiVRA の実行ファイルに、ビルドのときに表に直して埋め込んでいます。切れ目の計算は、BudouX の Python の `parse_boundaries` を Zig に書き直したものです。
+  - 入手先: https://github.com/google/budoux/blob/v0.11.0/budoux/models/ja.json（sha256 `bbfb3a6e3bcfd4e808ce6cbd65518cfa4730d398de40692e0f7057d4d01b4dc3`）
 
 同梱の FFmpeg は LGPL の構成でビルドしています（`--enable-gpl` と `--enable-nonfree` は使っていません）。入っているエンコーダは VP9（libvpx）と AV1（SVT-AV1・libaom）だけで、x264・x265 と、FFmpeg 自身の H.264・HEVC のデコーダとパーサーは入っていません。
 
