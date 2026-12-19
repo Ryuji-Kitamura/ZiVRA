@@ -10828,6 +10828,30 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
     try t063Invariants(&overlay);
 }
 
+test "023 FR-013: with the real font the marks take no width and add no vertices" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.frame_scale = 1.0;
+    const plain = "切り替え";
+    const marked = [_][]const u8{ "切り\u{2060}替え", "切り\u{200B}替え" };
+    const plain_w = (try overlay.measureText(plain, 12, false)).width;
+    const box = Rect{ .x = 10.0, .y = 10.0, .w = 200.0, .h = 20.0 };
+    overlay.vertices.clearRetainingCapacity();
+    try overlay.emitTextVCenteredLeft(box, 0.0, plain, 12, .{ 1, 1, 1, 1 }, false);
+    const plain_v = overlay.vertices.items.len;
+    try std.testing.expect(plain_v > 0);
+    for (marked) |m| {
+        try std.testing.expectEqual(plain_w, (try overlay.measureText(m, 12, false)).width);
+        overlay.vertices.clearRetainingCapacity();
+        try overlay.emitTextVCenteredLeft(box, 0.0, m, 12, .{ 1, 1, 1, 1 }, false);
+        try std.testing.expectEqual(plain_v, overlay.vertices.items.len);
+    }
+}
+
 test "023 SC-006: the wrapped GUI texts stay within the line limits of their places" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;

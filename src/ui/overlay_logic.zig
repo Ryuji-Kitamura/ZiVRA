@@ -249,6 +249,8 @@ pub fn breakLevelAt(text: []const u8, pos: usize) BreakLevel {
     if (has_join_mark or b == ' ') return .none;
     if (isLineStartForbidden(b) or isLineEndForbidden(prev)) return .none;
     if (isRunChar(prev) and isRunChar(b)) return if (isRunSeparator(prev)) .run_separator else .none;
+    // "3行": a number, then a Japanese unit with no space (spec edge cases).
+    if (prev >= '0' and prev <= '9' and isJapaneseUnit(b)) return .none;
     if (prev == ' ' and a_start > 0) {
         // "30 fps", "3 行": a number, one space, then a unit (research R11).
         var k = prevCodepointStart(text, a_start);
@@ -565,6 +567,14 @@ test "023 research R11: a number and its unit stay together" {
     _ = wrapByEstimate("最大は 3 行まで", 10, 55.0, &lines);
     try std.testing.expectEqualStrings("最大は ", lines[0]);
     try std.testing.expect(std.mem.startsWith(u8, lines[1], "3 行"));
+}
+
+// max_w 44 -> limit 40.48: "最大3" is 36 wide, "最大3行" is 46.
+test "023 spec edge case: a number and its unit stay together without a space too" {
+    var lines: [8][]const u8 = undefined;
+    _ = wrapByEstimate("最大3行まで", 10, 44.0, &lines);
+    try std.testing.expectEqualStrings("最大", lines[0]);
+    try std.testing.expect(std.mem.startsWith(u8, lines[1], "3行"));
 }
 
 test "023: random texts keep every character, stay within the width and use at most out.len lines" {
