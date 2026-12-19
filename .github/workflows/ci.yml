@@ -1,0 +1,120 @@
+name: CI
+
+# Checks for pull requests and for master: the test suite on Linux (lavapipe
+# with the Vulkan validation layer), the five cross builds, and one start of
+# zvr.exe on Windows. Standard GitHub-hosted runners, free for this public
+# repository.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.17.1
+  # Same tarball and checksum as tools/devenv/Dockerfile.
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+
+jobs:
+  test:
+    name: zig build test (Linux, lavapipe)
+    runs-on: ubuntu-latest
+    # The same Ubuntu as tools/devenv/Dockerfile, so Mesa and the validation
+    # layer match the local runs.
+    container: ubuntu:26.04
+    timeout-minutes: 45
+    steps:
+      - name: Install the packages of tools/devenv/Dockerfile that the tests use
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils git bash python3 \
+            ffmpeg \
+            glslang-tools spirv-tools \
+            libvulkan1 mesa-vulkan-drivers vulkan-validationlayers \
+            libxcb1
+
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          ln -s /opt/zig/zig /usr/local/bin/zig
+          zig version
+
+      - name: zig build test
+        # Run as a non-root user, as the local docker runs do (uid 1000).
+        run: |
+          set -eu
+          useradd -m ci
+          chown -R ci "$GITHUB_WORKSPACE"
+          su ci -c "cd '$GITHUB_WORKSPACE' && zig build test --summary all"
+
+  cross-build:
+    name: zig build -Dtarget=${{ matrix.target }}
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-linux, aarch64-linux, x86_64-windows, aarch64-macos, x86_64-macos]
+    steps:
+      - name: Install the shader tools and Zig's download tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils git glslang-tools spirv-tools
+
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          ln -s /opt/zig/zig /usr/local/bin/zig
+
+      - name: Build
+        run: zig build -Dtarget=${{ matrix.target }}
+
+      - name: Keep zvr.exe for the Windows start check
+        if: matrix.target == 'x86_64-windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zvr-x86_64-windows
+          path: zig-out/bin/zvr.exe
+          retention-days: 3
+
+  windows-start:
+    name: Start zvr.exe on Windows
+    needs: cross-build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zvr-x86_64-windows
+          path: bin
+
+      - name: Start zvr.exe --version from a separate working folder
+        shell: pwsh
+        run: |
+          # The start of main (021: DLL search order) runs on real Windows.
+          # zvr.exe is a GUI-subsystem program, so wait for it and check the exit code.
+          $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\zvr-cwd"
+          $exe = (Resolve-Path bin\zvr.exe).Path
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory $work.FullName -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "zvr.exe --version exited with $($p.ExitCode)" }
