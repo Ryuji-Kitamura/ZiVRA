@@ -74,6 +74,9 @@ pub const StudioWindowOptions = struct {
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
     /// Internal loader performance settings (`015`: threads, LRU budget, prefetch).
     perf: step_lru_cache.LoaderPerfConfig = .{},
+    /// `ffmpeg_locator.Resolved.path_missing`: 「探した場所」 says `PATH` had no
+    /// `ffmpeg.exe` (021 FR-004).
+    ffmpeg_path_missing: bool = false,
 };
 
 /// Summary metrics returned when `runStudioWindow` exits.
@@ -2097,6 +2100,8 @@ const StudioHost = struct {
     pending_fallback: ?studio_overlay.ExportRequest = null,
     /// Where GUI video exports look for ffmpeg (`StudioOptions.ffmpeg_candidates`).
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
+    /// `StudioWindowOptions.ffmpeg_path_missing`.
+    ffmpeg_path_missing: bool = false,
     /// The in-app picker is the fallback of ［+ ファイル追加］ / ［+ フォルダ追加］:
     /// its next `load_path` adds a layer instead of replacing the layers.
     /// Cleared when the picker closes.
@@ -2977,7 +2982,7 @@ fn handleStudioUiAction(
             if (studioVideoOutputCheck(io, gpa, req, overlay, text)) return;
             // `012` FR-001: a video whose ffmpeg cannot encode it asks first;
             // nothing is rendered or written.
-            if (studioVideoPrecheck(io, gpa, req.settings, host.ffmpeg_candidates)) |prompt| {
+            if (studioVideoPrecheck(io, gpa, req.settings, host.ffmpeg_candidates, host.ffmpeg_path_missing)) |prompt| {
                 overlay.showExportFallbackPrompt(prompt);
                 host.pending_fallback = req;
                 // `ffmpeg -encoders` ran (blocking).
@@ -3344,12 +3349,13 @@ fn studioVideoPrecheck(
     gpa: std.mem.Allocator,
     settings: studio_overlay.ExportSettings,
     candidates: []const ffmpeg_locator.Candidate,
+    path_missing: bool,
 ) ?studio_overlay.FallbackPrompt {
     if (settings.format.kind() != .video) return null;
     const codec = video_exporter.resolveVideoCodec(settings.format, settings.video_codec) catch return null;
-    const check = ffmpeg_job.checkVideoFfmpeg(candidates, codec, ffmpeg_job.ProbeCtx{ .io = io, .gpa = gpa }, ffmpeg_job.probeWithCtx);
+    const check = ffmpeg_job.checkVideoFfmpeg(candidates, codec, builtin.os.tag == .windows, ffmpeg_job.ProbeCtx{ .io = io, .gpa = gpa }, ffmpeg_job.probeWithCtx);
     if (check.usable()) return null;
-    return studio_overlay.FallbackPrompt.init(check.reason, codec, check.tried);
+    return studio_overlay.FallbackPrompt.init(check.reason, codec, check.tried, path_missing);
 }
 
 /// The `confirm_fallback` prompt for a video export that returned `reason`
@@ -3361,10 +3367,11 @@ fn studioFallbackPromptAfter(
     reason: video_exporter.FallbackReason,
     settings: studio_overlay.ExportSettings,
     candidates: []const ffmpeg_locator.Candidate,
+    path_missing: bool,
 ) ?studio_overlay.FallbackPrompt {
     const codec = video_exporter.resolveVideoCodec(settings.format, settings.video_codec) catch return null;
-    const check = ffmpeg_job.checkVideoFfmpeg(candidates, codec, ffmpeg_job.ProbeCtx{ .io = io, .gpa = gpa }, ffmpeg_job.probeWithCtx);
-    return studio_overlay.FallbackPrompt.init(reason, codec, check.tried);
+    const check = ffmpeg_job.checkVideoFfmpeg(candidates, codec, builtin.os.tag == .windows, ffmpeg_job.ProbeCtx{ .io = io, .gpa = gpa }, ffmpeg_job.probeWithCtx);
+    return studio_overlay.FallbackPrompt.init(reason, codec, check.tried, path_missing);
 }
 
 /// Shows the export failure modal with `fmt`, or a toast if that runs out of memory.
@@ -3424,7 +3431,7 @@ fn exportFromStudioModal(
     win_h: u32,
     ffmpeg_candidates: []const ffmpeg_locator.Candidate,
 ) StudioExportExit {
-    return exportFromStudioModalFitted(vk, presenter, io, gpa, req, overlay, ctrl, loader, cam, null, text, win_w, win_h, ffmpeg_candidates);
+    return exportFromStudioModalFitted(vk, presenter, io, gpa, req, overlay, ctrl, loader, cam, null, text, win_w, win_h, ffmpeg_candidates, false);
 }
 
 /// `exportFromStudioModal` for a screen camera last fitted at `fit_aspect`
@@ -3445,6 +3452,8 @@ fn exportFromStudioModalFitted(
     win_w: u32,
     win_h: u32,
     ffmpeg_candidates: []const ffmpeg_locator.Candidate,
+    /// `StudioWindowOptions.ffmpeg_path_missing`, for the 「探した場所」 of the prompt.
+    ffmpeg_path_missing: bool,
 ) StudioExportExit {
     const format = req.settings.format;
     const desired_path = video_exporter.buildOutputPathAlloc(gpa, req.dir, req.file_name, format) catch |err| {
@@ -3536,7 +3545,7 @@ fn exportFromStudioModalFitted(
             else => null,
         };
         if (fallback_reason) |reason| {
-            if (studioFallbackPromptAfter(io, gpa, reason, req.settings, ffmpeg_candidates)) |prompt| {
+            if (studioFallbackPromptAfter(io, gpa, reason, req.settings, ffmpeg_candidates, ffmpeg_path_missing)) |prompt| {
                 overlay.showExportFallbackPrompt(prompt);
                 exit.fallback_prompt = true;
                 return exit;
@@ -5847,6 +5856,43 @@ fn test012Absent(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
     try std.testing.expectError(error.FileNotFound, dir.statFile(io, name, .{}));
 }
 
+test "021 FR-004: the GUI prompt names a PATH without ffmpeg.exe (StudioWindowOptions.ffmpeg_path_missing)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [4096]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "out");
+    const data_dir = try std.fs.path.join(gpa, &.{ root, "data" });
+    defer gpa.free(data_dir);
+    const out_dir = try std.fs.path.join(gpa, &.{ root, "out" });
+    defer gpa.free(out_dir);
+    const steps = try testWriteGuiCubeSeries(io, gpa, data_dir, 3);
+    defer testFreePaths(gpa, steps);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, steps);
+    defer env.deinit();
+    // As `runStudioWindow` builds it from `StudioWindowOptions` (Windows, nothing bundled).
+    const opts: StudioWindowOptions = .{ .ffmpeg_candidates = &.{}, .ffmpeg_path_missing = true };
+    var host: StudioHost = .{ .ffmpeg_candidates = opts.ffmpeg_candidates, .ffmpeg_path_missing = opts.ffmpeg_path_missing };
+    defer host.dropUndo(gpa);
+
+    env.overlay.openExportModal(.video);
+    env.overlay.export_settings.setFormat(.mp4);
+    try env.overlay.setExportDir(out_dir);
+    try env.overlay.setExportFileName("clip");
+    try test012Submit(&env, &host);
+    try std.testing.expectEqual(studio_overlay.ExportModalPhase.confirm_fallback, env.overlay.exportModalPhase());
+    const prompt = env.overlay.export_fallback.?;
+    try std.testing.expectEqual(video_exporter.FallbackReason.ffmpeg_not_found, prompt.reason);
+    try std.testing.expectEqual(@as(u8, 0), prompt.tried_count);
+    try std.testing.expect(prompt.path_missing);
+    try std.testing.expectEqual(@as(usize, 1), prompt.lineCount());
+}
+
 test "GUI export asks before a video no ffmpeg can encode: PNG sequence, ［やめる］・Esc・scrim keep the settings, a failure in the middle asks again (012 T011, FR-001..FR-004, SC-001)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -6254,7 +6300,7 @@ fn testT087ExportPng(env: *GuiExportTestEnv, root: []const u8, name: []const u8,
     defer screen.deinit();
     var p = screen.presenter();
     env.overlay.beginExportProgress();
-    _ = exportFromStudioModalFitted(&env.ctx, &p, env.io, env.gpa, .{ .settings = settings, .dir = root, .file_name = name }, &env.overlay, &env.ctrl, &env.loader, &env.cam, fit_aspect, env.text(), 1280, 720, &unused_ffmpeg);
+    _ = exportFromStudioModalFitted(&env.ctx, &p, env.io, env.gpa, .{ .settings = settings, .dir = root, .file_name = name }, &env.overlay, &env.ctrl, &env.loader, &env.cam, fit_aspect, env.text(), 1280, 720, &unused_ffmpeg, false);
     const path = try env.expectCompleted(name);
     return std.Io.Dir.cwd().readFileAlloc(env.io, path, env.gpa, .limited(1024 * 1024));
 }
@@ -10403,7 +10449,7 @@ pub fn runStudioWindow(
 
     var catalog: StudioCatalog = .{};
     var layer_rows: StudioLayerRows = .{};
-    var host: StudioHost = .{ .ffmpeg_candidates = opts.ffmpeg_candidates };
+    var host: StudioHost = .{ .ffmpeg_candidates = opts.ffmpeg_candidates, .ffmpeg_path_missing = opts.ffmpeg_path_missing };
     defer host.dropUndo(gpa);
     const text = StudioText{
         .label_buf = &dataset_label_buf,
@@ -11039,7 +11085,7 @@ pub fn runStudioWindow(
                         var presenter = target.presenter(real_clock.clock());
                         // 「3D 表示の大きさ」 is the scene area's physical size (SC-011-11).
                         const scene = studioSceneRect(&overlay, draw_ui_state);
-                        const exit = exportFromStudioModalFitted(vk, &presenter, io, gpa, req, &overlay, &ctrl, &loader, &cam, host.fit_aspect, text, scene.w, scene.h, opts.ffmpeg_candidates);
+                        const exit = exportFromStudioModalFitted(vk, &presenter, io, gpa, req, &overlay, &ctrl, &loader, &cam, host.fit_aspect, text, scene.w, scene.h, opts.ffmpeg_candidates, opts.ffmpeg_path_missing);
                         // Read after the last drain in `leave`, so a late resize counts.
                         if (target.needs_recreate) {
                             const fb = win.framebufferSize();

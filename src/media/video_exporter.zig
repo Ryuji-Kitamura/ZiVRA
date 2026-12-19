@@ -437,6 +437,11 @@ test "ExportConfig validation rejects out-of-range dimensions, fps, frame_count,
     try validateConfig(.{}, "out.png", 1);
 }
 
+test "021 FR-003: no ffmpeg candidate is a valid config; an empty path is not" {
+    try validateConfig(.{ .ffmpeg_candidates = &.{} }, "out.png", 1);
+    try std.testing.expectError(error.InvalidExportConfig, validateConfig(.{ .ffmpeg_candidates = &.{.{ .path = "", .source = .bundled }} }, "out.png", 1));
+}
+
 test "resolveSequenceDirAlloc strips extension and appends _frames" {
     const gpa = std.testing.allocator;
 
@@ -535,15 +540,15 @@ test "chooseFfmpeg follows EXP-014: explicit alone, else first with the encoder"
         .{ .path = "/usr/bin/ffmpeg", .source = .path },
     };
     // AV1: the bundled build has it.
-    const av1 = chooseFfmpeg(&auto, .av1, {}, Fake.probe);
+    const av1 = chooseFfmpeg(&auto, .av1, false, {}, Fake.probe);
     try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.bundled, av1.encoded.ffmpeg.source);
     try std.testing.expectEqual(VideoEncoder.libsvtav1, av1.encoded.encoder);
     // H.264: not bundled, so PATH is used (C5 / US3).
-    const h264 = chooseFfmpeg(&auto, .h264, {}, Fake.probe);
+    const h264 = chooseFfmpeg(&auto, .h264, false, {}, Fake.probe);
     try std.testing.expectEqualStrings("/usr/bin/ffmpeg", h264.encoded.ffmpeg.path);
     try std.testing.expectEqual(VideoEncoder.libx264, h264.encoded.encoder);
     // H.265: nobody has it -> encoder_unavailable, reporting the last that answered.
-    const h265 = chooseFfmpeg(&auto, .h265, {}, Fake.probe);
+    const h265 = chooseFfmpeg(&auto, .h265, false, {}, Fake.probe);
     try std.testing.expectEqual(FallbackReason.encoder_unavailable, h265.fallback.reason);
     try std.testing.expectEqualStrings("/usr/bin/ffmpeg", h265.fallback.ffmpeg.?.path);
     // Bundled missing (not started): PATH is still tried.
@@ -551,15 +556,15 @@ test "chooseFfmpeg follows EXP-014: explicit alone, else first with the encoder"
         .{ .path = "/nowhere/ffmpeg", .source = .bundled },
         .{ .path = "/usr/bin/ffmpeg", .source = .path },
     };
-    try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.path, chooseFfmpeg(&no_bundle, .av1, {}, Fake.probe).encoded.ffmpeg.source);
+    try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.path, chooseFfmpeg(&no_bundle, .av1, false, {}, Fake.probe).encoded.ffmpeg.source);
     // Explicit without the encoder: no other place is tried.
     const explicit = [_]ffmpeg_locator.Candidate{.{ .path = "/opt/vp9only/ffmpeg", .source = .option }};
-    const ex = chooseFfmpeg(&explicit, .av1, {}, Fake.probe);
+    const ex = chooseFfmpeg(&explicit, .av1, false, {}, Fake.probe);
     try std.testing.expectEqual(FallbackReason.encoder_unavailable, ex.fallback.reason);
     try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.option, ex.fallback.ffmpeg.?.source);
     // Explicit that does not start: ffmpeg_not_found, naming it.
     const gone = [_]ffmpeg_locator.Candidate{.{ .path = "/nowhere/ffmpeg", .source = .env }};
-    const g = chooseFfmpeg(&gone, .vp9, {}, Fake.probe);
+    const g = chooseFfmpeg(&gone, .vp9, false, {}, Fake.probe);
     try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, g.fallback.reason);
     try std.testing.expectEqualStrings("/nowhere/ffmpeg", g.fallback.ffmpeg.?.path);
 }
@@ -1528,6 +1533,25 @@ test "exportMedia writes JPG, SVG, APNG, GIF, Animated SVG, and WebM-or-fallback
     try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, res_missing.fallback_reason);
     try std.testing.expectEqualStrings("zvr-no-such-ffmpeg-binary-for-test", res_missing.ffmpeg.?.path);
     try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.env, res_missing.ffmpeg.?.source);
+
+    // 021 FR-003: with no ffmpeg candidate (Windows, nothing bundled or on
+    // PATH), built-in formats still export; video is "ffmpeg not found" and a
+    // PNG-sequence fallback names no ffmpeg (`contracts/messages.md` 2a).
+    var none_cfg = anim;
+    none_cfg.ffmpeg_candidates = &.{};
+    var res_none_gif = try exportMedia(io, gpa, &seq, &vk, &overlay, tmp_dir ++ "/none.gif", none_cfg, null);
+    defer res_none_gif.deinit(gpa);
+    try std.testing.expectEqual(ExportFormat.gif, res_none_gif.actual_format);
+    try std.testing.expectEqual(@as(?ffmpeg_locator.Candidate, null), res_none_gif.ffmpeg);
+    var none_fail = none_cfg;
+    none_fail.ffmpeg_fallback = .fail;
+    try std.testing.expectError(error.FfmpegNotFound, exportMedia(io, gpa, &seq, &vk, &overlay, tmp_dir ++ "/none_fail.mp4", none_fail, null));
+    var res_none_mp4 = try exportMedia(io, gpa, &seq, &vk, &overlay, tmp_dir ++ "/none.mp4", none_cfg, null);
+    defer res_none_mp4.deinit(gpa);
+    try std.testing.expectEqual(ExportFormat.png_sequence, res_none_mp4.actual_format);
+    try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, res_none_mp4.fallback_reason);
+    try std.testing.expectEqual(@as(?ffmpeg_locator.Candidate, null), res_none_mp4.ffmpeg);
+    try std.testing.expectEqual(@as(u32, 3), res_none_mp4.frames_written);
 
     try std.testing.expectEqual(@as(u32, 0), vk.validationErrorCount());
 }

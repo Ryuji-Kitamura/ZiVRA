@@ -74,6 +74,16 @@ jobs:
             Write-Warning "Failed to download ffmpeg.exe: $_"
           }
 
+      - name: Start zvr.exe once from a separate working folder
+        shell: pwsh
+        run: |
+          # 021: the start of main (DLL search order) runs on real Windows.
+          # zvr.exe is a GUI-subsystem program, so wait for it and check the exit code.
+          $work = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\zvr-cwd"
+          $exe = (Resolve-Path dist\win64\zvr.exe).Path
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory $work.FullName -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "zvr.exe --version exited with $($p.ExitCode)" }
+
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
