@@ -77,13 +77,15 @@ pub fn stepDatasetFormat(
             return sniffLegacyDatasetLabel(mf.data);
         },
         .zip_entry => |ze| {
-            const arc = &(seq.zip_archive orelse return "vtk_legacy");
+            const b = seq.backing orelse return "vtk_legacy";
+            const arc = &(b.zip_archive orelse return "vtk_legacy");
             const raw = arc.extractEntryAlloc(gpa, ze, .{}) catch return "vtk_legacy";
             defer gpa.free(raw);
             return sniffLegacyDatasetLabel(raw);
         },
         .tar_entry => |te| {
-            const arc = &(seq.tar_archive orelse return "vtk_legacy");
+            const b = seq.backing orelse return "vtk_legacy";
+            const arc = &(b.tar_archive orelse return "vtk_legacy");
             return sniffLegacyDatasetLabel(arc.entryBytes(te));
         },
         .owned_bytes => |raw| return sniffLegacyDatasetLabel(raw),

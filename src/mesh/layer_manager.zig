@@ -556,6 +556,9 @@ pub const Layer = struct {
     raw_bbox: soa.BoundingBox = .empty,
     /// Single-step parsed `SoaMesh` cache (`FR-004`).
     step_cache: LayerStepCache = .{},
+    /// Monotonically incremented on every `replaceSeq` so unlocked worker parses
+    /// can detect stale results (`015` FR-009).
+    seq_gen: u64 = 0,
     /// The layer has no time axis of the name given last to
     /// `LayerManager.applyTimeAxisByName` and keeps the step order (`013` FR-032).
     time_axis_missing: bool = false,
@@ -721,6 +724,7 @@ pub const LayerManager = struct {
         layer.step_cache.clear(gpa);
         layer.seq.deinit();
         layer.seq = new_seq;
+        layer.seq_gen += 1;
         layer.uploaded_step = null;
         layer.stats.step_count = @max(new_seq.stepCount(), 1);
         if (scalar_field_count) |count| {
@@ -1901,4 +1905,21 @@ test "013 T042 the swatches are the 10 colors of contracts 9 with every auto tin
     try mgr.setTintSwatchIndex(1, 12);
     try std.testing.expectEqual(studio_swatch_palette[2], mgr.layers.items[1].appearance.tint_rgb);
     try std.testing.expectError(error.IndexOutOfBounds, mgr.setTintSwatchIndex(7, 0));
+}
+
+test "015 FR-009: Layer.seq_gen starts at 0 and increments on every replaceSeq" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+
+    _ = try testAddLayer(&mgr, gpa, 2, "a.vtk");
+    try std.testing.expectEqual(@as(u64, 0), mgr.layers.items[0].seq_gen);
+
+    const new_seq1 = try testSequence(gpa, 3);
+    try mgr.replaceSeq(gpa, 0, new_seq1, null);
+    try std.testing.expectEqual(@as(u64, 1), mgr.layers.items[0].seq_gen);
+
+    const new_seq2 = try testSequence(gpa, 1);
+    try mgr.replaceSeq(gpa, 0, new_seq2, null);
+    try std.testing.expectEqual(@as(u64, 2), mgr.layers.items[0].seq_gen);
 }
