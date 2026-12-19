@@ -2,7 +2,7 @@
 # Checks the Quint models under specs/ with the arguments recorded in each
 # feature's quickstart.md / tasks.md.
 #
-#   tools/quint-check.sh [--verify] [model.qnt ...]
+#   tools/quint-check.sh [--verify] [--steps N] [model.qnt ...]
 #
 # For each model (all of them when none is given):
 #   1. quint typecheck
@@ -11,7 +11,10 @@
 #      (a witness says "this state is never reached"; a violation shows the
 #      model does reach it)
 #   4. with --verify: quint verify --invariant=allInvariants (Apalache, needs
-#      Java and a network on the first run; 011/013 take a few minutes)
+#      Java and a network on the first run; 011/013 take a few minutes).
+#      The steps are the ones recorded for repeated runs; after changing a
+#      model, pass the larger count its feature records (011: 10, 012: 20)
+#      with --steps N, which applies to every model given.
 #
 # Run it where quint is on PATH, such as the zvr-dev image. The models are
 # copied to a temporary folder, because verify writes _apalache-out next to them.
@@ -19,14 +22,18 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 verify=0
+steps=""
 models=()
-for a in "$@"; do
-  case "$a" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --verify) verify=1 ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
-    *) models+=("$a") ;;
+    --steps) steps="${2:?--steps needs a number}"; shift ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) models+=("$1") ;;
   esac
+  shift
 done
+case "$steps" in ''|*[!0-9]*) [ -z "$steps" ] || { echo "--steps needs a number" >&2; exit 2; } ;; esac
 if [ "${#models[@]}" -eq 0 ]; then
   mapfile -t models < <(cd "$root" && git ls-files 'specs/*.qnt')
 fi
@@ -48,11 +55,14 @@ failed=0
 note() { printf '%-60s %s\n' "$1" "$2"; }
 
 for m in "${models[@]}"; do
-  rel="${m#"$root"/}"
-  src="$root/$rel"
+  # A path that exists as given (such as a copy outside the repository) is
+  # used as it is; otherwise it is taken from the repository root.
+  if [ -f "$m" ]; then src="$(cd "$(dirname "$m")" && pwd)/$(basename "$m")"; else src="$root/$m"; fi
+  rel="${src#"$root"/}"
   [ -f "$src" ] || { note "$rel" "FAIL (no such file)"; failed=1; continue; }
   args_for "$rel"
-  dir="$work/$(dirname "$rel")"
+  [ -z "$steps" ] || verify_steps="$steps"
+  dir="$work/$(dirname "${rel#/}")"
   mkdir -p -- "$dir"
   cp -- "$src" "$dir/"
   q="$dir/$(basename "$rel")"
