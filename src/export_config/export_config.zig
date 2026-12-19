@@ -435,7 +435,7 @@ pub fn formatUnknownExtension(buf: []u8, path: []const u8, entry: MessageEntry) 
         .cli => "--format",
         .mcp => "format",
     };
-    const hint = if (pathExtension(path, native_path_type).len == 0) "フォルダに書くときは、末尾に / を付けてください。" else "";
+    const hint = if (pathExtension(path, native_path_type).len == 0) "フォルダに書くときは、出力の末尾に / を付けてください。" else "";
     const head = "出力の拡張子から形式を決められません: ";
     const ellipsis = "…";
     const args = .{ option, hint };

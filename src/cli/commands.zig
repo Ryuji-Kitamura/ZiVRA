@@ -3852,7 +3852,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
             const want = try std.fmt.allocPrint(gpa, "error: export failed: 出力の拡張子から形式を決められません: {s}（UnknownOutputExtension）。--format で形式を指定してください。{s}\n", .{
                 out,
-                if (case.hint) "フォルダに書くときは、末尾に / を付けてください。" else "",
+                if (case.hint) "フォルダに書くときは、出力の末尾に / を付けてください。" else "",
             });
             defer gpa.free(want);
             try std.testing.expectEqualStrings(want, err_aw.written());
