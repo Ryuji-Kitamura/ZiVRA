@@ -29,12 +29,54 @@
 
 - [X] T011 `specs/current/spec.md` の末尾に「023 の反映で分かった、main からの変化」の節を足す（変わった出力は、日本語の文言と GUI の折り返しの位置だけであること、FR-004 の部分は変わらないこと）。根拠: FR-011
 - [X] T012 空のキャッシュで `zig build test --summary all`、5 つのクロスビルド、`tools/quint-check.sh` を流し、結果を「記録」に書く。`wording.md` の件数と、変わった文字列の数が合うことを確かめる。根拠: SC-002〜SC-005
-- [ ] T013 GUI の目で見る確かめ（quickstart の 7）は利用者に頼む。根拠: quickstart
+- [ ] T013 GUI の目で見る確かめ（quickstart の 7）は利用者に頼む。根拠: quickstart（2026-12-20: 1 回目の実装を利用者が見て、語の途中の改行が見つかった。2 回目の確かめは T030 に引き継ぐ）
+
+## 2 回目（2026-12-20。文節の切れ目と印。spec の FR-012〜FR-015、research の R7〜R13）
+
+T014〜T030 は、1 回目（T001〜T013）のあとに足した。T003 の `BreakKind` は、T021 で `data-model.md` の BreakLevel に置き換える。
+
+## Phase 6: Setup（モデルとライセンス）
+
+- [ ] T014 BudouX の固定の版（リリースのタグ）を決め、その版の `budoux/models/ja.json` を `assets/budoux/ja.json` に置く。版・入手先の URL・sha256 を「記録」に書く。根拠: research R7・R9、`data-model.md` の PhraseModel（版と sha256）
+- [ ] T015 [P] `licenses/BudouX-LICENSE.txt`（BudouX のリポジトリの LICENSE、Apache-2.0）と `licenses/KNBC-LICENSE.txt`（KNB コーパスの `README.txt` の「ライセンス」の節。著作権表示・条件・免責をそのまま）を置く。根拠: FR-014
+- [ ] T016 GUI で折り返す、コードに固定で書いた日本語の文を洗い出し、`src/ui/testdata/phrases_ja.txt` の 1 欄目に、印を除いた文を 1 行に 1 つ書く（ヘルプの見出しと本文・ようこその画面・データが無いときの説明・確かめの画面・書き出しの警告と失敗の文・トーストの固定の部分）。BudouX の README の日本語の例「今日は天気です。」も 1 行入れる。根拠: SC-007、`data-model.md` の「文節の区切りの一覧」
+- [ ] T017 T014 と同じ版の公式の BudouX（Python の `parse_boundaries`）で、T016 の文を区切り、`phrases_ja.txt` の「公式」の欄を埋める。取ってきたコードを手元で動かすので、流す前に利用者の了承を得る。了承が得られないときは research R13 の代わりの手で作り、SC-008 を満たせないことを「記録」に書いて相談する。根拠: SC-008、research R13
+
+## Phase 7: Foundational（文節の計算と段）
+
+- [ ] T018 `tools/budoux_table.zig` に、`assets/budoux/ja.json` を読んで 13 個の表（キーの順に並べた、キーと点の組の配列）と `total_score` を Zig のファイルに書くプログラムを作り、`build.zig` で、ビルドのときに動かしてモジュール（`budoux_ja`）として `src/ui` から取り込めるようにする。表を作るプログラムはビルドする機械（host）向けにビルドする。根拠: research R9、`data-model.md` の PhraseModel（13 個の表・`total_score`）
+- [ ] T019 [US2] `src/ui/phrase_break.zig` に試験を先に書く: README の例が「今日は|天気です。」になること、`phrases_ja.txt` の「公式」の欄と一致すること、U+200B と U+2060 を除いて計算すること、表の数が 13 個・合わせて 1,619 項目であること。根拠: SC-008、research R7・R8
+- [ ] T020 [US2] `src/ui/phrase_break.zig` に、文字の間 `i` が文節の切れ目かを返す関数（前後 3 文字ずつだけを見る。印を飛ばす。書記素のまとまりの途中は切れ目にしない）と、文字列から印を除く関数を作る。T019 の試験が通る。根拠: FR-012・FR-013・FR-015、`contracts/line-break.md` の「文節の計算」
+- [ ] T021 [US2] `src/ui/overlay_logic.zig` に試験を先に書いてから、`BreakKind` を `data-model.md` の BreakLevel（5 つの段）に置き換え、`wrapWith` を「いちばん上の段の切れ目のうち、いちばん後ろで切る」形にする。試験は `contracts/line-break.md` の「守ること」7〜9、数字と単位（`30 fps`・`3 行`）、U+2060 の前後、U+200B の所、印が同じ所に 2 つあるとき。1 回目の試験（T002・T005・T010）は、段の名前に合わせて直す。根拠: FR-012・FR-013、research R8・R11
+- [ ] T022 [P] [US2] 印の幅を 0 にし、描かないようにする: `src/ui/overlay_logic.zig` の `EstimateWidth`、`src/ui/overlay_layout.zig` の `estimateTextWidth`、`src/ui/studio_overlay.zig` の `AdvanceWidth` と文字を描く所、`src/font/ttf_rasterizer.zig` の `whitespaceAdvancePx`。それぞれに、印を含む文と含まない文の幅が同じになる試験を足す。根拠: FR-013、research R10、`data-model.md` の width_of（印は 0）
+- [ ] T023 [US2] `src/ui/overlay_logic.zig` の乱数の試験（T005）に、印（U+200B・U+2060）と数字と単位を混ぜ、「守ること」1〜9 が成り立つことを見る。根拠: 憲章 III、plan の Constitution Check
+
+## Phase 8: User Story 2 の仕上げ（文節の一覧と行の上限）
+
+- [ ] T024 [US2] `phrases_ja.txt` の「印のあと」の欄を、ZiVRA の計算で埋める。語の途中で切っている所（例: 「切り|替え」）は、文言に U+2060 を入れて直すか、「理由」の欄に直さない理由を書く。U+200B で切れ目を足した所も同じ欄に出る。試験で、2 つの欄が ZiVRA の計算と一致することを見る。根拠: SC-007、FR-013
+- [ ] T025 [US2] `src/ui/overlay_logic.zig` の SC-001 の試験（T010 の `breakViolations023`）を、段で許した位置でない所で切れた行を数える形に直し、0 行であることを見る。あわせて、折り返すすべての文（直していない文言も含む）で、吹き出し 12 行・ようこそ 4 行・バナー 4 行・警告 3 行の上限を超えて切られるようになった所が 0 か所であることを見る試験を足す。根拠: SC-001・SC-006・FR-009
+
+## Phase 9: User Story 3（印を GUI の外に出さない）
+
+- [ ] T026 [US3] 印を入れた文言が CLI の標準出力・標準エラー、MCP の応答、ログ、ファイルに出る所を洗い出し、場所を「記録」に書く（少なくとも `src/export_config/export_config.zig` の `formatWriteFailure` を使う所）。CLI と MCP の出力を作る試験に、U+200B と U+2060 が 0 個であることを見る試験を先に足す。根拠: FR-015・SC-004、research R12
+- [ ] T027 [US3] T026 の場所で、`src/ui/phrase_break.zig` の印を除く関数を通す（`src/cli/commands.zig`・`src/mcp/server.zig` ほか、T026 で見つけた所）。T026 の試験が通り、FR-004 の部分を見る今の試験も通る。根拠: FR-015・FR-004
+
+## Phase 10: User Story 1（文言の一覧）
+
+- [ ] T028 [US1] T024 で印を入れた文言を、`wording.md` に「印」の種類で足す（印は `⟨WJ⟩`・`⟨ZWSP⟩` と書く）。文言をそのまま比べる試験は、印を除いて比べる形にし、`specs/current/spec.md` の引用には印を入れない。根拠: FR-005・FR-011・SC-002、`data-model.md` の「文言の一覧」（決まりの「印」）
+
+## Phase 11: Polish
+
+- [ ] T029 README の「同梱しているもの」に BudouX（版・入手先・`assets/budoux/ja.json` の sha256・計算を Zig に書き直したこと・ライセンス文の場所）を足す。`specs/current/spec.md` の末尾に、2 回目で変わったこと（文節の切れ目で折り返すこと、印、CLI と MCP の出力は変わらないこと）の節を足す（1 回目の節は書き換えない）。空のキャッシュで `zig build test --summary all`、5 つのクロスビルド、`tools/quint-check.sh`（PR #10 がマージ済みなら）を流し、結果と `sha256sum assets/budoux/ja.json` を「記録」に書く。根拠: FR-014・FR-011・SC-003・SC-005、quickstart の 1〜9
+- [ ] T030 GUI の目で見る確かめ（quickstart の 10）を利用者に頼む。根拠: quickstart
 
 ## Dependencies
 
 - T002 → T003 → T004・T005。T006 → T007 → T008 → T009。T010 は T003 と T008 の後。T011・T012 は最後。
 - 折り返し（T002〜T005）と文言の洗い出し（T006・T007）は、並べて進められる（触るファイルが重ならない。T006 はコードを変えない）。
+- 2 回目: T014 → T016 → T017 → T019。T014 → T018 → T019 → T020 → T021 → T023 → T024 → T025。T015 は T014 と並べて進められる。T022 は T020 と並べて進められる（触るファイルが重ならない。`overlay_logic.zig` の `EstimateWidth` だけは T021 の後に直す）。T026 → T027 は T020 の後。T028 は T024 の後。T029・T030 は最後。
+- 並べて進める例: T015 と T018、T022 と T021（`EstimateWidth` を除く）、T026 と T024。
+- 先に作るもの（MVP）: T014〜T025 で、GUI の折り返しが文節の切れ目になる（User Story 2）。T026〜T028 は、印を入れた文言を足してから要る。
 
 ## 記録
 
