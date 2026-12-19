@@ -67,7 +67,7 @@ T014〜T030 は、1 回目（T001〜T013）のあとに足した。T003 の `Bre
 
 ## Phase 11: Polish
 
-- [ ] T029 README の「同梱しているもの」に BudouX（版・入手先・`assets/budoux/ja.json` の sha256・計算を Zig に書き直したこと・ライセンス文の場所）を足す。`specs/current/spec.md` の末尾に、2 回目で変わったこと（文節の切れ目で折り返すこと、印、CLI と MCP の出力は変わらないこと）の節を足す（1 回目の節は書き換えない）。空のキャッシュで `zig build test --summary all`、5 つのクロスビルド、`tools/quint-check.sh`（PR #10 がマージ済みなら）を流し、結果と `sha256sum assets/budoux/ja.json` を「記録」に書く。根拠: FR-014・FR-011・SC-003・SC-005、quickstart の 1〜9
+- [X] T029 README の「同梱しているもの」に BudouX（版・入手先・`assets/budoux/ja.json` の sha256・計算を Zig に書き直したこと・ライセンス文の場所）を足す。`specs/current/spec.md` の末尾に、2 回目で変わったこと（文節の切れ目で折り返すこと、印、CLI と MCP の出力は変わらないこと）の節を足す（1 回目の節は書き換えない）。空のキャッシュで `zig build test --summary all`、5 つのクロスビルド、`tools/quint-check.sh`（PR #10 がマージ済みなら）を流し、結果と `sha256sum assets/budoux/ja.json` を「記録」に書く。根拠: FR-014・FR-011・SC-003・SC-005、quickstart の 1〜9
 - [ ] T030 GUI の目で見る確かめ（quickstart の 10）を利用者に頼む。根拠: quickstart
 
 ## Dependencies
@@ -115,3 +115,8 @@ T014〜T030 は、1 回目（T001〜T013）のあとに足した。T003 の `Bre
   - T025: 頂点の基準の試験の中で、左の欄の文は幅 228 で描かれ、ようこその画面とファイルを選ぶ画面で 1 回ずつ描かれていた。幅 228 の行は、1 回目の処理で「…ここにデー|タの…」、今の処理で「…ここに|データの…」で、基準の値のコメントの引用と合う。
   - T026・T027: 印を除くのは共有の文の全体なので、書き出し先のパスに U+200B・U+2060 が入っていると、CLI と MCP の出力から除かれる（main ではそのまま出ていた）。`specs/current/spec.md` の 2 回目の節にそう書いた。共有の文にまだ印が無いので、SC-009-6 の印の確かめは直す前から通る。
 - T027 の直し（2026-12-20）: 利用者の決定（案 B）で、印を除くのを、書き込みの失敗の文の決まった部分（前置き）だけにした。`export_config.formatWriteFailureText` を足し、CLI と MCP はそれを使う（GUI は今までどおり `formatWriteFailure`）。パスに U+200B と U+2060 を入れた試験で、パスの印が残り、前置きの印を除く処理が働くことを見る試験を先に足した（関数が無い間はコンパイルで失敗し、書いたあと通った）。SC-009-6 の試験（CLI・MCP）も通った。
+- T029（2026-12-20、コミット `95ea776`）
+  - 空のボリュームで `zig build test --summary all`: `50/50 steps succeeded; 910/910 tests passed`。1 回目の 893 件に、2 回目で足した試験 17 件（phrase_break 4、表を作るプログラム 1、overlay_logic 7、overlay_layout 1、ttf_rasterizer 1、studio_overlay 2、export_config 1）を足した数と合う。`failed command` の行は 1 回目と同じ 3 つで、試験が出した記録の見出し（失敗ではない）。
+  - 5 つのクロスビルド（x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos）: すべて終了コード 0。
+  - `sha256sum assets/budoux/ja.json`: `bbfb3a6e3bcfd4e808ce6cbd65518cfa4730d398de40692e0f7057d4d01b4dc3`（T014 の記録と同じ）。
+  - Quint: モデルは変えていない（`git diff 4e57755 -- 'specs/*.qnt'` は空）。PR #10 はまだ OPEN で `tools/quint-check.sh` が master に無いので、流していない。
