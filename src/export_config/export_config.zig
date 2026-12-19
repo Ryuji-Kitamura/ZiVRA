@@ -313,8 +313,12 @@ pub const ExportConfig = struct {
     ffmpeg_fallback: FfmpegFallback = .png_sequence,
     /// Where to look for `ffmpeg`, in order (`ffmpeg_locator.resolve`, `EXP-014`).
     /// A single explicit candidate (`--ffmpeg` / `ZVR_FFMPEG`) is used alone;
-    /// otherwise the first candidate with the needed encoder is used.
+    /// otherwise the first candidate with the needed encoder is used. May be
+    /// empty on Windows (021 FR-003): video is then "ffmpeg not found".
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
+    /// `ffmpeg_locator.Resolved.path_missing`: `ffmpeg.exe` was looked for on
+    /// `PATH` and not found; named in the failure text (021 FR-004).
+    ffmpeg_path_missing: bool = false,
     /// Scalar field to color by, as a `name` / `point:name` / `cell:name` spec
     /// (`dataset_sequence.findScalarField`), resolved again for every step.
     /// Takes precedence over `active_scalar_idx`.
@@ -744,7 +748,6 @@ pub fn validateConfig(cfg: ExportConfig, output_path: []const u8, step_count: u3
     if (!std.math.isFinite(cfg.zoom) or cfg.zoom <= 0.0) {
         return error.InvalidExportConfig;
     }
-    if (cfg.ffmpeg_candidates.len == 0) return error.InvalidExportConfig;
     for (cfg.ffmpeg_candidates) |c| if (c.path.len == 0) return error.InvalidExportConfig;
     if (cfg.svg_max_vector_primitives) |limit| {
         if (limit == 0) return error.InvalidExportConfig;

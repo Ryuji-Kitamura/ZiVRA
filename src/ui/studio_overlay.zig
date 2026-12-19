@@ -7431,11 +7431,16 @@ pub const StudioOverlay = struct {
             const shown = try truncateLeftUtf8(self, cand.path, path_box.w, 12, false, &path_buf);
             try self.emitTextVCenteredLeft(path_box, 0.0, shown, 12, t.text_secondary, false);
         }
+        // 021 FR-004: `PATH` was searched for `ffmpeg.exe` and had none.
+        if (p.path_missing) {
+            const r = FallbackPromptLines.tried(c, p.triedSlice().len);
+            try self.emitTextVCenteredLeft(r, 0.0, ui_state.fallback_prompt_path_missing_line, 12, t.text_secondary, false);
+        }
 
         var frames_buf: [640]u8 = undefined;
         var frames_shown: [640]u8 = undefined;
         const frames = ui_state.fallbackPromptFramesLine(&frames_buf, self.export_file_name.items);
-        const fr = FallbackPromptLines.frames(c, p.triedSlice().len);
+        const fr = FallbackPromptLines.frames(c, p.lineCount());
         try self.emitTextVCenteredLeft(fr, 0.0, try truncateRightUtf8(self, frames, fr.w, banner_path_px, false, &frames_shown), banner_path_px, t.text_primary, false);
 
         try self.emitControl(exportFallbackAcceptRect(c), .{ .kind = .export_fallback_accept }, .accent, .{}, ui_state.fallbackPromptAcceptLabel(p.reason), null, 13);
@@ -10602,6 +10607,56 @@ test "export failure modal wraps a long write-failure sentence over at most 4 li
     }
 }
 
+test "021 FR-004: confirm_fallback names a PATH without ffmpeg.exe in one more 「探した場所」 line" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    try overlay.setExportFileName("clip.mp4");
+
+    try std.testing.expectEqualStrings("探した場所: PATH（ffmpeg.exe は見つかりませんでした）", ui_state.fallback_prompt_path_missing_line);
+    const bundled = [_]ffmpeg_locator.Candidate{.{ .path = "C:\\Program Files\\ZiVRA\\ffmpeg.exe", .source = .bundled }};
+    // After the tried places.
+    const one = FallbackPrompt.init(.encoder_unavailable, .h264, &bundled, true);
+    try std.testing.expectEqual(@as(usize, 1), one.triedSlice().len);
+    try std.testing.expectEqual(@as(usize, 2), one.lineCount());
+    // Nothing tried: this line only.
+    const none = FallbackPrompt.init(.ffmpeg_not_found, .h264, &.{}, true);
+    try std.testing.expectEqual(@as(usize, 0), none.triedSlice().len);
+    try std.testing.expectEqual(@as(usize, 1), none.lineCount());
+    // Not missing: as before.
+    const before = FallbackPrompt.init(.encoder_unavailable, .h264, &bundled, false);
+    try std.testing.expectEqual(@as(usize, 1), before.lineCount());
+    // The lines never pass `max_tried`.
+    const many = [_]ffmpeg_locator.Candidate{ bundled[0], bundled[0], bundled[0], bundled[0], bundled[0] };
+    try std.testing.expectEqual(@as(usize, FallbackPrompt.max_tried), FallbackPrompt.init(.ffmpeg_not_found, .av1, &many, true).lineCount());
+
+    for ([_]f32{ 1.0, 2.0 }) |sc| {
+        for ([_]FallbackPrompt{ one, none }) |prompt| {
+            var st = testState(true, false, 10);
+            st.width = @intFromFloat(800.0 * sc);
+            st.height = @intFromFloat(600.0 * sc);
+            st.ui_scale = sc;
+            overlay.frame_scale = sc;
+            overlay.showExportFallbackPrompt(prompt);
+            const layout = overlay.computeLayout(st);
+            const c = overlay.exportResultCard(layout);
+            // The line fits in its row, and the PNG-sequence line follows it.
+            const r = StudioOverlay.FallbackPromptLines.tried(c, prompt.triedSlice().len);
+            try std.testing.expect((try overlay.measureText(ui_state.fallback_prompt_path_missing_line, 12, false)).width <= r.w);
+            try std.testing.expectEqual(r.y + r.h + 6.0, StudioOverlay.FallbackPromptLines.frames(c, prompt.lineCount()).y);
+            // It is drawn: more glyph quads than without it.
+            const with_line = (try overlay.buildVertices(st)).len;
+            var without = prompt;
+            without.path_missing = false;
+            overlay.showExportFallbackPrompt(without);
+            try std.testing.expect(with_line > (try overlay.buildVertices(st)).len);
+        }
+    }
+}
+
 test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at logical 800x600 at UI scale 1.0 and 2.0, and the 011 ui_shell.qnt rows (012 T012, FR-002, FR-003, data-model 1.3)" {
     const gpa = std.testing.allocator;
     const MappedFile = @import("io").mmap_file.MappedFile;
@@ -10616,9 +10671,9 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
         .{ .path = "/opt/zvr/ffmpeg", .source = .bundled },
         .{ .path = "/usr/bin/ffmpeg", .source = .path },
     };
-    const not_found = FallbackPrompt.init(.ffmpeg_not_found, .av1, &tried);
-    const no_encoder = FallbackPrompt.init(.encoder_unavailable, .h265, &tried);
-    const failed = FallbackPrompt.init(.ffmpeg_failed, .vp9, tried[0..1]);
+    const not_found = FallbackPrompt.init(.ffmpeg_not_found, .av1, &tried, false);
+    const no_encoder = FallbackPrompt.init(.encoder_unavailable, .h265, &tried, false);
+    const failed = FallbackPrompt.init(.ffmpeg_failed, .vp9, tried[0..1], false);
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("動画を書き出せません", ui_state.fallback_prompt_title);
     try std.testing.expectEqualStrings("ffmpeg が見つかりません。", ui_state.fallbackPromptReasonText(&buf, not_found));
@@ -10639,7 +10694,7 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
     try std.testing.expectEqualStrings("/usr/bin/ffmpeg", not_found.triedSlice()[1].path);
     // At most 4 places are kept.
     const many = [_]ffmpeg_locator.Candidate{ tried[0], tried[1], tried[0], tried[1], tried[0], tried[1] };
-    try std.testing.expectEqual(@as(u8, FallbackPrompt.max_tried), FallbackPrompt.init(.ffmpeg_not_found, .av1, &many).tried_count);
+    try std.testing.expectEqual(@as(u8, FallbackPrompt.max_tried), FallbackPrompt.init(.ffmpeg_not_found, .av1, &many, false).tried_count);
 
     // Fits at logical 800x600 at UI scale 1.0 and 2.0 (011 FR-025): the card
     // on the screen, the lines and the labels inside their boxes, the glyphs
@@ -10651,7 +10706,7 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
         .{ .path = "/usr/local/bin/ffmpeg", .source = .path },
     };
     for ([_]f32{ 1.0, 2.0 }) |sc| {
-        for ([_]FallbackPrompt{ FallbackPrompt.init(.ffmpeg_not_found, .av1, &four), FallbackPrompt.init(.encoder_unavailable, .h265, &four), FallbackPrompt.init(.ffmpeg_failed, .vp9, &four) }) |prompt| {
+        for ([_]FallbackPrompt{ FallbackPrompt.init(.ffmpeg_not_found, .av1, &four, false), FallbackPrompt.init(.encoder_unavailable, .h265, &four, false), FallbackPrompt.init(.ffmpeg_failed, .vp9, &four, false) }) |prompt| {
             var st = testState(true, false, 10);
             st.width = @intFromFloat(800.0 * sc);
             st.height = @intFromFloat(600.0 * sc);

@@ -63,10 +63,16 @@ pub fn setProcessEnviron(env: *const std.process.Environ.Map) void {
 
 const parseFfmpegFlag = cli_flags.parseFfmpegFlag;
 
+/// Set only by tests: used instead of the process (`--ffmpeg` still comes from
+/// the command line), so the Windows lookup can be wired end to end (021 FR-004).
+var ffmpeg_inputs_for_test: ?ffmpeg_locator.Inputs = null;
+
 /// ffmpeg candidates for `--ffmpeg` (or null), `ZVR_FFMPEG`, the executable's
 /// folder, and `PATH` (`ffmpeg_locator.resolve`).
-fn resolveFfmpegCandidates(arena: std.mem.Allocator, io: std.Io, option: ?[]const u8) ![]const ffmpeg_locator.Candidate {
-    return ffmpeg_locator.resolve(arena, io, ffmpeg_locator.inputsFromProcess(arena, io, option, process_environ));
+fn resolveFfmpegCandidates(arena: std.mem.Allocator, io: std.Io, option: ?[]const u8) !ffmpeg_locator.Resolved {
+    var in = ffmpeg_inputs_for_test orelse ffmpeg_locator.inputsFromProcess(arena, io, option, process_environ);
+    in.option = option;
+    return ffmpeg_locator.resolve(arena, io, in);
 }
 
 const parseLayerFlag = cli_flags.parseLayerFlag;
@@ -1271,6 +1277,7 @@ fn runView(
         defer if (appearances.len > 0) gpa.free(appearances);
         var ff_arena_state = std.heap.ArenaAllocator.init(gpa);
         defer ff_arena_state.deinit();
+        const gui_ffmpeg = try resolveFfmpegCandidates(ff_arena_state.allocator(), io, ffmpeg_opt);
         if (studio_host.runStudioWindow(&studio_vk, io, gpa, first_path, .{
             .initial_slice_enabled = pos != null,
             .initial_slice_axis = axis,
@@ -1286,7 +1293,8 @@ fn runView(
             .initial_comparison = cmp.config,
             .initial_layer_appearances = appearances,
             .initial_auto_space_x = cmp.auto_space_x,
-            .ffmpeg_candidates = try resolveFfmpegCandidates(ff_arena_state.allocator(), io, ffmpeg_opt),
+            .ffmpeg_candidates = gui_ffmpeg.candidates,
+            .ffmpeg_path_missing = gui_ffmpeg.path_missing,
         })) |stats| {
             try stdout.print(
                 \\device:            {s}
@@ -1904,7 +1912,9 @@ fn runExport(
     var overlay = try studio_overlay.StudioOverlay.init(io, gpa, gen_interface_ttf, 1024);
     defer overlay.deinit();
 
-    cfg.ffmpeg_candidates = try resolveFfmpegCandidates(ff_arena_state.allocator(), io, ffmpeg_opt);
+    const ffmpeg = try resolveFfmpegCandidates(ff_arena_state.allocator(), io, ffmpeg_opt);
+    cfg.ffmpeg_candidates = ffmpeg.candidates;
+    cfg.ffmpeg_path_missing = ffmpeg.path_missing;
     // `EXP-016`: H.264 / H.265 are not in the bundled ffmpeg.
     if (video_exporter.resolveFormat(cfg, output_path)) |format| {
         if (video_exporter.codecWarning(format, cfg.video_codec)) |warning| {
@@ -1992,7 +2002,7 @@ fn writeFfmpegFailure(
     const frames_dir = try video_exporter.resolveSequenceDirAlloc(gpa, output_path);
     defer gpa.free(frames_dir);
     try stderr.print("error: export failed: {s}\ntried ffmpeg: ", .{reason});
-    try tool_options.writeTriedFfmpeg(stderr, cfg.ffmpeg_candidates);
+    try tool_options.writeTriedFfmpeg(stderr, cfg.ffmpeg_candidates, cfg.ffmpeg_path_missing);
     try stderr.print("\nhint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}) instead\n", .{frames_dir});
     try stderr.flush();
     return true;
@@ -2112,8 +2122,8 @@ fn runMcp(
 
     var ff_arena_state = std.heap.ArenaAllocator.init(gpa);
     defer ff_arena_state.deinit();
-    const candidates = try resolveFfmpegCandidates(ff_arena_state.allocator(), io, ffmpeg_opt);
-    try mcp_server.runStdio(io, gpa, gen_interface_ttf, prefer_software, candidates);
+    const ffmpeg = try resolveFfmpegCandidates(ff_arena_state.allocator(), io, ffmpeg_opt);
+    try mcp_server.runStdio(io, gpa, gen_interface_ttf, prefer_software, ffmpeg);
     return 0;
 }
 
@@ -3738,6 +3748,30 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
         try std.testing.expect(!testPathExists(io, frames));
         out_aw.clearRetainingCapacity();
         err_aw.clearRetainingCapacity();
+    }
+    // 021 FR-004 (`contracts/messages.md` 1): on Windows, with no `ffmpeg.exe`
+    // on PATH, the second line names the PATH; with nothing bundled either, it
+    // is `none`. The Windows lookup is given as the inputs (no `--ffmpeg`).
+    {
+        const saved = ffmpeg_inputs_for_test;
+        defer ffmpeg_inputs_for_test = saved;
+        const WinCase = struct { exe_dir: ?[]const u8, tried: []const u8 };
+        for ([_]WinCase{
+            .{ .exe_dir = "/zvr-no-such-app", .tried = "bundled /zvr-no-such-app/ffmpeg.exe, path (ffmpeg.exe not found on PATH)" },
+            .{ .exe_dir = null, .tried = "none (ffmpeg.exe not found on PATH)" },
+        }) |case| {
+            ffmpeg_inputs_for_test = .{ .exe_dir = case.exe_dir, .path_var = "/zvr-no-such-dir", .windows = true };
+            const out = try std.fmt.allocPrint(gpa, "{s}/win.mp4", .{d});
+            defer gpa.free(out);
+            const argv = [_][]const u8{ "zvr", "export", ten, "-o", out, "--width", "64", "--height", "64", "--software", "--ffmpeg-fallback", "fail" };
+            try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
+            const want = try std.fmt.allocPrint(gpa, "error: export failed: ffmpeg not found\ntried ffmpeg: {s}\nhint: add --ffmpeg-fallback png-seq to write a PNG sequence ({s}/win_frames) instead\n", .{ case.tried, d });
+            defer gpa.free(want);
+            try std.testing.expectEqualStrings(want, err_aw.written());
+            try std.testing.expect(!testPathExists(io, out));
+            out_aw.clearRetainingCapacity();
+            err_aw.clearRetainingCapacity();
+        }
     }
     // The other two reasons, with a fake ffmpeg (a `/bin/sh` script): one that
     // lists no libx265 (`--codec h265`), and one that exits 1 while encoding. The

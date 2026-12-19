@@ -7,6 +7,7 @@ pub const platform_mmap = @import("platform").mmap;
 pub const platform_paths = @import("platform").paths;
 pub const platform_dialog = @import("platform").dialog;
 pub const platform_window = @import("platform").window;
+pub const platform_dll_search = @import("platform").dll_search;
 pub const process_memory = @import("platform").process_memory;
 pub const env_vars = @import("platform").env_vars;
 pub const mmap_file = @import("io").mmap_file;

@@ -2,6 +2,8 @@ const std = @import("std");
 const zvr = @import("zvr");
 
 pub fn main(init: std.process.Init) !u8 {
+    // Windows: no DLL from the working directory (021 FR-007), before any is loaded by name.
+    zvr.platform_dll_search.excludeWorkingDirectory();
     const arena = init.arena.allocator();
     const gpa = init.gpa;
     const io = init.io;

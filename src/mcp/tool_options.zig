@@ -339,12 +339,16 @@ pub fn ffmpegFailureReason(buf: []u8, err: anyerror, codec: ?video_exporter.Vide
 }
 
 /// Writes `<source> <path>[, <source> <path>...]` for the ffmpeg candidates that
-/// were tried (`contracts/cli-and-mcp.md` 1.1; the source as in `FfmpegSource.jsonName`).
-pub fn writeTriedFfmpeg(w: *std.Io.Writer, candidates: []const ffmpeg_locator.Candidate) std.Io.Writer.Error!void {
+/// were tried (`contracts/cli-and-mcp.md` 1.1; the source as in `FfmpegSource.jsonName`),
+/// `none` when there were none, and, when `path_missing`, that `PATH` had no
+/// `ffmpeg.exe` (021 `contracts/messages.md` 1).
+pub fn writeTriedFfmpeg(w: *std.Io.Writer, candidates: []const ffmpeg_locator.Candidate, path_missing: bool) std.Io.Writer.Error!void {
     for (candidates, 0..) |c, i| {
         if (i > 0) try w.writeAll(", ");
         try w.print("{s} {s}", .{ c.source.jsonName(), c.path });
     }
+    if (candidates.len == 0) try w.writeAll("none");
+    if (path_missing) try w.writeAll(if (candidates.len == 0) " (ffmpeg.exe not found on PATH)" else ", path (ffmpeg.exe not found on PATH)");
 }
 
 /// Resolves the HUD elements of `zvr_render_snapshot` / `zvr_export_media` (FR-008):
@@ -425,15 +429,28 @@ test "ffmpegFailureReason and writeTriedFfmpeg give the parts of the ffmpeg_fall
 
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
-    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "/opt/zvr/ffmpeg", .source = .bundled }});
+    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "/opt/zvr/ffmpeg", .source = .bundled }}, false);
     try std.testing.expectEqualStrings("bundled /opt/zvr/ffmpeg", aw.written());
     aw.clearRetainingCapacity();
     try writeTriedFfmpeg(&aw.writer, &.{
         .{ .path = "/opt/zvr/ffmpeg", .source = .bundled },
         .{ .path = "ffmpeg", .source = .path },
-    });
+    }, false);
     try std.testing.expectEqualStrings("bundled /opt/zvr/ffmpeg, path ffmpeg", aw.written());
     aw.clearRetainingCapacity();
-    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "C:\\ff\\ffmpeg.exe", .source = .env }});
+    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "C:\\ff\\ffmpeg.exe", .source = .env }}, false);
     try std.testing.expectEqualStrings("env C:\\ff\\ffmpeg.exe", aw.written());
+}
+
+test "021 FR-004: writeTriedFfmpeg names a PATH that has no ffmpeg.exe, and none when nothing was tried" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeTriedFfmpeg(&aw.writer, &.{.{ .path = "C:\\Program Files\\ZiVRA\\ffmpeg.exe", .source = .bundled }}, true);
+    try std.testing.expectEqualStrings("bundled C:\\Program Files\\ZiVRA\\ffmpeg.exe, path (ffmpeg.exe not found on PATH)", aw.written());
+    aw.clearRetainingCapacity();
+    try writeTriedFfmpeg(&aw.writer, &.{}, true);
+    try std.testing.expectEqualStrings("none (ffmpeg.exe not found on PATH)", aw.written());
+    aw.clearRetainingCapacity();
+    try writeTriedFfmpeg(&aw.writer, &.{}, false);
+    try std.testing.expectEqualStrings("none", aw.written());
 }

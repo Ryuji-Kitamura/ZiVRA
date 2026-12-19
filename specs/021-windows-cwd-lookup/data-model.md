@@ -25,7 +25,7 @@
 | 構造体 | 足す欄 | 既定 | 使う所 |
 |---|---|---|---|
 | `export_config.ExportConfig` | `ffmpeg_path_missing: bool` | `false` | `zvr export` の失敗の文（`cli/commands.zig:1994-1996`） |
-| `studio_host.StudioOptions` と `StudioHost` | `ffmpeg_path_missing: bool` | `false` | GUI の確かめの画面（`studioVideoPrecheck`・`studioFallbackPromptAfter`） |
+| `studio_host.StudioWindowOptions` と `StudioHost` | `ffmpeg_path_missing: bool` | `false` | GUI の確かめの画面（`studioVideoPrecheck`・`studioFallbackPromptAfter`） |
 | `mcp_server.McpServer` | `ffmpeg_path_missing: bool` | `false` | `zvr_export_media` の失敗の文（`mcp/server.zig:2452-2454`） |
 | `ui_state.FallbackPrompt` | `path_missing: bool` | `false` | 確かめの画面の「探した場所」の行 |
 

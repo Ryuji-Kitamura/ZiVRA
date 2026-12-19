@@ -93,7 +93,9 @@ pub fn show(io: std.Io, gpa: std.mem.Allocator, req: Request) error{OutOfMemory}
     for (backendsFor(native_os)) |backend| {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const argv = try buildArgv(arena_state.allocator(), backend, req);
+        const sys_dir = try systemDirAlloc(arena_state.allocator());
+        // No system folder: PowerShell is not started (021 FR-006).
+        const argv = try buildArgv(arena_state.allocator(), backend, req, sys_dir) orelse continue;
 
         // Spawn failures (tool not installed, ...) mean "try the next one".
         const run = std.process.run(gpa, io, .{
@@ -121,12 +123,25 @@ fn singleSelection(gpa: std.mem.Allocator, path: []u8) error{OutOfMemory}!Result
     return .{ .selected = paths };
 }
 
+/// The Windows system folder (`GetSystemDirectoryW`, e.g. `C:\Windows\System32`)
+/// in `arena`; `null` off Windows. Taken from the OS, not from `%SystemRoot%`.
+fn systemDirAlloc(arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    if (native_os != .windows) return null;
+    const dir = std.os.windows.getSystemDirectoryWtf16Le();
+    if (dir.len == 0) return null;
+    return try std.unicode.wtf16LeToWtf8Alloc(arena, dir);
+}
+
 /// Builds the command line for `backend`. All memory comes from `arena`.
+/// PowerShell is started by its full path under `system_dir` (021 FR-006),
+/// never by name (that would look in the working directory first); with no
+/// `system_dir` it returns `null` and the backend is skipped.
 pub fn buildArgv(
     arena: std.mem.Allocator,
     backend: Backend,
     req: Request,
-) error{OutOfMemory}![]const []const u8 {
+    system_dir: ?[]const u8,
+) error{OutOfMemory}!?[]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     switch (backend) {
         .zenity => {
@@ -150,8 +165,10 @@ pub fn buildArgv(
             try argv.appendSlice(arena, &.{ "osascript", "-e", try appleScript(arena, req) });
         },
         .powershell => {
+            const dir = system_dir orelse return null;
+            const sep = if (std.mem.endsWith(u8, dir, "\\")) "" else "\\";
             try argv.appendSlice(arena, &.{
-                "powershell.exe",
+                try std.fmt.allocPrint(arena, "{s}{s}WindowsPowerShell\\v1.0\\powershell.exe", .{ dir, sep }),
                 "-NoProfile",
                 "-STA",
                 "-Command",
@@ -159,7 +176,7 @@ pub fn buildArgv(
             });
         },
     }
-    return argv.toOwnedSlice(arena);
+    return try argv.toOwnedSlice(arena);
 }
 
 /// Maps a finished backend process to an `Outcome`. Exit code 1 means the
@@ -856,11 +873,11 @@ test "backendsFor picks native tools per OS" {
 test "buildArgv zenity folder dialog" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const argv = try buildArgv(arena_state.allocator(), .zenity, .{
+    const argv = (try buildArgv(arena_state.allocator(), .zenity, .{
         .kind = .choose_folder,
         .title = "保存先フォルダを選択",
         .start_dir = "/home/taro",
-    });
+    }, null)).?;
     try std.testing.expectEqual(@as(usize, 5), argv.len);
     try std.testing.expectEqualStrings("zenity", argv[0]);
     try std.testing.expectEqualStrings("--file-selection", argv[1]);
@@ -872,7 +889,7 @@ test "buildArgv zenity folder dialog" {
 test "buildArgv kdialog open file defaults to current folder" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const argv = try buildArgv(arena_state.allocator(), .kdialog, .{ .kind = .open_file, .title = "開く" });
+    const argv = (try buildArgv(arena_state.allocator(), .kdialog, .{ .kind = .open_file, .title = "開く" }, null)).?;
     try std.testing.expectEqual(@as(usize, 5), argv.len);
     try std.testing.expectEqualStrings("--getopenfilename", argv[3]);
     try std.testing.expectEqualStrings(".", argv[4]);
@@ -881,11 +898,11 @@ test "buildArgv kdialog open file defaults to current folder" {
 test "buildArgv osascript escapes quotes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const argv = try buildArgv(arena_state.allocator(), .osascript, .{
+    const argv = (try buildArgv(arena_state.allocator(), .osascript, .{
         .kind = .choose_folder,
         .title = "say \"hi\"",
         .start_dir = "/Users/taro",
-    });
+    }, null)).?;
     try std.testing.expectEqual(@as(usize, 3), argv.len);
     try std.testing.expectEqualStrings(
         "POSIX path of (choose folder with prompt \"say \\\"hi\\\"\" default location (POSIX file \"/Users/taro\"))",
@@ -896,16 +913,33 @@ test "buildArgv osascript escapes quotes" {
 test "buildArgv powershell escapes single quotes and forces UTF-8" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const argv = try buildArgv(arena_state.allocator(), .powershell, .{
+    const argv = (try buildArgv(arena_state.allocator(), .powershell, .{
         .kind = .open_file,
         .title = "taro's file",
         .start_dir = "C:\\Users\\taro",
-    });
+    }, "C:\\Windows\\System32")).?;
     try std.testing.expectEqual(@as(usize, 5), argv.len);
     const script = argv[4];
     try std.testing.expect(std.mem.indexOf(u8, script, "[System.Text.Encoding]::UTF8") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "$d.Title = 'taro''s file'") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "$d.InitialDirectory = 'C:\\Users\\taro'") != null);
+}
+
+test "021 FR-006: PowerShell is started by its full path under the system folder, or not at all" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req: Request = .{ .kind = .choose_folder, .title = "フォルダ" };
+    for ([_][]const u8{ "C:\\Windows\\System32", "C:\\Windows\\System32\\" }) |dir| {
+        const argv = (try buildArgv(arena, .powershell, req, dir)).?;
+        try std.testing.expectEqualStrings("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", argv[0]);
+        try std.testing.expectEqualStrings("-NoProfile", argv[1]);
+        try std.testing.expectEqualStrings("-STA", argv[2]);
+        try std.testing.expectEqualStrings("-Command", argv[3]);
+    }
+    try std.testing.expect((try buildArgv(arena, .powershell, req, null)) == null);
+    // Off Windows there is no system folder.
+    try std.testing.expect((try systemDirAlloc(arena)) == null);
 }
 
 fn expectOutcome(comptime expected: []const u8, actual: Outcome) !void {
