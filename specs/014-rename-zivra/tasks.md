@@ -22,7 +22,7 @@
 
 ## Phase 1: 準備
 
-- [ ] T001 docker のイメージにタグを足す（`docker tag p3-dev:latest zvr-dev:latest`・`docker tag p3-ffmpeg-build:latest zvr-ffmpeg-build:latest`。古いタグは消さない）。`014-rename-zivra` の分岐元で `zig build test --summary all` を流し、試験の数（013 の最後は 775）を記録に書く。根拠: SC-002、`research.md` 7 節
+- [X] T001 docker のイメージにタグを足す（`docker tag p3-dev:latest zvr-dev:latest`・`docker tag p3-ffmpeg-build:latest zvr-ffmpeg-build:latest`。古いタグは消さない）。`014-rename-zivra` の分岐元で `zig build test --summary all` を流し、試験の数（013 の最後は 775）を記録に書く。根拠: SC-002、`research.md` 7 節
 - [X] T002 [P] worktree を 4 つ作り（`tmp/wt/code`・`ui`・`icon`・`docs`、ブランチ `014-code` など）、worktree 用の docker の入口を作る（`zrun.sh` と同じ枠・上限で、渡したツリーを `/work` に読み取りだけで mount する。scratchpad に置く）。根拠: `plan.md`
 - [X] T003 [P] 今の 8 つの Quint のモデル（`specs/001-mvp/streaming.qnt`・`specs/002-viewer-studio/playback.qnt`・`specs/003-cross-platform/ui_viewport.qnt`・`specs/005-simulation-comparison/layer_sync.qnt`・`specs/008-export-progress-ui-scale/export_progress.qnt`・`specs/011-ui-redesign/ui_shell.qnt`・`specs/012-bugfix-and-reload/reload.qnt`・`specs/013-panel-and-preferences/ui_shell.qnt`）が書き換わっていないことを確かめる（013 の記録と sha256 が同じなら、その結果を使う）。根拠: 憲章 III
 
@@ -86,13 +86,13 @@
 - [X] T027 [P] 名前の残り: `quickstart.md` 1 の `git grep` が 0 件（残すものは件数と理由を記録）。根拠: SC-001
 - [X] T028 `quickstart.md` 4〜7・9・10 を確かめる（CLI・MCP・環境変数・設定のフォルダ・配布物・アイコンの作り直し）。根拠: SC-004
 - [X] T029 WSLg の GUI（ReleaseFast、`--software`）で、窓のタイトル・見出し・ヘルプの項目とカードが「ZiVRA」で、窓のアイコンが出ることを画面写真で確かめる（`quickstart.md` 8）。根拠: SC-003・SC-005
-- [ ] T030 記録を書き、PR を作る（`014-rename-zivra` → `master`）。PR の作成は、利用者に確かめてから。
+- [X] T030 記録を書き、PR を作る（`014-rename-zivra` → `master`）。PR の作成は、利用者に確かめてから。
 
 ---
 
 ## Phase 9: マージの後（FR-013。リポジトリの外。利用者に確かめてから）
 
-- [ ] T031 手元のフォルダを `/home/kitamura/projects/zivra` に変え、Claude のメモの置き場所を新しいパスに移し、`.refactor/scripts` のパスとイメージ名を直す。古いタグ（`p3-dev`・`p3-ffmpeg-build`）を消し、古いボリューム（`p3-*`）を利用者に確かめてから消す。根拠: FR-013
+- [X] T031 手元のフォルダを `/home/kitamura/projects/zivra` に変え、Claude のメモの置き場所を新しいパスに移し、`.refactor/scripts` のパスとイメージ名を直す。古いタグ（`p3-dev`・`p3-ffmpeg-build`）を消し、古いボリューム（`p3-*`）を利用者に確かめてから消す。根拠: FR-013
 
 ---
 
@@ -155,3 +155,11 @@
   - 確かめていないこと: 設定のフォルダが `ZiVRA` に書かれること（試験の `export_config`・`studio_overlay` の 3 OS の期待値で確かめたが、GUI で書き出して見てはいない）。`tools/package.sh` の実行（同梱の ffmpeg のビルドが要るため。`bash -n` で文法だけ確かめた）。
 - T029（WSLg、1280x720）: 窓の名前が「ZiVRA」、`_NET_WM_ICON` に 32px と 48px があり、48px を取り出すと「ZV」のアイコン。［ヘルプ］の項目「ZiVRA について」、カードの見出し「ZiVRA について」と 1 行目「ZiVRA」（版 0.1.0 とライセンスの行は今と同じ）。`validation_errors: 0`。データが無いときの HUD の見出しは、ようこその画面では写らないので、試験（「014 FR-001: the HUD caption without data says ZiVRA」）で確かめた。
 - 確かめていないこと: Windows・macOS の実機（exe・タスクバー・ショートカット・Dock のアイコン、名前の表示）。macOS で `.ico` のバイト列からアイコンを作れるか。利用者が確かめる。
+
+### 後片付け（T001・T030・T031 のチェック。2026-12-19）
+
+- T001 と T030 は済んでいたが、チェックを付け忘れていた。T001 は上の「準備」の節に記録がある（分岐元で 855/855 tests passed）。T030 は PR #2 で `master` にマージされた（`68eec52`）。
+- T031:
+  - 手元のフォルダは `/home/kitamura/projects/zivra`、Claude のメモの置き場所も新しいパスの下にある。古いイメージのタグ（`p3-dev`・`p3-ffmpeg-build`）は残っていない（`docker image ls` に出るのは `zvr-dev`・`zvr-ffmpeg-build` だけ）。
+  - `.refactor/scripts`（git の管理外）で、古いパス（`/home/kitamura/projects/p3`）、キャッシュ用のボリューム名（`p3-refactor-*` → `zvr-refactor-*`）、モジュール名（`p3` → `zvr`。`build.zig` の `addModule("zvr", …)` に合わせた）を直した。イメージ名は前から `zvr-dev` だった。`.sh` は `bash -n`、`.py` は `py_compile` で文法だけ確かめた（流してはいない）。
+  - 古いボリュームのうち `p3-012-*`（5 個）は、012 の Windows の実機の確かめが済むまで残すと利用者が決めている（2026-12-18）。消すのはその後。
