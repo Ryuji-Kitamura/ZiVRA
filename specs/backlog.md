@@ -174,3 +174,15 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - `dlopen(3)`（dyld のソースにある man page。https://keith.github.io/xcode-man-pages/dlopen.3.html）によると、フォルダを含まない名前は、`DYLD_LIBRARY_PATH` → 呼び出したファイルや実行ファイルの `LC_RPATH` → 作業フォルダ（制限の無いプロセスのときだけ）→ 古い実行ファイル向けの予備の場所、の順に探す。今の ZiVRA は set-uid でも entitlements 付きの署名でもないので、作業フォルダも探される見込み。配布のときに署名の設定（hardened runtime など）を変えると、制限のあるプロセスになって作業フォルダを探さなくなるかは未確認（文書に書かれておらず、macOS の実機が要るため）。
 - 直し方の案: 名前だけの候補をやめ、`@rpath/` を付けた名前（アプリの中の `Contents/Frameworks`）と、決まった絶対パスだけを候補にする。
 
+
+## 画面の日本語と折り返しを直す（023、2026-12-19）
+
+画面（GUI）・CLI・MCP に出る日本語のうち、分かりにくい表現、決まり文句のような言い回し、主語と述語が対応しない文を直す。あわせて、GUI の折り返しで、行の切れ目がおかしくなる所を直す。README の言い回しは、feature にせず先に直した（2026-12-19）。
+
+- 量（2026-12-19 の master で数えた）
+  - 日本語を含む文字列は約 610 個（`src/ui` に 446 個、`src/studio` に 80 個、CLI・MCP・書き出し・`platform` などに 84 個。フォルダごとに重複を除いて数えた）。
+  - 日本語の文言をそのまま比べている試験の行は 74 行。現行仕様にも、画面の文言を「」で引いた行が多くある。文言を直すときは、試験と現行仕様も合わせて直す。
+- 折り返し: `overlay_logic.zig` の `wrapByEstimate` と `studio_overlay.zig` の `wrapByAdvance` は、幅を超えた所で 1 文字ずつ切っている。そのため、行頭に「、」「。」「）」が来ることがあり、`ffmpeg.exe` のような英語の語やパスも途中で切れる。呼び出し元は 25 か所（`wrapLineCount`・`emitWrappedLines` を含む）。
+- 触る所: `src/ui/`（`studio_overlay.zig`・`ui_state.zig`・`overlay_logic.zig`・`overlay_layout.zig` など）、`src/studio/`、`src/cli/`、`src/mcp/`、`specs/current/spec.md` の文言を引いた所
+- 重なり: 019・020 と `studio_overlay.zig` で重なる。022（英語の画面）とは画面のすべての文字列で重なる。016 とは重ならない。
+- 進める順: 016 と並べて進め、019・020・022 より前に終える。日本語を先に整えると、022 で訳す元の文が分かりやすくなる。
