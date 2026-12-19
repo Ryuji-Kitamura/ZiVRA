@@ -10,6 +10,7 @@ const platform_paths = @import("platform").paths;
 const soa = @import("data").soa_mesh;
 const csv_parser = @import("parse").csv_parser;
 const vtk_legacy = @import("parse").vtk_legacy;
+pub const ParseOptions = vtk_legacy.ParseOptions;
 const vtu_xml = @import("parse").vtu_xml;
 const pvd_parser = @import("parse").pvd_parser;
 
@@ -123,6 +124,114 @@ pub const OpenError = error{
     zip_source.ParseError || zip_source.ExtractError || pvd_parser.ParseError ||
     tar_source.ParseError || tar_source.GzipError || error{OutOfMemory};
 
+/// Reference-counted backing storage keeping mapped archives (`.zip`, `.tar`),
+/// parsed archive indexes, and inflated single `.gz` buffers alive while a
+/// worker parses outside `StudioLoader.mutex` (`015` FR-009).
+pub const SequenceBacking = struct {
+    ref_count: std.atomic.Value(u32),
+    gpa: std.mem.Allocator,
+    mapped_zip: ?MappedFile = null,
+    zip_archive: ?zip_source.ZipArchive = null,
+    mapped_tar: ?MappedFile = null,
+    tar_archive: ?tar_source.TarArchive = null,
+    owned_single_gz: ?[]u8 = null,
+
+    fn create(gpa: std.mem.Allocator, init_val: struct {
+        mapped_zip: ?MappedFile = null,
+        zip_archive: ?zip_source.ZipArchive = null,
+        mapped_tar: ?MappedFile = null,
+        tar_archive: ?tar_source.TarArchive = null,
+        owned_single_gz: ?[]u8 = null,
+    }) !*SequenceBacking {
+        const self = try gpa.create(SequenceBacking);
+        self.* = .{
+            .ref_count = .init(1),
+            .gpa = gpa,
+            .mapped_zip = init_val.mapped_zip,
+            .zip_archive = init_val.zip_archive,
+            .mapped_tar = init_val.mapped_tar,
+            .tar_archive = init_val.tar_archive,
+            .owned_single_gz = init_val.owned_single_gz,
+        };
+        return self;
+    }
+
+    pub fn retain(self: *SequenceBacking) *SequenceBacking {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *SequenceBacking) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            const gpa = self.gpa;
+            if (self.zip_archive) |*arc| arc.deinit(gpa);
+            if (self.mapped_zip) |*mf| mf.close();
+            if (self.tar_archive) |*arc| arc.deinit(gpa);
+            if (self.mapped_tar) |*mf| mf.close();
+            if (self.owned_single_gz) |b| gpa.free(b);
+            gpa.destroy(self);
+        }
+    }
+};
+
+/// Self-contained handle acquired under `StudioLoader.mutex` and safely parsed
+/// after unlocking, even if the originating `DatasetSequence` is reloaded or
+/// removed concurrently (`015` FR-009).
+pub const StepInputHandle = struct {
+    format: MeshFormat,
+    step_time: f64,
+    time_float32: bool,
+    step_count: u32,
+    source: union(enum) {
+        disk_path: []u8,
+        zip_entry: struct { backing: *SequenceBacking, entry: zip_source.ZipEntryInfo },
+        tar_entry: struct { backing: *SequenceBacking, entry: tar_source.TarEntryInfo },
+        owned_gz: struct { backing: *SequenceBacking, data: []const u8 },
+    },
+
+    pub fn deinit(self: *StepInputHandle, gpa: std.mem.Allocator) void {
+        switch (self.source) {
+            .disk_path => |p| gpa.free(p),
+            .zip_entry => |z| z.backing.release(),
+            .tar_entry => |t| t.backing.release(),
+            .owned_gz => |g| g.backing.release(),
+        }
+        self.* = undefined;
+    }
+
+    /// Reads/decompresses/parses the step completely outside any mutex.
+    pub fn loadMesh(
+        self: *const StepInputHandle,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        parse_opts: vtk_legacy.ParseOptions,
+    ) !soa.SoaMesh {
+        var bytes: DatasetSequence.StepBytes = switch (self.source) {
+            .disk_path => |disk_path| blk: {
+                var mf = try MappedFile.open(io, disk_path);
+                if (hasExtensionIgnoreCase(disk_path, ".gz")) {
+                    defer mf.close();
+                    const raw = try tar_source.gunzipAlloc(gpa, mf.data, default_tar_limits.max_entry_bytes);
+                    break :blk .{ .data = raw, .owned = raw };
+                }
+                break :blk .{ .data = mf.data, .mapped = mf };
+            },
+            .zip_entry => |z| blk: {
+                const arc = &(z.backing.zip_archive orelse return error.InvalidState);
+                const raw = try arc.extractEntryAlloc(gpa, z.entry, .{});
+                break :blk .{ .data = raw, .owned = raw };
+            },
+            .tar_entry => |t| blk: {
+                const arc = &(t.backing.tar_archive orelse return error.InvalidState);
+                break :blk .{ .data = arc.entryBytes(t.entry) };
+            },
+            .owned_gz => |g| .{ .data = g.data },
+        };
+        defer bytes.release(gpa);
+        return try parseByFormatWithOptions(gpa, self.format, bytes.data, parse_opts);
+    }
+};
+
 pub const DatasetSequence = struct {
     gpa: std.mem.Allocator,
     kind: SourceKind,
@@ -131,11 +240,8 @@ pub const DatasetSequence = struct {
     opened_from_directory: bool = false,
     entries: []TimestepEntry,
     sources: []EntrySource,
-    mapped_zip: ?MappedFile = null,
-    zip_archive: ?zip_source.ZipArchive = null,
-    /// Mapped uncompressed `.tar` backing `tar_archive` (`null` for `.tar.gz` / `.tgz`).
-    mapped_tar: ?MappedFile = null,
-    tar_archive: ?tar_source.TarArchive = null,
+    /// Reference-counted archive / single-gz backing storage (`015` FR-009).
+    backing: ?*SequenceBacking = null,
     /// Selectable time variable sources; index `0` is the default axis.
     time_sources: std.ArrayList(TimeSourceOption) = .empty,
     /// Number of `time_sources` built by `open` (kept across `scanTimeSources`).
@@ -248,23 +354,15 @@ pub const DatasetSequence = struct {
             switch (src) {
                 .disk_path => |p| self.gpa.free(p),
                 .zip_entry, .tar_entry => {},
-                .owned_bytes => |b| self.gpa.free(b),
+                .owned_bytes => |b| {
+                    // Single `.gz` bytes are owned by `self.backing` when present.
+                    if (self.backing == null) self.gpa.free(b);
+                },
             }
         }
         self.gpa.free(self.entries);
         self.gpa.free(self.sources);
-        if (self.zip_archive) |*arc| {
-            arc.deinit(self.gpa);
-        }
-        if (self.mapped_zip) |*mf| {
-            mf.close();
-        }
-        if (self.tar_archive) |*arc| {
-            arc.deinit(self.gpa);
-        }
-        if (self.mapped_tar) |*mf| {
-            mf.close();
-        }
+        if (self.backing) |b| b.release();
         self.* = .{
             .gpa = self.gpa,
             .kind = .single_file,
@@ -657,15 +755,17 @@ pub const DatasetSequence = struct {
     fn openStepBytes(self: *const DatasetSequence, io: std.Io, gpa: std.mem.Allocator, idx: u32) !StepBytes {
         switch (self.sources[idx]) {
             .zip_entry => |ze| {
-                const arc = &(self.zip_archive orelse return error.InvalidState);
+                const b = self.backing orelse return error.InvalidState;
+                const arc = &(b.zip_archive orelse return error.InvalidState);
                 const raw = try arc.extractEntryAlloc(gpa, ze, .{});
                 return .{ .data = raw, .owned = raw };
             },
             .tar_entry => |te| {
-                const arc = &(self.tar_archive orelse return error.InvalidState);
+                const b = self.backing orelse return error.InvalidState;
+                const arc = &(b.tar_archive orelse return error.InvalidState);
                 return .{ .data = arc.entryBytes(te) };
             },
-            .owned_bytes => |b| return .{ .data = b },
+            .owned_bytes => |bytes| return .{ .data = bytes },
             .disk_path => |disk_path| {
                 var mf = try MappedFile.open(io, disk_path);
                 if (hasExtensionIgnoreCase(disk_path, ".gz")) {
@@ -685,7 +785,8 @@ pub const DatasetSequence = struct {
     fn openStepHeadBytes(self: *const DatasetSequence, io: std.Io, gpa: std.mem.Allocator, idx: u32) !StepBytes {
         switch (self.sources[idx]) {
             .zip_entry => |ze| {
-                const arc = &(self.zip_archive orelse return error.InvalidState);
+                const b = self.backing orelse return error.InvalidState;
+                const arc = &(b.zip_archive orelse return error.InvalidState);
                 const raw = try arc.extractEntryHeadAlloc(gpa, ze, head_scan_bytes);
                 return .{ .data = raw, .owned = raw };
             },
@@ -700,6 +801,34 @@ pub const DatasetSequence = struct {
         return self.openStepBytes(io, gpa, idx);
     }
 
+    /// Acquires a lightweight handle for step `idx` suitable for unlocked parsing
+    /// (`015` FR-009). Must be released with `StepInputHandle.deinit(gpa)`.
+    pub fn acquireStepInput(self: *const DatasetSequence, gpa: std.mem.Allocator, idx: u32) !StepInputHandle {
+        if (idx >= self.entries.len) return error.IndexOutOfBounds;
+        const entry = self.entries[idx];
+        return .{
+            .format = entry.format,
+            .step_time = entry.time_value,
+            .time_float32 = entry.time_float32,
+            .step_count = self.stepCount(),
+            .source = switch (self.sources[idx]) {
+                .disk_path => |p| .{ .disk_path = try gpa.dupe(u8, p) },
+                .zip_entry => |ze| blk: {
+                    const b = self.backing orelse return error.InvalidState;
+                    break :blk .{ .zip_entry = .{ .backing = b.retain(), .entry = ze } };
+                },
+                .tar_entry => |te| blk: {
+                    const b = self.backing orelse return error.InvalidState;
+                    break :blk .{ .tar_entry = .{ .backing = b.retain(), .entry = te } };
+                },
+                .owned_bytes => |data| blk: {
+                    const b = self.backing orelse return error.InvalidState;
+                    break :blk .{ .owned_gz = .{ .backing = b.retain(), .data = data } };
+                },
+            },
+        };
+    }
+
     /// Loads and parses the mesh for timestep `idx` into `SoaMesh`.
     pub fn loadStepMesh(
         self: *const DatasetSequence,
@@ -707,18 +836,38 @@ pub const DatasetSequence = struct {
         gpa: std.mem.Allocator,
         idx: u32,
     ) !soa.SoaMesh {
+        return self.loadStepMeshWithOptions(io, gpa, idx, .{});
+    }
+
+    /// Loads and parses the mesh for timestep `idx` with caller-supplied `ParseOptions`.
+    pub fn loadStepMeshWithOptions(
+        self: *const DatasetSequence,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        idx: u32,
+        parse_opts: vtk_legacy.ParseOptions,
+    ) !soa.SoaMesh {
         if (idx >= self.entries.len) return error.IndexOutOfBounds;
         const entry = self.entries[idx];
 
         var bytes = try self.openStepBytes(io, gpa, idx);
         defer bytes.release(gpa);
-        return try parseByFormat(gpa, entry.format, bytes.data);
+        return try parseByFormatWithOptions(gpa, entry.format, bytes.data, parse_opts);
     }
 };
 
 fn parseByFormat(gpa: std.mem.Allocator, fmt: MeshFormat, data: []const u8) !soa.SoaMesh {
+    return parseByFormatWithOptions(gpa, fmt, data, .{});
+}
+
+fn parseByFormatWithOptions(
+    gpa: std.mem.Allocator,
+    fmt: MeshFormat,
+    data: []const u8,
+    parse_opts: vtk_legacy.ParseOptions,
+) !soa.SoaMesh {
     return switch (fmt) {
-        .vtk_legacy => try vtk_legacy.parseVtkLegacy(gpa, data),
+        .vtk_legacy => try vtk_legacy.parseVtkLegacyWithOptions(gpa, data, parse_opts),
         .vtu_xml => blk: {
             // Every VTK XML kind (`.vtu`, `.vtp`, `.vti`, `.vts`, `.vtr`); the mesh is moved out.
             const result = try vtu_xml.parseVtkXml(gpa, data);
@@ -956,14 +1105,17 @@ fn openZip(gpa: std.mem.Allocator, _: []const u8, mf: *MappedFile) OpenError!Dat
         }
 
         const mf_val = mf.*;
+        const backing = try SequenceBacking.create(gpa, .{
+            .mapped_zip = mf_val,
+            .zip_archive = arc,
+        });
         mf.* = .{ .data = &.{}, .mapped = null };
         return .{
             .gpa = gpa,
             .kind = .zip_archive,
             .entries = entries,
             .sources = sources,
-            .mapped_zip = mf_val,
-            .zip_archive = arc,
+            .backing = backing,
         };
     }
 
@@ -1014,14 +1166,17 @@ fn openZip(gpa: std.mem.Allocator, _: []const u8, mf: *MappedFile) OpenError!Dat
     }
 
     const mf_val = mf.*;
+    const backing = try SequenceBacking.create(gpa, .{
+        .mapped_zip = mf_val,
+        .zip_archive = arc,
+    });
     mf.* = .{ .data = &.{}, .mapped = null };
     return .{
         .gpa = gpa,
         .kind = .zip_archive,
         .entries = entries,
         .sources = sources,
-        .mapped_zip = mf_val,
-        .zip_archive = arc,
+        .backing = backing,
     };
 }
 
@@ -1122,8 +1277,12 @@ fn openTarOrGzip(gpa: std.mem.Allocator, path: []const u8, mf: *MappedFile) Open
         var arc = try tar_source.TarArchive.parse(gpa, mf.data, default_tar_limits);
         errdefer arc.deinit(gpa);
         var seq = try buildTarSequence(gpa, &arc);
-        seq.tar_archive = arc;
-        seq.mapped_tar = mf.*;
+        errdefer seq.deinit();
+        const backing = try SequenceBacking.create(gpa, .{
+            .mapped_tar = mf.*,
+            .tar_archive = arc,
+        });
+        seq.backing = backing;
         mf.* = .{ .data = &.{}, .mapped = null };
         return seq;
     }
@@ -1143,7 +1302,11 @@ fn openTarOrGzip(gpa: std.mem.Allocator, path: []const u8, mf: *MappedFile) Open
         raw_owned = false;
         errdefer arc.deinit(gpa);
         var seq = try buildTarSequence(gpa, &arc);
-        seq.tar_archive = arc;
+        errdefer seq.deinit();
+        const backing = try SequenceBacking.create(gpa, .{
+            .tar_archive = arc,
+        });
+        seq.backing = backing;
         return seq;
     }
 
@@ -1156,6 +1319,11 @@ fn openTarOrGzip(gpa: std.mem.Allocator, path: []const u8, mf: *MappedFile) Open
     const entries = try gpa.alloc(TimestepEntry, 1);
     errdefer gpa.free(entries);
     const sources = try gpa.alloc(EntrySource, 1);
+    errdefer gpa.free(sources);
+    const backing = try SequenceBacking.create(gpa, .{
+        .owned_single_gz = raw,
+    });
+    raw_owned = false;
 
     entries[0] = .{
         .index = 0,
@@ -1166,13 +1334,13 @@ fn openTarOrGzip(gpa: std.mem.Allocator, path: []const u8, mf: *MappedFile) Open
         .xml_kind = vtu_xml.DatasetKind.fromExtension(inner),
     };
     sources[0] = .{ .owned_bytes = raw };
-    raw_owned = false;
 
     return .{
         .gpa = gpa,
         .kind = .single_file,
         .entries = entries,
         .sources = sources,
+        .backing = backing,
     };
 }
 
@@ -2876,4 +3044,70 @@ test "013 FR-034: scanHeadTimeSources adds nothing when a step has no time in it
     const before = seq.timeAxisCount();
     try std.testing.expect(!try seq.scanHeadTimeSources(io));
     try std.testing.expectEqual(before, seq.timeAxisCount());
+}
+
+test "015 FR-009: StepInputHandle stays valid after DatasetSequence.deinit across disk, zip, tar, and single gz" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    // 1. disk_path
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk.vtk", .data = sample_vtk_step1 });
+    {
+        var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, "disk.vtk", &path_buf));
+        var h = try seq.acquireStepInput(gpa, 0);
+        defer h.deinit(gpa);
+        seq.deinit();
+        var m = try h.loadMesh(io, gpa, .{});
+        defer m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), m.vertexCount());
+    }
+
+    // 2. zip_entry
+    {
+        const zip_bytes = try testBuildZipAlloc(gpa, &.{
+            .{ .name = "s1.vtk", .data = sample_vtk_step1, .method = 8 },
+        });
+        defer gpa.free(zip_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "arc.zip", .data = zip_bytes });
+        var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, "arc.zip", &path_buf));
+        var h = try seq.acquireStepInput(gpa, 0);
+        defer h.deinit(gpa);
+        seq.deinit();
+        var m = try h.loadMesh(io, gpa, .{});
+        defer m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), m.vertexCount());
+    }
+
+    // 3. tar_entry
+    {
+        const tar_bytes = try testBuildTarAlloc(gpa, &.{
+            .{ .name = "s1.vtk", .data = sample_vtk_step1 },
+        });
+        defer gpa.free(tar_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "arc.tar", .data = tar_bytes });
+        var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, "arc.tar", &path_buf));
+        var h = try seq.acquireStepInput(gpa, 0);
+        defer h.deinit(gpa);
+        seq.deinit();
+        var m = try h.loadMesh(io, gpa, .{});
+        defer m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), m.vertexCount());
+    }
+
+    // 4. owned_gz (single .vtk.gz)
+    {
+        const gz_bytes = try testGzipStoredAlloc(gpa, sample_vtk_step1);
+        defer gpa.free(gz_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "one.vtk.gz", .data = gz_bytes });
+        var seq = try DatasetSequence.open(io, gpa, try tmpSubPath(io, tmp, "one.vtk.gz", &path_buf));
+        var h = try seq.acquireStepInput(gpa, 0);
+        defer h.deinit(gpa);
+        seq.deinit();
+        var m = try h.loadMesh(io, gpa, .{});
+        defer m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), m.vertexCount());
+    }
 }

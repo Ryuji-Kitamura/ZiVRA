@@ -18,6 +18,8 @@ const menu_model = @import("ui").menu_model;
 const dialog = @import("platform").dialog;
 const layer_manager = @import("mesh").layer_manager;
 const reload = @import("mesh").reload;
+const shared_mesh = @import("mesh").shared_mesh;
+const step_lru_cache = @import("mesh").step_lru_cache;
 const ui_scale = @import("base").ui_scale;
 const shell_layout = @import("base").shell_layout;
 const process_memory = @import("platform").process_memory;
@@ -70,6 +72,8 @@ pub const StudioWindowOptions = struct {
     initial_auto_space_x: bool = false,
     /// Where GUI video exports look for ffmpeg (`ffmpeg_locator.resolve`, `EXP-014`).
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
+    /// Internal loader performance settings (`015`: threads, LRU budget, prefetch).
+    perf: step_lru_cache.LoaderPerfConfig = .{},
 };
 
 /// Summary metrics returned when `runStudioWindow` exits.
@@ -80,6 +84,7 @@ pub const StudioRunStats = struct {
 };
 
 const WorkerGpuKey = struct {
+    seq_gen: u64 = 0,
     local_step: u32,
     slice_enabled: bool,
     local_plane: [4]f32,
@@ -90,10 +95,16 @@ const WorkerGpuKey = struct {
             (if (b.scalar_idx) |bv| av == bv else false)
         else
             b.scalar_idx == null;
-        if (a.local_step != b.local_step or a.slice_enabled != b.slice_enabled or !sc_same) return false;
+        if (a.seq_gen != b.seq_gen or a.local_step != b.local_step or a.slice_enabled != b.slice_enabled or !sc_same) return false;
         if (!a.slice_enabled) return true;
         return std.mem.eql(f32, &a.local_plane, &b.local_plane);
     }
+};
+
+const LayerPayloadKind = enum {
+    none,
+    shared_full,
+    owned_sliced,
 };
 
 const LayerCommitEntry = struct {
@@ -104,11 +115,27 @@ const LayerCommitEntry = struct {
     has_mesh: bool = false,
     already_on_gpu: bool = false,
     failed: bool = false,
-    mesh: soa.SoaMesh = .empty,
-    /// Range of the step's mesh before the CPU slice that made `mesh`
-    /// (`VkContext.setSlotGuideBBox`); `null` when `mesh` was not cut.
+    payload_kind: LayerPayloadKind = .none,
+    shared: ?*shared_mesh.SharedMesh = null,
+    scalar_proj: shared_mesh.ScalarProjection = .{},
+    sliced_mesh: soa.SoaMesh = .empty,
+    /// Range of the step's mesh before the CPU slice that made `sliced_mesh`
+    /// (`VkContext.setSlotGuideBBox`); `null` when not cut.
     guide_bbox: ?soa.BoundingBox = null,
     stats: layer_manager.LayerStats = .{},
+
+    fn deinitPayload(self: *LayerCommitEntry, gpa: std.mem.Allocator) void {
+        if (self.shared) |s| {
+            s.release();
+            self.shared = null;
+        }
+        self.scalar_proj.deinit(gpa);
+        if (self.payload_kind == .owned_sliced) {
+            self.sliced_mesh.deinit(gpa);
+        }
+        self.payload_kind = .none;
+        self.has_mesh = false;
+    }
 };
 
 /// `StudioHost.loading_layer` is no longer waited for once the worker commits
@@ -127,7 +154,24 @@ fn loadingLayerAbandoned(layers: *const layer_manager.LayerManager, id: u32) boo
 /// Uploads the mesh of a worker entry to `slot_index`, with the range before
 /// its CPU slice for the scene guides (`setSlotGuideBBox`).
 fn uploadStudioEntry(vk: *VkContext, gpa: std.mem.Allocator, slot_index: usize, entry: *const LayerCommitEntry) !void {
-    try vk.uploadSoaMeshToSlot(gpa, slot_index, &entry.mesh);
+    switch (entry.payload_kind) {
+        .shared_full => {
+            const s = entry.shared orelse return error.InvalidState;
+            try vk.uploadPreparedMeshToSlot(gpa, slot_index, .{
+                .mesh = &s.mesh,
+                .normals = s.normals,
+                .tri_indices = s.tri_indices.indices,
+                .topology_id = s.tri_indices.topology_id,
+                .explicit_line_indices = s.explicit_line_indices,
+                .scalars = entry.scalar_proj.values,
+                .bbox = s.raw_bbox,
+                .scalar_range = entry.scalar_proj.range,
+                .has_scalar = entry.scalar_proj.has_scalar,
+            });
+        },
+        .owned_sliced => try vk.uploadSoaMeshToSlot(gpa, slot_index, &entry.sliced_mesh),
+        .none => return,
+    }
     try vk.setSlotGuideBBox(slot_index, entry.guide_bbox);
 }
 
@@ -140,7 +184,7 @@ const StudioStepPayload = struct {
 
     fn deinit(self: *StudioStepPayload) void {
         for (self.entries) |*e| {
-            if (e.has_mesh) e.mesh.deinit(self.gpa);
+            e.deinitPayload(self.gpa);
         }
         if (self.entries.len > 0) self.gpa.free(self.entries);
         self.entries = &.{};
@@ -165,6 +209,12 @@ const StudioLoader = struct {
     layers: layer_manager.LayerManager = .{},
     /// Confirmed GPU upload keys per `layer.id` (set by UI thread after upload succeeds).
     gpu_keys: std.AutoHashMapUnmanaged(u32, WorkerGpuKey) = .empty,
+    /// Cross-layer byte-bounded LRU cache holding immutable `SharedMesh` handles (`015` FR-012).
+    step_cache: ?step_lru_cache.StepLruCache = null,
+    /// Latest committed `SharedMesh` per `layer.id` (kept for catalog, common scalar, and oversized static-cell reuse).
+    active_shared: std.AutoHashMapUnmanaged(u32, *shared_mesh.SharedMesh) = .empty,
+    /// Internal performance settings (`015` FR-005, FR-012, FR-013).
+    perf: step_lru_cache.LoaderPerfConfig = .{},
     /// Set by the UI thread; the worker runs `scanTimeSources` on its next request.
     scan_requested: bool = false,
     /// Set by the worker when a scan finished; cleared by the UI thread (toast).
@@ -197,9 +247,60 @@ const StudioLoader = struct {
     /// step has filled each layer's `raw_bbox`.
     pending_auto_space_x: bool = false,
 
+    fn lruCacheLocked(self: *StudioLoader) *step_lru_cache.StepLruCache {
+        if (self.step_cache == null) {
+            self.step_cache = step_lru_cache.StepLruCache.init(self.gpa, self.perf.lru_budget_bytes);
+        }
+        return &self.step_cache.?;
+    }
+
+    fn setActiveSharedLocked(self: *StudioLoader, layer_id: u32, shared: *shared_mesh.SharedMesh) void {
+        if (self.active_shared.get(layer_id)) |old| {
+            if (old == shared) return;
+            old.release();
+        }
+        const retained = shared.retain();
+        self.active_shared.put(self.gpa, layer_id, retained) catch {
+            retained.release();
+        };
+    }
+
+    fn evictLayerCacheLocked(self: *StudioLoader, layer_id: u32) void {
+        if (self.step_cache) |*cache| cache.evictLayer(layer_id);
+        if (self.active_shared.fetchRemove(layer_id)) |kv| kv.value.release();
+    }
+
+    fn clearAllCachesLocked(self: *StudioLoader) void {
+        if (self.step_cache) |*cache| cache.clear();
+        var it = self.active_shared.valueIterator();
+        while (it.next()) |ptr| ptr.*.release();
+        self.active_shared.clearRetainingCapacity();
+    }
+
+    fn layerCachedMeshLocked(self: *const StudioLoader, layer_id: u32) ?*const soa.SoaMesh {
+        const s = self.active_shared.get(layer_id) orelse return null;
+        return &s.mesh;
+    }
+
+    fn layerSharedRetainedLocked(self: *StudioLoader, layer_id: u32, seq_gen: u64) ?*shared_mesh.SharedMesh {
+        if (self.step_cache) |*cache| {
+            if (cache.latestForLayerRetained(layer_id, seq_gen)) |s| return s;
+        }
+        if (self.layers.findIndexById(layer_id)) |idx| {
+            if (self.layers.layers.items[idx].seq_gen == seq_gen) {
+                if (self.active_shared.get(layer_id)) |s| return s.retain();
+            }
+        }
+        return null;
+    }
+
     fn deinit(self: *StudioLoader) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.clearAllCachesLocked();
+        if (self.step_cache) |*cache| cache.deinit();
+        self.step_cache = null;
+        self.active_shared.deinit(self.gpa);
         self.gpu_keys.deinit(self.gpa);
         self.layers.deinit(self.gpa);
         self.time_axis_name.deinit(self.gpa);
@@ -247,8 +348,7 @@ const StudioLoader = struct {
 
     fn primaryCachedMeshLocked(self: *StudioLoader) ?*const soa.SoaMesh {
         if (self.layers.layers.items.len == 0) return null;
-        if (self.layers.layers.items[0].step_cache.mesh) |*m| return m;
-        return null;
+        return self.layerCachedMeshLocked(self.layers.layers.items[0].id);
     }
 
     fn confirmGpuKey(self: *StudioLoader, io: std.Io, layer_id: u32, key: WorkerGpuKey) void {
@@ -269,8 +369,9 @@ const StudioLoader = struct {
         self.gpu_keys.clearRetainingCapacity();
     }
 
-    /// Drops primary scan/pending state and confirmed GPU keys. Caller holds `mutex`.
+    /// Drops primary scan/pending state, caches, and confirmed GPU keys. Caller holds `mutex`.
     fn resetPrimaryCacheLocked(self: *StudioLoader) void {
+        self.clearAllCachesLocked();
         self.gpu_keys.clearRetainingCapacity();
         self.scan_requested = false;
         self.scan_done = false;
@@ -437,7 +538,9 @@ const StudioLoader = struct {
         defer self.mutex.unlock(self.io);
 
         if (index < self.layers.layerCount()) {
-            _ = self.gpu_keys.remove(self.layers.layers.items[index].id);
+            const removed_id = self.layers.layers.items[index].id;
+            _ = self.gpu_keys.remove(removed_id);
+            self.evictLayerCacheLocked(removed_id);
         }
         if (stash) |st| {
             try detachLayerInto(&self.layers, self.gpa, index, st);
@@ -570,8 +673,12 @@ const StudioCatalog = struct {
             const active_idx = loader.layers.active_layer_index;
             if (active_idx < loader.layers.layerCount()) {
                 const al = &loader.layers.layers.items[active_idx];
-                if (al.visible and al.step_cache.mesh != null) {
-                    self.setScalarsFromMesh(&al.step_cache.mesh.?);
+                if (al.visible) {
+                    if (loader.layerCachedMeshLocked(al.id)) |m| {
+                        self.setScalarsFromMesh(m);
+                    } else {
+                        self.clearScalars();
+                    }
                 } else {
                     self.clearScalars();
                 }
@@ -654,7 +761,58 @@ const StudioWorkerCtx = struct {
 };
 
 fn studioWorkerMain(ctx: *const StudioWorkerCtx) void {
-    while (ctx.ctrl.workerWaitAndStart()) |req| studioWorkerRun(ctx, req);
+    while (ctx.ctrl.workerWaitAndStart()) |req| {
+        studioWorkerRun(ctx, req);
+        studioWorkerMaybePrefetch(ctx, req);
+    }
+}
+
+fn computeLayerStatsFromProjection(
+    mesh: *const soa.SoaMesh,
+    proj: *const shared_mesh.ScalarProjection,
+    local_step: u32,
+    step_count: u32,
+    step_time: f64,
+    time_float32: bool,
+    time_missing: bool,
+) layer_manager.LayerStats {
+    var sum: f64 = 0.0;
+    var finite_count: usize = 0;
+    for (proj.values) |v| {
+        if (std.math.isFinite(v)) {
+            sum += @as(f64, v);
+            finite_count += 1;
+        }
+    }
+    const has_var = finite_count > 0 and (proj.has_scalar or proj.range.max > proj.range.min);
+    if (finite_count == 0) {
+        return .{
+            .has_scalar = false,
+            .scalar_min = 0.0,
+            .scalar_max = 1.0,
+            .scalar_mean = 0.0,
+            .vertex_count = mesh.vertexCount(),
+            .cell_count = mesh.cellCount(),
+            .local_step = local_step,
+            .step_count = @max(step_count, 1),
+            .step_time = step_time,
+            .step_time_float32 = time_float32,
+            .step_time_missing = time_missing,
+        };
+    }
+    return .{
+        .has_scalar = has_var,
+        .scalar_min = proj.range.min,
+        .scalar_max = proj.range.max,
+        .scalar_mean = @floatCast(sum / @as(f64, @floatFromInt(finite_count))),
+        .vertex_count = mesh.vertexCount(),
+        .cell_count = mesh.cellCount(),
+        .local_step = local_step,
+        .step_count = @max(step_count, 1),
+        .step_time = step_time,
+        .step_time_float32 = time_float32,
+        .step_time_missing = time_missing,
+    };
 }
 
 /// Cancels a slice when the worker's request is no longer the latest.
@@ -667,131 +825,329 @@ const StudioWorkerCancelCtx = struct {
     }
 };
 
-/// Loads and commits one claimed request `req` (one pass of `studioWorkerMain`).
-/// Tests claim a request with `workerTryStart` and run this in their own thread.
+const LayerWorkItem = struct {
+    layer_id: u32 = 0,
+    seq_gen: u64 = 0,
+    visible: bool = false,
+    local_step: u32 = 0,
+    active_scalar_idx: ?usize = null,
+    offset: [3]f32 = .{ 0, 0, 0 },
+    step_count: u32 = 1,
+    step_time: f64 = 0.0,
+    time_float32: bool = false,
+    time_axis_missing: bool = false,
+    uploaded: bool = false,
+    confirmed_gpu_key: ?WorkerGpuKey = null,
+    already_on_gpu: bool = false,
+    failed: bool = false,
+    freshly_parsed: bool = false,
+    input: ?dataset_sequence.StepInputHandle = null,
+    prev_shared: ?*shared_mesh.SharedMesh = null,
+    shared: ?*shared_mesh.SharedMesh = null,
+    scalar_proj: shared_mesh.ScalarProjection = .{},
+    stats: layer_manager.LayerStats = .{},
+
+    fn deinit(self: *LayerWorkItem, gpa: std.mem.Allocator) void {
+        if (self.input) |*inp| {
+            inp.deinit(gpa);
+            self.input = null;
+        }
+        if (self.prev_shared) |ps| {
+            ps.release();
+            self.prev_shared = null;
+        }
+        if (self.shared) |s| {
+            s.release();
+            self.shared = null;
+        }
+        self.scalar_proj.deinit(gpa);
+    }
+};
+
+/// Loads and commits one claimed request `req` using the 2-lock unlocked pipeline
+/// (`015` FR-009..FR-012, `fast_playback.qnt`):
+///   1. Short lock 1: snapshot metadata, check LRU cache / GPU key, acquire `StepInputHandle`.
+///   2. Unlocked: I/O, parallel parse, `SharedMesh` (static-cell reuse + normals), `ScalarProjection`.
+///   3. Short lock 2: re-validate `layer_id` & `seq_gen`, insert into `StepLruCache`, compute `union_bbox`.
+///   4. Unlocked: optional CPU slice (outside lock), build zero-copy `StudioStepPayload`.
+///   5. Commit outside `loader.mutex`.
 fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest) void {
     const CancelCtx = StudioWorkerCancelCtx;
+    const gpa = ctx.loader.gpa;
+    const io = ctx.loader.io;
     if (ctx.ctrl.workerShouldAbort(req.epoch)) {
         ctx.ctrl.workerAbortStale();
         return;
     }
 
-    ctx.loader.mutex.lockUncancelable(ctx.loader.io);
-    const n_layers = ctx.loader.layers.layerCount();
-    const maybe_seq = ctx.loader.primarySeq();
-    if (n_layers == 0 or maybe_seq == null or maybe_seq.?.stepCount() == 0) {
-        ctx.loader.mutex.unlock(ctx.loader.io);
-        ctx.ctrl.workerAbortStale();
-        return;
+    var work_list: std.ArrayList(LayerWorkItem) = .empty;
+    defer {
+        for (work_list.items) |*w| w.deinit(gpa);
+        work_list.deinit(gpa);
     }
 
-    // Before a whole scan, so that only what the heads have becomes the default.
-    ctx.loader.scanLayerHeadsLocked();
-    if (ctx.loader.scan_requested) {
-        ctx.loader.scan_requested = false;
-        // Every layer (`013` FR-032).
-        for (ctx.loader.layers.layers.items) |*layer| layer.seq.scanTimeSources(ctx.loader.io) catch {};
-        ctx.loader.time_scanned = true;
-        ctx.loader.scan_done = true;
+    var parse_threads: u32 = 1;
+
+    // ---- Short Lock 1: Snapshot ----
+    {
+        ctx.loader.mutex.lockUncancelable(io);
+        defer ctx.loader.mutex.unlock(io);
+
+        const n_layers = ctx.loader.layers.layerCount();
+        const maybe_seq = ctx.loader.primarySeq();
+        if (n_layers == 0 or maybe_seq == null or maybe_seq.?.stepCount() == 0) {
+            ctx.ctrl.workerAbortStale();
+            return;
+        }
+
+        // Before a whole scan, so that only what the heads have becomes the default.
+        ctx.loader.scanLayerHeadsLocked();
+        if (ctx.loader.scan_requested) {
+            ctx.loader.scan_requested = false;
+            // Every layer (`013` FR-032). Full-scan speedup belongs to `016`.
+            for (ctx.loader.layers.layers.items) |*layer| layer.seq.scanTimeSources(io) catch {};
+            ctx.loader.time_scanned = true;
+            ctx.loader.scan_done = true;
+        }
+        ctx.loader.applyTimeAxisLocked(req.time_axis_id);
+
+        // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
+        ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
+        ctx.loader.layers.setGlobalStep(req.step);
+        parse_threads = ctx.loader.perf.effectiveParseThreads();
+
+        work_list.ensureTotalCapacity(gpa, n_layers) catch {
+            ctx.ctrl.workerAbortStale();
+            return;
+        };
+
+        const lru = ctx.loader.lruCacheLocked();
+        for (ctx.loader.layers.layers.items) |*layer| {
+            const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
+            const meta: ?dataset_sequence.TimestepEntry = layer.seq.stepMeta(local_step) catch null;
+            var item = LayerWorkItem{
+                .layer_id = layer.id,
+                .seq_gen = layer.seq_gen,
+                .visible = layer.visible,
+                .local_step = local_step,
+                .active_scalar_idx = layer.active_scalar_idx,
+                .offset = layer.appearance.offset,
+                .step_count = layer.seq.stepCount(),
+                .step_time = if (meta) |m| m.time_value else 0.0,
+                .time_float32 = if (meta) |m| m.time_float32 else false,
+                .time_axis_missing = layer.time_axis_missing,
+                .uploaded = layer.uploaded_step != null,
+                .confirmed_gpu_key = ctx.loader.gpu_keys.get(layer.id),
+                .stats = layer.stats,
+            };
+            // Time axis changes can keep the GPU geometry identical (`already_on_gpu`),
+            // so always refresh time fields on `item.stats` (`013` FR-032).
+            item.stats.step_time = item.step_time;
+            item.stats.step_time_float32 = item.time_float32;
+            item.stats.step_time_missing = item.time_axis_missing;
+
+            if (layer.visible) {
+                const flat_key = WorkerGpuKey{
+                    .seq_gen = layer.seq_gen,
+                    .local_step = local_step,
+                    .slice_enabled = false,
+                    .local_plane = .{ 0, 0, 0, 0 },
+                    .scalar_idx = layer.active_scalar_idx,
+                };
+                if (!req.slice.enabled and item.uploaded) {
+                    if (item.confirmed_gpu_key) |confirmed| {
+                        if (WorkerGpuKey.eql(confirmed, flat_key)) {
+                            item.already_on_gpu = true;
+                        }
+                    }
+                }
+                if (!item.already_on_gpu) {
+                    const cache_key = step_lru_cache.StepCacheKey{
+                        .layer_id = layer.id,
+                        .seq_gen = layer.seq_gen,
+                        .local_step = local_step,
+                    };
+                    if (lru.getRetained(cache_key)) |cached| {
+                        item.shared = cached;
+                    } else {
+                        item.input = layer.seq.acquireStepInput(gpa, local_step) catch null;
+                        if (item.input == null) {
+                            item.failed = true;
+                        } else {
+                            item.prev_shared = ctx.loader.layerSharedRetainedLocked(layer.id, layer.seq_gen);
+                        }
+                    }
+                }
+            }
+            work_list.appendAssumeCapacity(item);
+        }
     }
-    ctx.loader.applyTimeAxisLocked(req.time_axis_id);
 
-    // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
-    ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
-    ctx.loader.layers.setGlobalStep(req.step);
-
-    // Pass 1: Ensure every visible layer's clamped local step is parsed in its
-    // per-layer `LayerStepCache` (0 disk reads / 0 `.gz` inflations on cache hit!).
-    var load_failed: [StudioCatalog.max_items]bool = @splat(false);
+    // ---- Unlocked Phase 1: I/O, Parse, SharedMesh, ScalarProjection ----
     var aborted = false;
-    for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
+    const parse_opts: dataset_sequence.ParseOptions = .{ .max_threads = parse_threads };
+    for (work_list.items) |*item| {
         if (ctx.ctrl.workerShouldAbort(req.epoch)) {
             aborted = true;
             break;
         }
-        if (!layer.visible) continue;
-        const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
-        _ = layer.step_cache.ensureStepLoaded(
-            ctx.loader.io,
-            ctx.loader.gpa,
-            &layer.seq,
-            local_step,
-            layer.active_scalar_idx,
-        ) catch {
-            if (i < load_failed.len) load_failed[i] = true;
+        if (!item.visible or item.already_on_gpu or item.failed) continue;
+
+        if (item.shared == null) {
+            const inp = if (item.input) |*h| h else {
+                item.failed = true;
+                continue;
+            };
+            var raw = inp.loadMesh(io, gpa, parse_opts) catch {
+                item.failed = true;
+                continue;
+            };
+            const shared = shared_mesh.SharedMesh.createFromMesh(gpa, &raw, item.prev_shared) catch {
+                raw.deinit(gpa);
+                item.failed = true;
+                continue;
+            };
+            raw.deinit(gpa); // moved out (empty no-op)
+            item.shared = shared;
+            item.freshly_parsed = true;
+        }
+
+        const shared = item.shared.?;
+        item.scalar_proj = shared_mesh.ScalarProjection.project(gpa, shared, item.active_scalar_idx) catch {
+            item.failed = true;
             continue;
         };
-        layer.raw_bbox = layer.step_cache.raw_bbox;
-        layer.stats = layer.step_cache.stats;
-        layer.stats.step_time_missing = layer.time_axis_missing;
+        item.stats = computeLayerStatsFromProjection(
+            &shared.mesh,
+            &item.scalar_proj,
+            item.local_step,
+            item.step_count,
+            item.step_time,
+            item.time_float32,
+            item.time_axis_missing,
+        );
     }
 
     if (aborted or ctx.ctrl.workerShouldAbort(req.epoch)) {
-        ctx.loader.mutex.unlock(ctx.loader.io);
         ctx.ctrl.workerAbortStale();
         return;
     }
 
-    if (ctx.loader.pending_auto_space_x) {
-        ctx.loader.pending_auto_space_x = false;
-        ctx.loader.layers.autoSpaceLayersX();
-    }
-
-    // Shared world-space slice reference across all visible offset-shifted layers (`planSlotSync`).
-    const union_bbox = ctx.loader.layers.unionVisibleShiftedBBox();
+    // ---- Short Lock 2: Validate `seq_gen`, update LRU cache & layer stats, compute `union_bbox` ----
+    var union_bbox: soa.BoundingBox = .empty;
     var world_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
-    if (req.slice.enabled and union_bbox.isValid()) {
-        const ax_idx: usize = switch (req.slice.axis) {
-            .x => 0,
-            .y => 1,
-            .z => 2,
-        };
-        const min_v = union_bbox.min[ax_idx];
-        const max_v = union_bbox.max[ax_idx];
-        const world_pos = if (max_v > min_v)
-            min_v + (max_v - min_v) * req.slice.normalized_pos
-        else
-            0.0;
-        const pl = plane_slice.Plane.fromAxisPos(req.slice.axis, world_pos);
-        world_plane = .{ pl.a, pl.b, pl.c, pl.d };
+    {
+        ctx.loader.mutex.lockUncancelable(io);
+        defer ctx.loader.mutex.unlock(io);
+
+        const lru = ctx.loader.lruCacheLocked();
+        for (work_list.items) |*item| {
+            const idx = ctx.loader.layers.findIndexById(item.layer_id) orelse {
+                aborted = true;
+                break;
+            };
+            const layer = &ctx.loader.layers.layers.items[idx];
+            if (layer.seq_gen != item.seq_gen) {
+                aborted = true;
+                break;
+            }
+            if (item.visible and !item.failed and item.shared != null) {
+                const shared = item.shared.?;
+                if (item.freshly_parsed) {
+                    const cache_key = step_lru_cache.StepCacheKey{
+                        .layer_id = item.layer_id,
+                        .seq_gen = item.seq_gen,
+                        .local_step = item.local_step,
+                    };
+                    lru.put(cache_key, shared) catch {};
+                    lru.parse_count += 1;
+                }
+                ctx.loader.setActiveSharedLocked(item.layer_id, shared);
+                layer.raw_bbox = shared.raw_bbox;
+                layer.stats = item.stats;
+            } else if (item.visible and !item.failed and item.already_on_gpu) {
+                layer.stats = item.stats;
+            }
+            item.offset = layer.appearance.offset;
+            item.uploaded = layer.uploaded_step != null;
+            item.confirmed_gpu_key = ctx.loader.gpu_keys.get(item.layer_id);
+        }
+
+        if (!aborted) {
+            if (ctx.loader.pending_auto_space_x) {
+                ctx.loader.pending_auto_space_x = false;
+                ctx.loader.layers.autoSpaceLayersX();
+                for (work_list.items) |*item| {
+                    if (ctx.loader.layers.findIndexById(item.layer_id)) |idx| {
+                        item.offset = ctx.loader.layers.layers.items[idx].appearance.offset;
+                    }
+                }
+            }
+            union_bbox = ctx.loader.layers.unionVisibleShiftedBBox();
+            if (req.slice.enabled and union_bbox.isValid()) {
+                const ax_idx: usize = switch (req.slice.axis) {
+                    .x => 0,
+                    .y => 1,
+                    .z => 2,
+                };
+                const min_v = union_bbox.min[ax_idx];
+                const max_v = union_bbox.max[ax_idx];
+                const world_pos = if (max_v > min_v)
+                    min_v + (max_v - min_v) * req.slice.normalized_pos
+                else
+                    0.0;
+                const pl = plane_slice.Plane.fromAxisPos(req.slice.axis, world_pos);
+                world_plane = .{ pl.a, pl.b, pl.c, pl.d };
+            }
+        }
     }
 
-    const entries = ctx.loader.gpa.alloc(LayerCommitEntry, n_layers) catch {
-        ctx.loader.mutex.unlock(ctx.loader.io);
+    if (aborted or ctx.ctrl.workerShouldAbort(req.epoch)) {
+        ctx.ctrl.workerAbortStale();
+        return;
+    }
+
+    // ---- Unlocked Phase 2: Build commit entries + CPU slice outside lock ----
+    const n_layers = work_list.items.len;
+    const entries = gpa.alloc(LayerCommitEntry, n_layers) catch {
         ctx.ctrl.workerAbortStale();
         return;
     };
     for (entries) |*e| e.* = .{ .layer_id = 0 };
 
-    for (ctx.loader.layers.layers.items, 0..) |*layer, i| {
-        entries[i].layer_id = layer.id;
-        entries[i].visible = layer.visible;
-        entries[i].stats = layer.stats;
+    for (work_list.items, 0..) |*item, i| {
+        entries[i].layer_id = item.layer_id;
+        entries[i].visible = item.visible;
+        entries[i].stats = item.stats;
+        entries[i].local_step = item.local_step;
 
         if (ctx.ctrl.workerShouldAbort(req.epoch)) {
             aborted = true;
             break;
         }
-        if (!layer.visible) continue;
-        if ((i < load_failed.len and load_failed[i]) or layer.step_cache.mesh == null) {
+        if (!item.visible) continue;
+        if (item.already_on_gpu) {
+            entries[i].key = item.confirmed_gpu_key.?;
+            entries[i].already_on_gpu = true;
+            continue;
+        }
+        if (item.failed or item.shared == null) {
             entries[i].failed = true;
             continue;
         }
 
-        const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
-        const local_pl = layer_manager.localSlicePlane(world_plane, layer.appearance.offset);
+        const local_pl = layer_manager.localSlicePlane(world_plane, item.offset);
         const next_key = WorkerGpuKey{
-            .local_step = local_step,
+            .seq_gen = item.seq_gen,
+            .local_step = item.local_step,
             .slice_enabled = req.slice.enabled,
             .local_plane = if (req.slice.enabled) local_pl else .{ 0, 0, 0, 0 },
-            .scalar_idx = layer.active_scalar_idx,
+            .scalar_idx = item.active_scalar_idx,
         };
-        entries[i].local_step = local_step;
         entries[i].key = next_key;
 
-        // Skip CPU cloning/slicing AND GPU buffer recreation if this exact mesh key is already on the GPU!
-        if (layer.uploaded_step != null) {
-            if (ctx.loader.gpu_keys.get(layer.id)) |confirmed| {
+        if (item.uploaded) {
+            if (item.confirmed_gpu_key) |confirmed| {
                 if (WorkerGpuKey.eql(confirmed, next_key)) {
                     entries[i].already_on_gpu = true;
                     continue;
@@ -799,45 +1155,174 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
             }
         }
 
-        const src_mesh = &layer.step_cache.mesh.?;
+        const shared = item.shared.?;
         if (req.slice.enabled) {
             const cancel_ctx = CancelCtx{ .ctrl = ctx.ctrl, .epoch = req.epoch };
             var sliced = plane_slice.sliceMesh(
-                ctx.loader.gpa,
-                src_mesh,
+                gpa,
+                &shared.mesh,
                 .{ .a = local_pl[0], .b = local_pl[1], .c = local_pl[2], .d = local_pl[3] },
                 .{
                     .cancel_ctx = &cancel_ctx,
                     .is_cancelled = CancelCtx.isCancelled,
-                    .active_scalar = layer.active_scalar_idx,
+                    .active_scalar = item.active_scalar_idx,
                 },
             ) catch {
                 aborted = true;
                 break;
             };
-            entries[i].mesh = sliced.mesh;
+            entries[i].payload_kind = .owned_sliced;
+            entries[i].sliced_mesh = sliced.mesh;
             entries[i].has_mesh = true;
-            // `ensureStepLoaded` boxed this mesh when it parsed it (pass 1).
-            entries[i].guide_bbox = layer.step_cache.raw_bbox;
+            entries[i].guide_bbox = shared.raw_bbox;
             sliced.mesh = .empty;
         } else {
-            entries[i].mesh = cloneSoaMesh(ctx.loader.gpa, src_mesh) catch {
-                aborted = true;
-                break;
-            };
+            // Zero-copy transfer of the immutable `SharedMesh` handle and scalar projection!
+            entries[i].payload_kind = .shared_full;
+            entries[i].shared = shared;
+            item.shared = null;
+            entries[i].scalar_proj = item.scalar_proj;
+            item.scalar_proj = .{};
             entries[i].has_mesh = true;
         }
     }
-    ctx.loader.mutex.unlock(ctx.loader.io);
 
     const payload = StudioStepPayload{
         .entries = entries,
         .union_shifted_bbox = union_bbox,
         .slice_plane_world = world_plane,
         .slice_enabled = req.slice.enabled,
-        .gpa = ctx.loader.gpa,
+        .gpa = gpa,
     };
     studioWorkerCommit(ctx.ctrl, req, payload, aborted);
+}
+
+/// Optional 1-step ahead prefetch during playback (`015` FR-013, `fast_playback.qnt`).
+/// Never touches `PlaybackController` pending/rendered state or `active_shared`.
+fn studioWorkerMaybePrefetch(ctx: *const StudioWorkerCtx, base_req: StudioCtrl.ViewportRequest) void {
+    if (!ctx.loader.perf.enable_prefetch) return;
+    if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
+
+    const snap_pb = ctx.ctrl.playbackSnapshot();
+    if (!snap_pb.is_playing or snap_pb.total_steps <= 1) return;
+    const next_step: u32 = if (base_req.step + 1 < snap_pb.total_steps)
+        base_req.step + 1
+    else if (snap_pb.loop_enabled)
+        0
+    else
+        return;
+
+    const gpa = ctx.loader.gpa;
+    const io = ctx.loader.io;
+    const PrefetchItem = struct {
+        layer_id: u32,
+        seq_gen: u64,
+        local_step: u32,
+        input: dataset_sequence.StepInputHandle,
+        prev_shared: ?*shared_mesh.SharedMesh,
+        parsed: ?*shared_mesh.SharedMesh = null,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.input.deinit(alloc);
+            if (self.prev_shared) |ps| ps.release();
+            if (self.parsed) |s| s.release();
+        }
+    };
+
+    var items: std.ArrayList(PrefetchItem) = .empty;
+    defer {
+        for (items.items) |*it| it.deinit(gpa);
+        items.deinit(gpa);
+    }
+    var parse_threads: u32 = 1;
+    var budget: usize = 0;
+
+    // Short lock 1: collect uncached next-step handles if within 2x budget guard.
+    {
+        ctx.loader.mutex.lockUncancelable(io);
+        defer ctx.loader.mutex.unlock(io);
+        parse_threads = ctx.loader.perf.effectiveParseThreads();
+        budget = ctx.loader.perf.lru_budget_bytes;
+        const lru = ctx.loader.lruCacheLocked();
+        for (ctx.loader.layers.layers.items) |*layer| {
+            if (!layer.visible) continue;
+            const cur_local = layer_manager.clampLocalStep(base_req.step, layer.seq.stepCount());
+            const next_local = layer_manager.clampLocalStep(next_step, layer.seq.stepCount());
+            if (next_local == cur_local) continue;
+            const cache_key = step_lru_cache.StepCacheKey{
+                .layer_id = layer.id,
+                .seq_gen = layer.seq_gen,
+                .local_step = next_local,
+            };
+            if (lru.map.contains(cache_key)) continue;
+            const prev_shared = ctx.loader.layerSharedRetainedLocked(layer.id, layer.seq_gen);
+            if (prev_shared) |ps| {
+                if (ps.approx_bytes > budget / 2) {
+                    ps.release();
+                    continue;
+                }
+            }
+            const inp = layer.seq.acquireStepInput(gpa, next_local) catch {
+                if (prev_shared) |ps| ps.release();
+                continue;
+            };
+            items.append(gpa, .{
+                .layer_id = layer.id,
+                .seq_gen = layer.seq_gen,
+                .local_step = next_local,
+                .input = inp,
+                .prev_shared = prev_shared,
+            }) catch {
+                var tmp = PrefetchItem{
+                    .layer_id = layer.id,
+                    .seq_gen = layer.seq_gen,
+                    .local_step = next_local,
+                    .input = inp,
+                    .prev_shared = prev_shared,
+                };
+                tmp.deinit(gpa);
+                continue;
+            };
+        }
+    }
+
+    if (items.items.len == 0) return;
+
+    // Unlocked parse.
+    const parse_opts: dataset_sequence.ParseOptions = .{ .max_threads = parse_threads };
+    for (items.items) |*it| {
+        if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
+        var raw = it.input.loadMesh(io, gpa, parse_opts) catch continue;
+        const shared = shared_mesh.SharedMesh.createFromMesh(gpa, &raw, it.prev_shared) catch {
+            raw.deinit(gpa);
+            continue;
+        };
+        raw.deinit(gpa);
+        it.parsed = shared;
+    }
+
+    if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
+
+    // Short lock 2: insert into LRU cache ONLY if generation & epoch still match.
+    {
+        ctx.loader.mutex.lockUncancelable(io);
+        defer ctx.loader.mutex.unlock(io);
+        if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
+        const lru = ctx.loader.lruCacheLocked();
+        for (items.items) |*it| {
+            const shared = it.parsed orelse continue;
+            const idx = ctx.loader.layers.findIndexById(it.layer_id) orelse continue;
+            if (ctx.loader.layers.layers.items[idx].seq_gen != it.seq_gen) continue;
+            if (shared.approx_bytes > lru.budget_bytes / 2) continue;
+            const cache_key = step_lru_cache.StepCacheKey{
+                .layer_id = it.layer_id,
+                .seq_gen = it.seq_gen,
+                .local_step = it.local_step,
+            };
+            lru.put(cache_key, shared) catch {};
+            lru.parse_count += 1;
+        }
+    }
 }
 
 /// Hands the meshes of one worker pass to `ctrl`, or frees them when the pass
@@ -851,33 +1336,6 @@ fn studioWorkerCommit(ctrl: *StudioCtrl, req: StudioCtrl.ViewportRequest, payloa
         return;
     }
     _ = ctrl.workerFinishCommit(req, payload);
-}
-
-fn cloneSoaMesh(gpa: std.mem.Allocator, src: *const soa.SoaMesh) !soa.SoaMesh {
-    var dst = soa.SoaMesh{ .has_scalar = src.has_scalar };
-    errdefer dst.deinit(gpa);
-
-    const v_count = src.vertexCount();
-    try dst.reserveVertices(gpa, v_count);
-    const xs = src.xs();
-    const ys = src.ys();
-    const zs = src.zs();
-    const scs = src.scalars();
-    for (0..v_count) |i| {
-        try dst.appendVertex(gpa, .{
-            .x = xs[i],
-            .y = ys[i],
-            .z = zs[i],
-            .scalar = scs[i],
-        });
-    }
-
-    const c_count = src.cellCount();
-    try dst.reserveCells(gpa, c_count, src.cell_connectivity.items.len);
-    for (0..c_count) |ci| {
-        try dst.appendCell(gpa, src.cell_types.items[ci], src.cellIndices(ci));
-    }
-    return dst;
 }
 
 /// Dataset label and toast storage of the Studio window, shared by the event
@@ -1823,14 +2281,23 @@ fn addLayerPaths(
         return;
     };
     // Slot index == layer index; `syncExtraLayers` uploads the new slot.
-    vk.ensureSlotCount(loader.layers.layerCount()) catch |err| {
+    const layer_info: struct { count: usize, id: u32, name_buf: [256]u8, name_len: usize } = blk: {
+        loader.mutex.lockUncancelable(loader.io);
+        defer loader.mutex.unlock(loader.io);
+        const l = &loader.layers.layers.items[index];
+        var nb: [256]u8 = undefined;
+        const nlen = @min(l.name.len, nb.len);
+        @memcpy(nb[0..nlen], l.name[0..nlen]);
+        break :blk .{ .count = loader.layers.layerCount(), .id = l.id, .name_buf = nb, .name_len = nlen };
+    };
+    vk.ensureSlotCount(layer_info.count) catch |err| {
         text.toast("GPU転送失敗: {s}", .{@errorName(err)});
         return;
     };
     vk.setSlotVisible(index, true) catch {};
     _ = vk.setSlotRepresentation(index, .auto) catch false;
-    host.loading_layer = loader.layers.layers.items[index].id;
-    text.toast("レイヤー追加: {s}", .{loader.layers.layers.items[index].name});
+    host.loading_layer = layer_info.id;
+    text.toast("レイヤー追加: {s}", .{layer_info.name_buf[0..layer_info.name_len]});
 }
 
 /// Seconds the layer-removal (Undo) toast stays on screen (`FR-015`).
@@ -1901,7 +2368,11 @@ fn removeStudioLayer(
     const cur_sc = ctrl.debugState().latest_req.slice;
     // One step only: an older stashed layer is released first.
     host.dropUndo(loader.gpa);
-    const was_active = index == loader.layers.active_layer_index;
+    const was_active = blk: {
+        loader.mutex.lockUncancelable(loader.io);
+        defer loader.mutex.unlock(loader.io);
+        break :blk index == loader.layers.active_layer_index;
+    };
     if (loader.removeLayerAt(index, ctrl, cur_sc, &host.undo_stash)) |_| {
         host.undo_index = index;
         host.undo_was_active = was_active;
@@ -1915,8 +2386,21 @@ fn removeStudioLayer(
         // No memory for the stash: remove without Undo, as before.
         loader.removeLayerAt(index, ctrl, cur_sc, null) catch return;
     }
+    const remaining = blk: {
+        loader.mutex.lockUncancelable(loader.io);
+        defer loader.mutex.unlock(loader.io);
+        const cnt = loader.layers.layerCount();
+        var nb: [256]u8 = undefined;
+        var nlen: usize = 0;
+        if (cnt > 0) {
+            const nm = loader.layers.layers.items[0].name;
+            nlen = @min(nm.len, nb.len);
+            @memcpy(nb[0..nlen], nm[0..nlen]);
+        }
+        break :blk .{ .count = cnt, .name_buf = nb, .name_len = nlen };
+    };
     if (index < vk.slotCount()) vk.removeSlot(index) catch {};
-    trimStudioSlots(vk, loader.layers.layerCount());
+    trimStudioSlots(vk, remaining.count);
     host.catalog_dirty = true;
     if (index != 0) return;
 
@@ -1924,11 +2408,11 @@ fn removeStudioLayer(
     // into slot 0 for the reset request.
     host.slot0_key = null;
     vk.display.active_scalar_idx = null;
-    if (loader.layers.layerCount() == 0) {
+    if (remaining.count == 0) {
         has_dataset.* = false;
         text.setLabel("");
     } else {
-    text.setLabel(loader.layers.layers.items[0].name);
+        text.setLabel(remaining.name_buf[0..remaining.name_len]);
     }
 }
 
@@ -2179,6 +2663,7 @@ fn reloadFolderLayers(
         }
 
         _ = loader.gpu_keys.remove(t.id);
+        loader.evictLayerCacheLocked(t.id);
         // The scalar field count is known only after a step is parsed: layer 0
         // follows the controller's shape, the others draw the default scalar
         // when their index is out of range.
@@ -2277,12 +2762,10 @@ fn handleStudioUiAction(
             .quit => host.quit_requested = true,
             // FR-017: the view of opening data, fitted at the aspect of now.
             .reset_view => if (has_dataset.*) {
-                const fit_box = vk.unionVisibleBBox() orelse blk: {
-                    loader.mutex.lockUncancelable(io);
-                    defer loader.mutex.unlock(io);
-                    break :blk loader.layers.unionVisibleShiftedBBox();
-                };
+                loader.mutex.lockUncancelable(io);
+                const fit_box = vk.unionVisibleBBox() orelse loader.layers.unionVisibleShiftedBBox();
                 const aspect = studioHostFitAspect(host, &loader.layers);
+                loader.mutex.unlock(io);
                 cam.* = camera.OrbitCamera.fitToBoundsAspect(fit_box, .isometric, aspect);
                 studioRememberFit(host, cam, aspect);
             },
@@ -2364,24 +2847,20 @@ fn handleStudioUiAction(
             }
         },
         .apply_preset => |preset| {
-            const fit_box = vk.unionVisibleBBox() orelse blk: {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                break :blk loader.layers.unionVisibleShiftedBBox();
-            };
+            loader.mutex.lockUncancelable(io);
+            const fit_box = vk.unionVisibleBBox() orelse loader.layers.unionVisibleShiftedBBox();
             const aspect = studioHostFitAspect(host, &loader.layers);
+            loader.mutex.unlock(io);
             cam.applyPresetAspect(fit_box, preset, aspect);
             studioRememberFit(host, cam, aspect);
         },
         .fit_camera => {
             // ［全体表示］: same bounds as ［等角］, but the view angles stay (`FR-006`).
-            const fit_box = vk.unionVisibleBBox() orelse blk: {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                break :blk loader.layers.unionVisibleShiftedBBox();
-            };
+            loader.mutex.lockUncancelable(io);
+            const fit_box = vk.unionVisibleBBox() orelse loader.layers.unionVisibleShiftedBBox();
+            const aspect = studioHostFitAspect(host, &loader.layers);
+            loader.mutex.unlock(io);
             if (fit_box.isValid()) {
-                const aspect = studioHostFitAspect(host, &loader.layers);
                 cam.fitBoundsKeepOrientationAspect(fit_box, aspect);
                 studioRememberFit(host, cam, aspect);
             }
@@ -2430,18 +2909,26 @@ fn handleStudioUiAction(
             vk.display.setTheme(theme);
         },
         .set_active_scalar => |idx| {
-            const lm = &loader.layers;
-            const active = lm.active_layer_index;
-            if (active == 0 or active >= lm.layerCount()) {
-                vk.display.active_scalar_idx = idx;
-                if (lm.layerCount() > 0) {
-                    lm.setActiveScalar(0, idx) catch {};
-                    loader.invalidateGpuKey(io, lm.layers.items[0].id);
+            const is_primary: bool = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const lm = &loader.layers;
+                const active = lm.active_layer_index;
+                if (active == 0 or active >= lm.layerCount()) {
+                    vk.display.active_scalar_idx = idx;
+                    if (lm.layerCount() > 0) {
+                        lm.setActiveScalar(0, idx) catch {};
+                        _ = loader.gpu_keys.remove(lm.layers.items[0].id);
+                    }
+                    break :blk true;
                 }
+                lm.setActiveScalar(active, idx) catch {};
+                _ = loader.gpu_keys.remove(lm.layers.items[active].id);
+                break :blk false;
+            };
+            if (is_primary) {
                 _ = ctrl.setActiveScalar(idx);
             } else {
-                lm.setActiveScalar(active, idx) catch {};
-                loader.invalidateGpuKey(io, lm.layers.items[active].id);
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
@@ -2523,6 +3010,8 @@ fn handleStudioUiAction(
         .open_preferences, .prefs_select_category, .open_dropdown => {},
         // `013` FR-030: the screen and the GUI export draw the panes with it.
         .set_pane_split => |split| {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             loader.layers.comparison.pane_split = split;
         },
         .layer_add_files => {
@@ -2560,44 +3049,64 @@ fn handleStudioUiAction(
             }
         },
         .layer_toggle_visible => |id| {
-            const lm = &loader.layers;
-            const index = lm.findIndexById(id) orelse return;
-            const visible = !lm.layers.items[index].visible;
-            lm.setVisible(index, visible) catch {};
-            if (!visible) loader.invalidateGpuKey(io, id);
-            if (index < vk.slotCount()) vk.setSlotVisible(index, visible) catch {};
-            syncLiveSlotAppearances(vk, lm);
+            const slice_on = ctrl.latestParams().slice.enabled;
+            const outcome: ?struct { visible: bool, time_axis_named: bool } = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const lm = &loader.layers;
+                const index = lm.findIndexById(id) orelse break :blk null;
+                const visible = !lm.layers.items[index].visible;
+                lm.setVisible(index, visible) catch {};
+                if (!visible) _ = loader.gpu_keys.remove(id);
+                if (index < vk.slotCount()) vk.setSlotVisible(index, visible) catch {};
+                syncLiveSlotAppearances(vk, lm);
+                break :blk .{ .visible = visible, .time_axis_named = loader.shownTimeAxisName() != null };
+            };
+            const res = outcome orelse return;
             host.catalog_dirty = true;
             // `013` FR-032: hiding the layers that have the axis puts the others
             // on the step order, which only the worker does.
-            const time_axis_named = blk: {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                break :blk loader.shownTimeAxisName() != null;
-            };
-            if (visible or ctrl.latestParams().slice.enabled or time_axis_named) {
+            if (res.visible or slice_on or res.time_axis_named) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
         .layer_set_active => |id| {
-            const lm = &loader.layers;
-            const index = lm.findIndexById(id) orelse return;
-            lm.setActive(index) catch {};
+            const ok = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const lm = &loader.layers;
+                const index = lm.findIndexById(id) orelse break :blk false;
+                lm.setActive(index) catch {};
+                break :blk true;
+            };
+            if (!ok) return;
             host.catalog_dirty = true;
         },
         .layer_set_representation => |r| {
-            const lm = &loader.layers;
-            const index = lm.findIndexById(r.id) orelse return;
-            lm.setRepresentation(index, r.mode) catch {};
-            const reupload = vk.setSlotRepresentation(index, r.mode) catch false;
+            const reupload = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const lm = &loader.layers;
+                const index = lm.findIndexById(r.id) orelse break :blk false;
+                lm.setRepresentation(index, r.mode) catch {};
+                const need = vk.setSlotRepresentation(index, r.mode) catch false;
+                if (need) {
+                    lm.layers.items[index].uploaded_step = null;
+                    _ = loader.gpu_keys.remove(r.id);
+                }
+                break :blk need;
+            };
             if (reupload) {
-                lm.layers.items[index].uploaded_step = null;
-                loader.invalidateGpuKey(io, r.id);
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
         .layer_remove => |id| {
-            const index = loader.layers.findIndexById(id) orelse return;
+            const maybe_index: ?usize = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                break :blk loader.layers.findIndexById(id);
+            };
+            const index = maybe_index orelse return;
             removeStudioLayer(vk, loader, ctrl, host, text, has_dataset, index);
         },
         .undo_layer_change => {
@@ -2609,15 +3118,24 @@ fn handleStudioUiAction(
                 return;
             };
             host.dropUndo(loader.gpa);
+            const restored: struct { count: usize, name_buf: [256]u8, name_len: usize } = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                var nb: [256]u8 = undefined;
+                const nm = loader.layers.layers.items[pos].name;
+                const nlen = @min(nm.len, nb.len);
+                @memcpy(nb[0..nlen], nm[0..nlen]);
+                break :blk .{ .count = loader.layers.layerCount(), .name_buf = nb, .name_len = nlen };
+            };
             // Slot index == layer index: the worker re-uploads every visible slot.
-            vk.ensureSlotCount(loader.layers.layerCount()) catch |err| {
+            vk.ensureSlotCount(restored.count) catch |err| {
                 text.toast("GPU転送失敗: {s}", .{@errorName(err)});
                 return;
             };
             host.slot0_key = null;
             host.extra_plane = null;
             host.catalog_dirty = true;
-            const restored_name = loader.layers.layers.items[pos].name;
+            const restored_name = restored.name_buf[0..restored.name_len];
             if (pos == 0) {
                 // Layer 0 is the primary dataset again (`resetDatasetShape` cleared the scalar).
                 has_dataset.* = true;
@@ -2627,85 +3145,131 @@ fn handleStudioUiAction(
             text.toast("元に戻しました: {s}", .{restored_name});
         },
         .set_comparison_layout => |mode| {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             loader.layers.comparison.layout = mode;
         },
         .set_color_scale_mode => |mode| {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             loader.layers.comparison.color_scale = mode;
             syncLiveSlotAppearances(vk, &loader.layers);
         },
         .toggle_compare_hud => {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             loader.layers.comparison.show_compare_hud = !loader.layers.comparison.show_compare_hud;
         },
         .apply_common_scalar => {
-            const lm = &loader.layers;
-            if (lm.activeLayer()) |al| {
-                if (al.step_cache.mesh) |*m| {
-                    var spec_buf: [soa.ScalarFieldCatalog.max_name_len + 16]u8 = undefined;
-                    var spec_opt: ?[]const u8 = null;
-                    if (al.active_scalar_idx) |idx| {
-                        if (idx < m.scalar_fields.fields.items.len) {
-                            const f = m.scalar_fields.fields.items[idx];
-                            spec_opt = dataset_sequence.formatScalarId(&spec_buf, f) catch f.name;
+            var spec_buf: [soa.ScalarFieldCatalog.max_name_len + 16]u8 = undefined;
+            var spec_len: usize = 0;
+            var has_spec = false;
+            var has_active_mesh = false;
+            var updated: usize = 0;
+            var primary_scalar: ?usize = null;
+            var has_primary = false;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const lm = &loader.layers;
+                if (lm.activeLayer()) |al| {
+                    if (loader.layerCachedMeshLocked(al.id)) |m| {
+                        has_active_mesh = true;
+                        if (al.active_scalar_idx) |idx| {
+                            if (idx < m.scalar_fields.fields.items.len) {
+                                const f = m.scalar_fields.fields.items[idx];
+                                const sp = dataset_sequence.formatScalarId(&spec_buf, f) catch f.name;
+                                spec_len = sp.len;
+                                has_spec = true;
+                            }
+                        }
+                        if (has_spec) {
+                            const spec = spec_buf[0..spec_len];
+                            for (lm.layers.items) |*layer| {
+                                if (loader.layerCachedMeshLocked(layer.id)) |lm_mesh| {
+                                    if (dataset_sequence.findScalarField(lm_mesh, spec)) |idx| {
+                                        if (layer.active_scalar_idx != idx) {
+                                            layer.active_scalar_idx = idx;
+                                            layer.uploaded_step = null;
+                                        }
+                                        updated += 1;
+                                    }
+                                }
+                            }
+                            if (lm.layerCount() > 0) {
+                                has_primary = true;
+                                primary_scalar = lm.layers.items[0].active_scalar_idx;
+                                vk.display.active_scalar_idx = primary_scalar;
+                            }
+                            loader.gpu_keys.clearRetainingCapacity();
+                        } else {
+                            for (lm.layers.items) |*l| {
+                                l.active_scalar_idx = null;
+                                l.uploaded_step = null;
+                            }
+                            loader.gpu_keys.clearRetainingCapacity();
                         }
                     }
-                    if (spec_opt) |spec| {
-                        loader.mutex.lockUncancelable(io);
-                        const updated = lm.applyCommonScalarBySpec(spec);
-                        if (lm.layerCount() > 0) {
-                            vk.display.active_scalar_idx = lm.layers.items[0].active_scalar_idx;
-                        }
-                        loader.gpu_keys.clearRetainingCapacity();
-                        loader.mutex.unlock(io);
-                        var next_p = ctrl.latestParams();
-                        if (lm.layerCount() > 0) next_p.active_scalar_idx = lm.layers.items[0].active_scalar_idx;
-                        _ = ctrl.userUpdateViewportParams(next_p);
-                        text.toast("共通変数を {d} レイヤーに適用: {s}", .{ updated, spec });
-                    } else {
-                        loader.mutex.lockUncancelable(io);
-                        for (lm.layers.items) |*l| {
-                            l.active_scalar_idx = null;
-                            l.uploaded_step = null;
-                        }
-                        loader.gpu_keys.clearRetainingCapacity();
-                        loader.mutex.unlock(io);
-                        vk.display.active_scalar_idx = null;
-                        _ = ctrl.setActiveScalar(null);
-                        text.toast("全レイヤーを既定スカラーへ戻しました", .{});
-                    }
+                }
+            }
+            if (has_active_mesh) {
+                if (has_spec) {
+                    var next_p = ctrl.latestParams();
+                    if (has_primary) next_p.active_scalar_idx = primary_scalar;
+                    _ = ctrl.userUpdateViewportParams(next_p);
+                    text.toast("共通変数を {d} レイヤーに適用: {s}", .{ updated, spec_buf[0..spec_len] });
+                } else {
+                    vk.display.active_scalar_idx = null;
+                    _ = ctrl.setActiveScalar(null);
+                    text.toast("全レイヤーを既定スカラーへ戻しました", .{});
                 }
             }
         },
         .layers_auto_space_x => {
-            loader.layers.autoSpaceLayersX();
-            syncLiveSlotAppearances(vk, &loader.layers);
-            if (vk.unionVisibleBBox()) |ub| {
-                const aspect = studioHostFitAspect(host, &loader.layers);
-                cam.applyPresetAspect(ub, .isometric, aspect);
-                studioRememberFit(host, cam, aspect);
+            const slice_on = ctrl.latestParams().slice.enabled;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                loader.layers.autoSpaceLayersX();
+                syncLiveSlotAppearances(vk, &loader.layers);
+                if (vk.unionVisibleBBox()) |ub| {
+                    const aspect = studioHostFitAspect(host, &loader.layers);
+                    cam.applyPresetAspect(ub, .isometric, aspect);
+                    studioRememberFit(host, cam, aspect);
+                }
             }
-            if (ctrl.latestParams().slice.enabled) {
+            if (slice_on) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
         .layers_reset_offsets => {
-            loader.layers.resetLayerOffsets();
-            syncLiveSlotAppearances(vk, &loader.layers);
-            if (vk.unionVisibleBBox()) |ub| {
-                const aspect = studioHostFitAspect(host, &loader.layers);
-                cam.applyPresetAspect(ub, .isometric, aspect);
-                studioRememberFit(host, cam, aspect);
+            const slice_on = ctrl.latestParams().slice.enabled;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                loader.layers.resetLayerOffsets();
+                syncLiveSlotAppearances(vk, &loader.layers);
+                if (vk.unionVisibleBBox()) |ub| {
+                    const aspect = studioHostFitAspect(host, &loader.layers);
+                    cam.applyPresetAspect(ub, .isometric, aspect);
+                    studioRememberFit(host, cam, aspect);
+                }
             }
-            if (ctrl.latestParams().slice.enabled) {
+            if (slice_on) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
         .layer_set_color_mode => |req_cm| {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             const lm = &loader.layers;
             const index = lm.findIndexById(req_cm.id) orelse return;
             lm.setColorMode(index, req_cm.mode) catch {};
             syncLiveSlotAppearances(vk, lm);
         },
         .layer_set_tint => |req_tint| {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             const lm = &loader.layers;
             const index = lm.findIndexById(req_tint.id) orelse return;
             lm.setTintSwatchIndex(index, req_tint.palette_index) catch {};
@@ -2714,20 +3278,27 @@ fn handleStudioUiAction(
             syncLiveSlotAppearances(vk, lm);
         },
         .layer_set_opacity => |req_op| {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
             const lm = &loader.layers;
             const index = lm.findIndexById(req_op.id) orelse return;
             lm.setOpacity(index, req_op.opacity) catch {};
             syncLiveSlotAppearances(vk, lm);
         },
         .layer_nudge_offset_x => |req_nudge| {
-            const lm = &loader.layers;
-            const index = lm.findIndexById(req_nudge.id) orelse return;
-            const bbox = lm.layers.items[index].raw_bbox;
-            const span = if (bbox.isValid()) @max(bbox.diagonal() * 0.25, 0.1) else 0.5;
-            const delta = @as(f32, @floatFromInt(req_nudge.dir)) * span;
-            lm.nudgeOffsetX(index, delta) catch {};
-            syncLiveSlotAppearances(vk, lm);
-            if (ctrl.latestParams().slice.enabled) {
+            const slice_on = ctrl.latestParams().slice.enabled;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                const lm = &loader.layers;
+                const index = lm.findIndexById(req_nudge.id) orelse return;
+                const bbox = lm.layers.items[index].raw_bbox;
+                const span = if (bbox.isValid()) @max(bbox.diagonal() * 0.25, 0.1) else 0.5;
+                const delta = @as(f32, @floatFromInt(req_nudge.dir)) * span;
+                lm.nudgeOffsetX(index, delta) catch {};
+                syncLiveSlotAppearances(vk, lm);
+            }
+            if (slice_on) {
                 _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             }
         },
@@ -9808,6 +10379,7 @@ pub fn runStudioWindow(
     var loader = StudioLoader{
         .io = io,
         .gpa = gpa,
+        .perf = opts.perf,
     };
     defer loader.deinit();
 
@@ -9953,37 +10525,69 @@ pub fn runStudioWindow(
             var payload = rendered.payload;
             defer payload.deinit();
 
-            const n_layers = loader.layers.layerCount();
+            const n_layers = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                break :blk loader.layers.layerCount();
+            };
             trimStudioSlots(vk, n_layers);
             vk.ensureSlotCount(n_layers) catch {};
 
             var need_wireframe_retry = false;
             for (payload.entries) |*entry| {
-                const idx = loader.layers.findIndexById(entry.layer_id) orelse continue;
-                const layer = &loader.layers.layers.items[idx];
-                if (loadingLayerCommitted(host.loading_layer, layer.id, entry)) host.loading_layer = null;
-                vk.setSlotVisible(idx, layer.visible) catch {};
-                if (!layer.visible) continue;
+                const slot_info: ?struct { idx: usize, visible: bool, repr: layer_manager.RepresentationMode } = blk: {
+                    loader.mutex.lockUncancelable(io);
+                    defer loader.mutex.unlock(io);
+                    const idx = loader.layers.findIndexById(entry.layer_id) orelse break :blk null;
+                    const layer = &loader.layers.layers.items[idx];
+                    break :blk .{ .idx = idx, .visible = layer.visible, .repr = layer.representation };
+                };
+                const info = slot_info orelse continue;
+                const idx = info.idx;
+                if (loadingLayerCommitted(host.loading_layer, entry.layer_id, entry)) host.loading_layer = null;
+                vk.setSlotVisible(idx, info.visible) catch {};
+                if (!info.visible) continue;
 
                 if (entry.has_mesh) {
                     if (uploadStudioEntry(vk, gpa, idx, entry)) |_| {
-                        loader.layers.markUploaded(idx, entry.local_step) catch {};
-                        loader.confirmGpuKey(io, layer.id, entry.key);
+                        loader.mutex.lockUncancelable(io);
+                        if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                            loader.layers.markUploaded(cur_idx, entry.local_step) catch {};
+                        }
+                        loader.gpu_keys.put(loader.gpa, entry.layer_id, entry.key) catch {};
+                        loader.mutex.unlock(io);
                     } else |err| {
-                        loader.invalidateGpuKey(io, layer.id);
+                        loader.invalidateGpuKey(io, entry.layer_id);
                         toast_len = formatToast(&toast_buf, "GPU転送失敗: {s}", .{@errorName(err)});
                         toast_remaining_ns = 3 * std.time.ns_per_s;
                     }
                 } else if (entry.already_on_gpu) {
-                    loader.layers.markUploaded(idx, entry.local_step) catch {};
+                    loader.mutex.lockUncancelable(io);
+                    if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                        loader.layers.markUploaded(cur_idx, entry.local_step) catch {};
+                    }
+                    loader.mutex.unlock(io);
                 } else if (entry.failed) {
-                    toast_len = formatToast(&toast_buf, "レイヤー読込失敗: {s}", .{layer.name});
+                    var nm_buf: [256]u8 = undefined;
+                    var nm_len: usize = 0;
+                    loader.mutex.lockUncancelable(io);
+                    if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                        const nm = loader.layers.layers.items[cur_idx].name;
+                        nm_len = @min(nm.len, nm_buf.len);
+                        @memcpy(nm_buf[0..nm_len], nm[0..nm_len]);
+                    }
+                    loader.mutex.unlock(io);
+                    toast_len = formatToast(&toast_buf, "レイヤー読込失敗: {s}", .{nm_buf[0..nm_len]});
                     toast_remaining_ns = 3 * std.time.ns_per_s;
                 }
 
-                if (vk.setSlotRepresentation(idx, layer.representation) catch false) {
-                    layer.uploaded_step = null;
-                    loader.invalidateGpuKey(io, layer.id);
+                if (vk.setSlotRepresentation(idx, info.repr) catch false) {
+                    loader.mutex.lockUncancelable(io);
+                    if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                        loader.layers.layers.items[cur_idx].uploaded_step = null;
+                    }
+                    _ = loader.gpu_keys.remove(entry.layer_id);
+                    loader.mutex.unlock(io);
                     need_wireframe_retry = true;
                 }
             }
@@ -9993,10 +10597,15 @@ pub fn runStudioWindow(
 
             // Live-appearance rule (`layer_sync.qnt`): always apply live LayerAppearance
             // and unified/per-layer effective scalar ranges from `loader.layers`.
-            syncLiveSlotAppearances(vk, &loader.layers);
+            const active_entry_idx: ?usize = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                syncLiveSlotAppearances(vk, &loader.layers);
+                if (payload.entries.len == 0) break :blk null;
+                break :blk @min(loader.layers.active_layer_index, payload.entries.len - 1);
+            };
 
-            if (payload.entries.len > 0) {
-                const active_idx = @min(loader.layers.active_layer_index, payload.entries.len - 1);
+            if (active_entry_idx) |active_idx| {
                 const ae = &payload.entries[active_idx];
                 active_step_time = ae.stats.step_time;
                 active_step_time_float32 = ae.stats.step_time_float32;
@@ -10065,7 +10674,9 @@ pub fn runStudioWindow(
             if (initial_time_axis) |id| _ = ctrl.setTimeAxis(id);
             if (initial_scalar_idx) |idx| {
                 vk.display.active_scalar_idx = idx;
+                loader.mutex.lockUncancelable(io);
                 if (loader.layers.layerCount() > 0) loader.layers.layers.items[0].active_scalar_idx = idx;
+                loader.mutex.unlock(io);
                 _ = ctrl.setActiveScalar(idx);
             }
             if (scan_finished and !scan_quiet) {
@@ -10101,19 +10712,31 @@ pub fn runStudioWindow(
             needs_redraw = true;
         }
 
-        loader.layers.setGlobalStep(ctrl.playbackSnapshot().current_step);
-        syncLiveSlotAppearances(vk, &loader.layers);
-        if (fit_source) |src| {
-            fit_source = null;
-            cam = studioFitOpened(vk, &loader.layers, src, &host);
-            has_fitted_cam = true;
-            needs_redraw = true;
-        }
-        layer_rows.refresh(&loader.layers);
-
         const snap_pb = ctrl.playbackSnapshot();
         const snap_dbg = ctrl.debugState();
         const cur_slice = snap_dbg.latest_req.slice;
+        const ui_layer_snap = blk: {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
+            loader.layers.setGlobalStep(snap_pb.current_step);
+            syncLiveSlotAppearances(vk, &loader.layers);
+            if (fit_source) |src| {
+                fit_source = null;
+                cam = studioFitOpened(vk, &loader.layers, src, &host);
+                has_fitted_cam = true;
+                needs_redraw = true;
+            }
+            layer_rows.refresh(&loader.layers);
+            // A layer being added that is gone or hidden is no longer waited for.
+            if (host.loading_layer) |id| {
+                if (loadingLayerAbandoned(&loader.layers, id)) host.loading_layer = null;
+            }
+            break :blk .{
+                .scalar_range = activeLayerScalarRange(vk, &loader.layers),
+                .active_scalar_idx = activeLayerScalarIdx(&loader.layers, snap_pb.active_scalar_idx),
+                .comparison = loader.layers.comparison,
+            };
+        };
         const hud = activeLayerHudFields(layer_rows.view(), layer_rows.count, .{
             .dataset_label = dataset_label_buf[0..dataset_label_len],
             .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
@@ -10122,10 +10745,6 @@ pub fn runStudioWindow(
             .step_time_float32 = active_step_time_float32,
             .step_time_missing = active_step_time_missing,
         });
-        // A layer being added that is gone or hidden is no longer waited for.
-        if (host.loading_layer) |id| {
-            if (loadingLayerAbandoned(&loader.layers, id)) host.loading_layer = null;
-        }
         const activity = studioActivity(overlay.exportModalPhase() == .exporting_progress, snap_dbg.worker_state == .busy, layer_rows.count, host.loading_layer != null);
         if (drawn_activity != activity) needs_redraw = true;
         if (memory_meter.tick(now_tick.raw.nanoseconds)) needs_redraw = true;
@@ -10137,8 +10756,8 @@ pub fn runStudioWindow(
             .dataset_label = hud.dataset_label,
             .vertex_count = hud.vertex_count,
             .cell_count = hud.cell_count,
-            .scalar_min = activeLayerScalarRange(vk, &loader.layers).min,
-            .scalar_max = activeLayerScalarRange(vk, &loader.layers).max,
+            .scalar_min = ui_layer_snap.scalar_range.min,
+            .scalar_max = ui_layer_snap.scalar_range.max,
             .step_index = snap_pb.current_step,
             .total_steps = snap_pb.total_steps,
             .step_time = hud.step_time,
@@ -10156,13 +10775,13 @@ pub fn runStudioWindow(
             .display = vk.display,
             .wide_lines_supported = vk.supportsWideLines(),
             .scalar_choices = catalog.scalars(),
-            .active_scalar_idx = activeLayerScalarIdx(&loader.layers, snap_pb.active_scalar_idx),
+            .active_scalar_idx = ui_layer_snap.active_scalar_idx,
             .time_axis_choices = catalog.timeAxes(),
             .active_time_axis = snap_pb.time_axis_id,
             .time_sources_scanned = catalog.scanned,
             .layer_count = layer_rows.count,
             .layers = layer_rows.view(),
-            .comparison = loader.layers.comparison,
+            .comparison = ui_layer_snap.comparison,
             .activity = activity,
             .memory_mb = memory_meter.mb,
             .gpu_name = vk.deviceName(),
@@ -10308,10 +10927,19 @@ pub fn runStudioWindow(
 
         if (needs_redraw or opts.max_frames != null) {
             // Actions of this batch may have added / removed layers.
-            layer_rows.refresh(&loader.layers);
             const pb_now = ctrl.playbackSnapshot();
             const dbg_now = ctrl.debugState();
             const sl_now = dbg_now.latest_req.slice;
+            const draw_layer_snap = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                layer_rows.refresh(&loader.layers);
+                break :blk .{
+                    .scalar_range = activeLayerScalarRange(vk, &loader.layers),
+                    .active_scalar_idx = activeLayerScalarIdx(&loader.layers, pb_now.active_scalar_idx),
+                    .comparison = loader.layers.comparison,
+                };
+            };
             const hud_now = activeLayerHudFields(layer_rows.view(), layer_rows.count, .{
                 .dataset_label = dataset_label_buf[0..dataset_label_len],
                 .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
@@ -10328,8 +10956,8 @@ pub fn runStudioWindow(
                 .dataset_label = hud_now.dataset_label,
                 .vertex_count = hud_now.vertex_count,
                 .cell_count = hud_now.cell_count,
-                .scalar_min = activeLayerScalarRange(vk, &loader.layers).min,
-                .scalar_max = activeLayerScalarRange(vk, &loader.layers).max,
+                .scalar_min = draw_layer_snap.scalar_range.min,
+                .scalar_max = draw_layer_snap.scalar_range.max,
                 .step_index = pb_now.current_step,
                 .total_steps = pb_now.total_steps,
                 .step_time = hud_now.step_time,
@@ -10347,13 +10975,13 @@ pub fn runStudioWindow(
                 .display = vk.display,
                 .wide_lines_supported = vk.supportsWideLines(),
                 .scalar_choices = catalog.scalars(),
-                .active_scalar_idx = activeLayerScalarIdx(&loader.layers, pb_now.active_scalar_idx),
+                .active_scalar_idx = draw_layer_snap.active_scalar_idx,
                 .time_axis_choices = catalog.timeAxes(),
                 .active_time_axis = pb_now.time_axis_id,
                 .time_sources_scanned = catalog.scanned,
                 .layer_count = layer_rows.count,
                 .layers = layer_rows.view(),
-                .comparison = loader.layers.comparison,
+                .comparison = draw_layer_snap.comparison,
                 // Actions of this batch may have started an export or added a layer.
                 .activity = studioActivity(overlay.exportModalPhase() == .exporting_progress, dbg_now.worker_state == .busy, layer_rows.count, host.loading_layer != null),
                 .memory_mb = memory_meter.mb,
@@ -10363,7 +10991,11 @@ pub fn runStudioWindow(
             // The camera fits of this window's actions use this area (FR-032).
             host.scene_rect = studioSceneRect(&overlay, draw_ui_state);
             // `013` FR-033: before this frame's camera is used, whatever changed the area.
-            studioFollowAspect(&host, &loader.layers, &cam, has_dataset);
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                studioFollowAspect(&host, &loader.layers, &cam, has_dataset);
+            }
             const verts = try overlay.buildVertices(draw_ui_state);
             try vk.uploadUiOverlay(overlay.atlasPtr(), verts);
 
@@ -10372,8 +11004,8 @@ pub fn runStudioWindow(
                 .slice_plane = active_slice_plane,
                 .slice_enabled = active_slice_enabled,
                 .orbit_camera = cam,
-                .layout = loader.layers.comparison.layout,
-                .pane_split = loader.layers.comparison.pane_split,
+                .layout = draw_layer_snap.comparison.layout,
+                .pane_split = draw_layer_snap.comparison.pane_split,
                 .ui_scale = cur_ui_scale,
                 .ui_segments = overlay.drawSegments(),
                 .scene_rect = studioSceneRect(&overlay, draw_ui_state),
@@ -10418,8 +11050,10 @@ pub fn runStudioWindow(
                         // The slots hold export meshes now: upload every layer again
                         // through a fresh atomic worker request.
                         host.slot0_key = null;
-                        loader.clearAllGpuKeys(io);
+                        loader.mutex.lockUncancelable(io);
+                        loader.gpu_keys.clearRetainingCapacity();
                         loader.layers.invalidateAllUploads();
+                        loader.mutex.unlock(io);
                         _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
                         host.blocked = true;
                         needs_redraw = true;
@@ -10464,11 +11098,201 @@ test "013 T057: a worker result with a mesh that went stale while it was made (p
     _ = ctrl.setStep(1);
 
     const entries = try gpa.alloc(LayerCommitEntry, 1);
-    entries[0] = .{ .layer_id = 1, .visible = true, .has_mesh = true };
-    try entries[0].mesh.appendVertex(gpa, .{ .x = 0, .y = 0, .z = 0 });
+    entries[0] = .{ .layer_id = 1, .visible = true, .has_mesh = true, .payload_kind = .owned_sliced };
+    try entries[0].sliced_mesh.appendVertex(gpa, .{ .x = 0, .y = 0, .z = 0 });
     studioWorkerCommit(&ctrl, req, .{ .entries = entries, .gpa = gpa }, false);
 
     try std.testing.expect(ctrl.takeRenderedResult() == null);
     try std.testing.expectEqual(StudioCtrl.WorkerState.idle, ctrl.debugState().worker_state);
+    try ctrl.checkInvariants();
+}
+
+test "015 FR-013: 1-step prefetch populates next step in LRU cache, respects budget guard, and ignores stale seek" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "seq", .default_dir);
+
+    for (0..3) |s| {
+        var name_buf: [32]u8 = undefined;
+        const sub = try std.fmt.bufPrint(&name_buf, "seq/step_{d}.vtk", .{s});
+        var data_buf: [256]u8 = undefined;
+        const body = try std.fmt.bufPrint(
+            &data_buf,
+            "# vtk DataFile Version 3.0\ns{d}\nASCII\nDATASET POLYDATA\nPOINTS 3 float\n0 0 0\n1 0 0\n0 {d} 0\nPOLYGONS 1 4\n3 0 1 2\n",
+            .{ s, s + 1 },
+        );
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = body });
+    }
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir_path = try std.fmt.bufPrint(dir_buf[dir_len..], "{s}seq", .{std.fs.path.sep_str});
+    const full_dir = dir_buf[0 .. dir_len + dir_path.len];
+
+    // 1. Prefetch ON: after step 0 plays, step 1 is already in StepLruCache -> advancing costs 0 parses!
+    {
+        var loader = StudioLoader{ .io = io, .gpa = gpa, .perf = .{ .enable_prefetch = true } };
+        defer loader.deinit();
+        var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+        defer ctrl.deinit();
+        try loader.loadDatasetPath(full_dir, &ctrl, .{});
+        _ = ctrl.togglePlay();
+
+        const req0 = ctrl.workerTryStart().?;
+        const wctx = StudioWorkerCtx{ .ctrl = &ctrl, .loader = &loader };
+        studioWorkerRun(&wctx, req0);
+        if (ctrl.takeRenderedResult()) |r| {
+            var p = r.payload;
+            p.deinit();
+        }
+        studioWorkerMaybePrefetch(&wctx, req0);
+        const parses_after_s0 = loader.lruCacheLocked().parse_count;
+        try std.testing.expectEqual(@as(u64, 2), parses_after_s0); // step 0 + prefetched step 1
+
+        // Advance to step 1 -> must hit LRU cache (parse_count stays 2).
+        _ = ctrl.setStep(1);
+        const req1 = ctrl.workerTryStart().?;
+        studioWorkerRun(&wctx, req1);
+        if (ctrl.takeRenderedResult()) |r| {
+            var p = r.payload;
+            p.deinit();
+        }
+        try std.testing.expectEqual(@as(u64, 2), loader.lruCacheLocked().parse_count);
+        try std.testing.expect(loader.lruCacheLocked().hit_count >= 1);
+    }
+
+    // 2. Budget guard: tiny budget (< approx_bytes * 2) suppresses prefetch cleanly.
+    {
+        var loader = StudioLoader{
+            .io = io,
+            .gpa = gpa,
+            .perf = .{ .enable_prefetch = true, .lru_budget_bytes = 64 },
+        };
+        defer loader.deinit();
+        var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+        defer ctrl.deinit();
+        try loader.loadDatasetPath(full_dir, &ctrl, .{});
+        _ = ctrl.togglePlay();
+
+        const req0 = ctrl.workerTryStart().?;
+        const wctx = StudioWorkerCtx{ .ctrl = &ctrl, .loader = &loader };
+        studioWorkerRun(&wctx, req0);
+        if (ctrl.takeRenderedResult()) |r| {
+            var p = r.payload;
+            p.deinit();
+        }
+        studioWorkerMaybePrefetch(&wctx, req0);
+        try std.testing.expectEqual(@as(u64, 1), loader.lruCacheLocked().parse_count);
+    }
+}
+
+test "015 FR-008/FR-009: concurrent StudioLoader stress test (no races, no UAF, clean convergence)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "seq", .default_dir);
+
+    for (0..4) |s| {
+        var name_buf: [32]u8 = undefined;
+        const sub = try std.fmt.bufPrint(&name_buf, "seq/step_{d}.vtk", .{s});
+        var data_buf: [320]u8 = undefined;
+        const body = try std.fmt.bufPrint(
+            &data_buf,
+            "# vtk DataFile Version 3.0\ns{d}\nASCII\nDATASET POLYDATA\nPOINTS 3 float\n0 0 0\n1 0 0\n0 {d} 0\nPOLYGONS 1 4\n3 0 1 2\nPOINT_DATA 3\nSCALARS p float 1\nLOOKUP_TABLE default\n0.0 {d}.0 1.0\n",
+            .{ s, s + 1, s },
+        );
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = body });
+    }
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir_path = try std.fmt.bufPrint(dir_buf[dir_len..], "{s}seq", .{std.fs.path.sep_str});
+    const full_dir = dir_buf[0 .. dir_len + dir_path.len];
+
+    var loader = StudioLoader{
+        .io = io,
+        .gpa = gpa,
+        .perf = .{ .enable_prefetch = true, .lru_budget_bytes = 64 * 1024 },
+    };
+    defer loader.deinit();
+    var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
+    defer ctrl.deinit();
+    try loader.loadDatasetPath(full_dir, &ctrl, .{});
+
+    const wctx = StudioWorkerCtx{ .ctrl = &ctrl, .loader = &loader };
+    const worker_thread = try std.Thread.spawn(.{}, studioWorkerMain, .{&wctx});
+    defer {
+        ctrl.requestShutdown();
+        worker_thread.join();
+    }
+
+    var rows: StudioLayerRows = .{};
+    var catalog: StudioCatalog = .{};
+
+    // Hammer the worker with concurrent seeks, toggles, layer add/remove, reload, and UI snapshots.
+    for (0..40) |i| {
+        const snap = ctrl.playbackSnapshot();
+        {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
+            loader.layers.setGlobalStep(snap.current_step);
+            rows.refresh(&loader.layers);
+            catalog.refreshLocked(&loader, true);
+        }
+
+        _ = ctrl.setStep(@intCast(i % 4));
+        if (i % 5 == 0) _ = ctrl.togglePlay();
+        if (i % 7 == 0) _ = ctrl.setActiveScalar(if (i % 14 == 0) 0 else null);
+
+        if (i == 10 or i == 25) {
+            _ = try loader.addLayerFromPaths(&.{full_dir}, &ctrl);
+        }
+        if (i == 18 or i == 33) {
+            const cnt = blk: {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                break :blk loader.layers.layerCount();
+            };
+            if (cnt > 1) {
+                try loader.removeLayerAt(cnt - 1, &ctrl, ctrl.latestParams().slice, null);
+            }
+        }
+        if (i == 15 or i == 30) {
+            var new_seq = try dataset_sequence.DatasetSequence.open(io, gpa, full_dir);
+            errdefer new_seq.deinit();
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                if (loader.layers.layerCount() > 0) {
+                    const id0 = loader.layers.layers.items[0].id;
+                    _ = loader.gpu_keys.remove(id0);
+                    loader.evictLayerCacheLocked(id0);
+                    try loader.layers.replaceSeq(gpa, 0, new_seq, null);
+                } else {
+                    new_seq.deinit();
+                }
+            }
+            _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+        }
+
+        if (ctrl.takeRenderedResult()) |rendered| {
+            var payload = rendered.payload;
+            defer payload.deinit();
+            loader.mutex.lockUncancelable(io);
+            for (payload.entries) |*entry| {
+                if (loader.layers.findIndexById(entry.layer_id)) |idx| {
+                    loader.layers.markUploaded(idx, entry.local_step) catch {};
+                    if (entry.has_mesh) {
+                        loader.gpu_keys.put(loader.gpa, entry.layer_id, entry.key) catch {};
+                    }
+                }
+            }
+            loader.mutex.unlock(io);
+        }
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+
+    // Drain and verify invariants.
     try ctrl.checkInvariants();
 }

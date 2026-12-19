@@ -848,15 +848,28 @@ pub const SoaMesh = struct {
     /// Degenerate faces, non-finite coordinates, and isolated/point-cloud vertices
     /// receive the fallback normal `{ 0.0, 0.0, 1.0 }`.
     pub fn computeVertexNormals(self: *const SoaMesh, gpa: std.mem.Allocator) ![][3]f32 {
+        if (self.vertexCount() == 0) {
+            return try gpa.alloc([3]f32, 0);
+        }
+        const indices = try self.extractRenderTriangles(gpa);
+        defer gpa.free(indices);
+        return self.computeVertexNormalsWithTriangles(gpa, indices);
+    }
+
+    /// Computes area-weighted smooth vertex normals using caller-supplied
+    /// triangle indices (from `extractRenderTriangles`), avoiding duplicate
+    /// triangulation. Produces bit-identical output to `computeVertexNormals`.
+    pub fn computeVertexNormalsWithTriangles(
+        self: *const SoaMesh,
+        gpa: std.mem.Allocator,
+        indices: []const u32,
+    ) ![][3]f32 {
         const v_count = self.vertexCount();
         const normals = try gpa.alloc([3]f32, v_count);
         errdefer gpa.free(normals);
         @memset(normals, .{ 0.0, 0.0, 0.0 });
 
         if (v_count == 0) return normals;
-
-        const indices = try self.extractRenderTriangles(gpa);
-        defer gpa.free(indices);
 
         const x_slice = self.xs();
         const y_slice = self.ys();
@@ -1292,6 +1305,58 @@ test "SoaMesh.computeVertexNormals computes smooth/face normals and point-cloud 
     const empty_normals = try empty_mesh.computeVertexNormals(gpa);
     defer gpa.free(empty_normals);
     try std.testing.expectEqual(@as(usize, 0), empty_normals.len);
+}
+
+test "015 FR-004: computeVertexNormalsWithTriangles is bit-identical to computeVertexNormals" {
+    const gpa = std.testing.allocator;
+
+    // Mixed triangles, quads, non-finite coordinate vertex, and isolated vertex.
+    var mesh = SoaMesh.empty;
+    defer mesh.deinit(gpa);
+    try mesh.appendVertex(gpa, .{ .x = -1.0, .y = 0.0, .z = 0.0 });
+    try mesh.appendVertex(gpa, .{ .x = 0.3, .y = -0.2, .z = 1.1 });
+    try mesh.appendVertex(gpa, .{ .x = 0.7, .y = 1.4, .z = 0.5 });
+    try mesh.appendVertex(gpa, .{ .x = 1.2, .y = 0.1, .z = -0.3 });
+    try mesh.appendVertex(gpa, .{ .x = 0.0, .y = 2.0, .z = 0.2 });
+    try mesh.appendVertex(gpa, .{ .x = std.math.nan(f32), .y = 0.0, .z = 0.0 });
+    try mesh.appendVertex(gpa, .{ .x = 9.0, .y = 9.0, .z = 9.0 });
+
+    try mesh.appendCell(gpa, .triangle, &.{ 0, 1, 2 });
+    try mesh.appendCell(gpa, .quad, &.{ 1, 3, 4, 2 });
+    try mesh.appendCell(gpa, .triangle, &.{ 5, 0, 1 }); // non-finite skipped
+
+    const tris = try mesh.extractRenderTriangles(gpa);
+    defer gpa.free(tris);
+    const n_old = try mesh.computeVertexNormals(gpa);
+    defer gpa.free(n_old);
+    const n_new = try mesh.computeVertexNormalsWithTriangles(gpa, tris);
+    defer gpa.free(n_new);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(n_old), std.mem.sliceAsBytes(n_new));
+
+    // Point cloud.
+    var cloud = SoaMesh.empty;
+    defer cloud.deinit(gpa);
+    try cloud.appendVertex(gpa, .{ .x = 0.0, .y = 0.0, .z = 0.0 });
+    try cloud.appendVertex(gpa, .{ .x = 1.0, .y = 2.0, .z = 3.0 });
+    const c_tris = try cloud.extractRenderTriangles(gpa);
+    defer gpa.free(c_tris);
+    const c_old = try cloud.computeVertexNormals(gpa);
+    defer gpa.free(c_old);
+    const c_new = try cloud.computeVertexNormalsWithTriangles(gpa, c_tris);
+    defer gpa.free(c_new);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(c_old), std.mem.sliceAsBytes(c_new));
+
+    // Empty mesh.
+    var empty_mesh = SoaMesh.empty;
+    defer empty_mesh.deinit(gpa);
+    const e_tris = try empty_mesh.extractRenderTriangles(gpa);
+    defer gpa.free(e_tris);
+    const e_old = try empty_mesh.computeVertexNormals(gpa);
+    defer gpa.free(e_old);
+    const e_new = try empty_mesh.computeVertexNormalsWithTriangles(gpa, e_tris);
+    defer gpa.free(e_new);
+    try std.testing.expectEqual(@as(usize, 0), e_new.len);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(e_old), std.mem.sliceAsBytes(e_new));
 }
 
 test "SoaMesh extractRenderLines explicit_lines_only emits line and poly_line segments in cell order" {

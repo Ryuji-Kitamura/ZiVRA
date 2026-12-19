@@ -195,10 +195,35 @@ fn isAsciiSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
+/// Options controlling parallel BINARY fast-path parsing (`015` FR-005).
+pub const ParseOptions = struct {
+    /// Maximum worker threads (1 = single-threaded; clamped to 64 internally).
+    max_threads: u32 = 1,
+    /// Minimum element count required in a section before spawning threads.
+    min_parallel_elements: usize = 262_144,
+};
+
+const max_parallel_workers: usize = 64;
+
+fn parallelChunkCount(count: usize, opts: ParseOptions) usize {
+    if (opts.max_threads <= 1 or count < opts.min_parallel_elements) return 1;
+    const clamped = @min(@as(usize, opts.max_threads), max_parallel_workers);
+    return @min(clamped, count);
+}
+
 /// Parses an ASCII or big-endian BINARY Legacy VTK buffer into an `SoaMesh`.
 /// Use `parseVtkLegacyDetailed` to also obtain the dataset type and step time.
 pub fn parseVtkLegacy(gpa: std.mem.Allocator, data: []const u8) ParseError!soa.SoaMesh {
-    const result = try parseVtkLegacyDetailed(gpa, data);
+    return parseVtkLegacyWithOptions(gpa, data, .{});
+}
+
+/// Parses a Legacy VTK buffer with caller-supplied `ParseOptions`.
+pub fn parseVtkLegacyWithOptions(
+    gpa: std.mem.Allocator,
+    data: []const u8,
+    opts: ParseOptions,
+) ParseError!soa.SoaMesh {
+    const result = try parseVtkLegacyDetailedWithOptions(gpa, data, opts);
     return result.mesh;
 }
 
@@ -206,6 +231,15 @@ pub fn parseVtkLegacy(gpa: std.mem.Allocator, data: []const u8) ParseError!soa.S
 /// with its encoding, `DATASET` type, and dataset-level `FIELD` `TimeValue` / `TIME`.
 /// The caller owns the result and must call `LegacyParseResult.deinit`.
 pub fn parseVtkLegacyDetailed(gpa: std.mem.Allocator, data: []const u8) ParseError!LegacyParseResult {
+    return parseVtkLegacyDetailedWithOptions(gpa, data, .{});
+}
+
+/// Detailed Legacy VTK parse with caller-supplied `ParseOptions`.
+pub fn parseVtkLegacyDetailedWithOptions(
+    gpa: std.mem.Allocator,
+    data: []const u8,
+    opts: ParseOptions,
+) ParseError!LegacyParseResult {
     var reader = Reader{ .data = data };
 
     // Line 1: "# vtk DataFile Version ..."
@@ -300,7 +334,7 @@ pub fn parseVtkLegacyDetailed(gpa: std.mem.Allocator, data: []const u8) ParseErr
             }
             if (dataset == .structured_grid) {
                 const dims = structured.dims orelse return error.InvalidHeader;
-                try parsePoints(gpa, &reader, format, &toks, &mesh);
+                try parsePoints(gpa, &reader, format, &toks, &mesh, opts);
                 if (dims[0] * dims[1] * dims[2] != mesh.vertexCount()) return error.InvalidCount;
                 mesh.appendStructuredCells(gpa, dimsToU32(dims)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -308,25 +342,25 @@ pub fn parseVtkLegacyDetailed(gpa: std.mem.Allocator, data: []const u8) ParseErr
                 };
                 structured.generated = true;
             } else {
-                try parsePoints(gpa, &reader, format, &toks, &mesh);
+                try parsePoints(gpa, &reader, format, &toks, &mesh, opts);
             }
             has_points = true;
             attr_domain = .none;
         } else if (std.ascii.eqlIgnoreCase(kw, "VERTICES")) {
             if (dataset != .polydata) return error.InvalidHeader;
-            try parsePolySection(gpa, &reader, format, &toks, .vertices, &mesh, &scratch_indices);
+            try parsePolySection(gpa, &reader, format, &toks, .vertices, &mesh, &scratch_indices, opts);
             attr_domain = .none;
         } else if (std.ascii.eqlIgnoreCase(kw, "LINES")) {
             if (dataset != .polydata) return error.InvalidHeader;
-            try parsePolySection(gpa, &reader, format, &toks, .lines, &mesh, &scratch_indices);
+            try parsePolySection(gpa, &reader, format, &toks, .lines, &mesh, &scratch_indices, opts);
             attr_domain = .none;
         } else if (std.ascii.eqlIgnoreCase(kw, "POLYGONS")) {
             if (dataset != .polydata) return error.InvalidHeader;
-            try parsePolySection(gpa, &reader, format, &toks, .polygons, &mesh, &scratch_indices);
+            try parsePolySection(gpa, &reader, format, &toks, .polygons, &mesh, &scratch_indices, opts);
             attr_domain = .none;
         } else if (std.ascii.eqlIgnoreCase(kw, "TRIANGLE_STRIPS")) {
             if (dataset != .polydata) return error.InvalidHeader;
-            try parsePolySection(gpa, &reader, format, &toks, .triangle_strips, &mesh, &scratch_indices);
+            try parsePolySection(gpa, &reader, format, &toks, .triangle_strips, &mesh, &scratch_indices, opts);
             attr_domain = .none;
         } else if (std.ascii.eqlIgnoreCase(kw, "CELLS")) {
             if (dataset != .unstructured_grid) return error.InvalidHeader;
@@ -353,7 +387,7 @@ pub fn parseVtkLegacyDetailed(gpa: std.mem.Allocator, data: []const u8) ParseErr
             attr_count = @intCast(count64);
         } else if (std.ascii.eqlIgnoreCase(kw, "SCALARS")) {
             if (attr_domain == .none) return error.InvalidHeader;
-            try parseScalars(gpa, &reader, format, &toks, attr_domain, attr_count, &mesh);
+            try parseScalars(gpa, &reader, format, &toks, attr_domain, attr_count, &mesh, opts);
         } else if (std.ascii.eqlIgnoreCase(kw, "COLOR_SCALARS")) {
             if (attr_domain == .none) return error.InvalidHeader;
             _ = toks.next() orelse return error.InvalidHeader; // name
@@ -556,6 +590,7 @@ fn parsePoints(
     format: Format,
     toks: *std.mem.TokenIterator(u8, .any),
     mesh: *soa.SoaMesh,
+    opts: ParseOptions,
 ) ParseError!void {
     const n64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
     const dt_str = toks.next() orelse return error.InvalidHeader;
@@ -576,7 +611,30 @@ fn parsePoints(
     }
 
     const n: usize = @intCast(n64);
-    try mesh.reserveVertices(gpa, n);
+    if (n == 0) return;
+
+    if (format == .binary and (dt == .float or dt == .double)) {
+        const bytes_needed: usize = @intCast(n64 * 3 * elem_size);
+        const raw = reader.data[reader.pos .. reader.pos + bytes_needed];
+        const base = mesh.vertices.len;
+        try mesh.vertices.resize(gpa, base + n);
+        errdefer mesh.vertices.shrinkRetainingCapacity(base);
+
+        const slice = mesh.vertices.slice();
+        const xs = slice.items(.x)[base..];
+        const ys = slice.items(.y)[base..];
+        const zs = slice.items(.z)[base..];
+        const scalars = slice.items(.scalar)[base..];
+        @memset(scalars, 0.0);
+
+        if (!runBinaryPointsParallel(raw, dt, xs, ys, zs, opts)) {
+            return error.InvalidNumber;
+        }
+        reader.pos += bytes_needed;
+        return;
+    }
+
+    try mesh.reserveVertices(gpa, mesh.vertices.len + n);
 
     for (0..n) |_| {
         const x = try readScalarAsF32(reader, format, dt);
@@ -589,6 +647,281 @@ fn parsePoints(
     }
 }
 
+/// Decodes big-endian BINARY `float` or `double` XYZ triples into disjoint SoA slices.
+/// Returns `false` if any decoded coordinate is non-finite (NaN or Inf).
+fn decodeBinaryPointsChunk(raw: []const u8, dt: VtkDataType, xs: []f32, ys: []f32, zs: []f32) bool {
+    const n = xs.len;
+    if (dt == .float) {
+        for (0..n) |i| {
+            const off = i * 12;
+            const x: f32 = @bitCast(std.mem.readInt(u32, raw[off..][0..4], .big));
+            const y: f32 = @bitCast(std.mem.readInt(u32, raw[off + 4 ..][0..4], .big));
+            const z: f32 = @bitCast(std.mem.readInt(u32, raw[off + 8 ..][0..4], .big));
+            if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(z)) {
+                return false;
+            }
+            xs[i] = x;
+            ys[i] = y;
+            zs[i] = z;
+        }
+    } else {
+        for (0..n) |i| {
+            const off = i * 24;
+            const x: f32 = @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, raw[off..][0..8], .big))));
+            const y: f32 = @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, raw[off + 8 ..][0..8], .big))));
+            const z: f32 = @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, raw[off + 16 ..][0..8], .big))));
+            if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(z)) {
+                return false;
+            }
+            xs[i] = x;
+            ys[i] = y;
+            zs[i] = z;
+        }
+    }
+    return true;
+}
+
+const TriChunkStatus = enum {
+    ok,
+    non_triangle,
+    invalid_index,
+};
+
+/// Decodes big-endian BINARY `(3, i0, i1, i2)` triangle tuples into disjoint output slices.
+/// Stops immediately on `k != 3` (caller rolls back and falls back to the general loop)
+/// or on negative / out-of-bounds vertex index.
+fn decodeBinaryTrianglesChunk(
+    raw: []const u8,
+    v_count: u32,
+    conn_offset_base: usize,
+    offsets: []u32,
+    conn: []u32,
+) TriChunkStatus {
+    const n = offsets.len;
+    for (0..n) |i| {
+        const off = i * 16;
+        const k = std.mem.readInt(u32, raw[off..][0..4], .big);
+        if (k != 3) return .non_triangle;
+        const v0 = std.mem.readInt(u32, raw[off + 4 ..][0..4], .big);
+        const v1 = std.mem.readInt(u32, raw[off + 8 ..][0..4], .big);
+        const v2 = std.mem.readInt(u32, raw[off + 12 ..][0..4], .big);
+        if (v0 >= v_count or v1 >= v_count or v2 >= v_count) return .invalid_index;
+        const c_off = i * 3;
+        conn[c_off] = v0;
+        conn[c_off + 1] = v1;
+        conn[c_off + 2] = v2;
+        offsets[i] = @intCast(conn_offset_base + c_off + 3);
+    }
+    return .ok;
+}
+
+/// Decodes big-endian BINARY `float` or `double` scalar values into `dst`.
+/// Returns `true` iff every decoded value is finite.
+fn decodeBinaryScalarsChunk(raw: []const u8, dt: VtkDataType, dst: []f32) bool {
+    var all_fin = true;
+    if (dt == .float) {
+        for (dst, 0..) |*out, i| {
+            const v: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .big));
+            if (!std.math.isFinite(v)) all_fin = false;
+            out.* = v;
+        }
+    } else {
+        for (dst, 0..) |*out, i| {
+            const v: f32 = @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, raw[i * 8 ..][0..8], .big))));
+            if (!std.math.isFinite(v)) all_fin = false;
+            out.* = v;
+        }
+    }
+    return all_fin;
+}
+
+fn runBinaryPointsParallel(
+    raw: []const u8,
+    dt: VtkDataType,
+    xs: []f32,
+    ys: []f32,
+    zs: []f32,
+    opts: ParseOptions,
+) bool {
+    const n = xs.len;
+    const workers = parallelChunkCount(n, opts);
+    if (workers <= 1) return decodeBinaryPointsChunk(raw, dt, xs, ys, zs);
+
+    const stride: usize = if (dt == .float) 12 else 24;
+    const ChunkJob = struct {
+        raw: []const u8,
+        dt: VtkDataType,
+        xs: []f32,
+        ys: []f32,
+        zs: []f32,
+        ok: bool = true,
+        fn run(self: *@This()) void {
+            self.ok = decodeBinaryPointsChunk(self.raw, self.dt, self.xs, self.ys, self.zs);
+        }
+    };
+
+    var jobs: [max_parallel_workers]ChunkJob = undefined;
+    var threads: [max_parallel_workers]std.Thread = undefined;
+    const chunk_len = (n + workers - 1) / workers;
+    var active: usize = 0;
+    for (0..workers) |w| {
+        const start = w * chunk_len;
+        if (start >= n) break;
+        const end = @min(start + chunk_len, n);
+        jobs[active] = .{
+            .raw = raw[start * stride .. end * stride],
+            .dt = dt,
+            .xs = xs[start..end],
+            .ys = ys[start..end],
+            .zs = zs[start..end],
+        };
+        active += 1;
+    }
+
+    var spawned: usize = 0;
+    var sync_from: usize = active;
+    for (1..active) |w| {
+        threads[spawned] = std.Thread.spawn(.{}, ChunkJob.run, .{&jobs[w]}) catch {
+            sync_from = w;
+            break;
+        };
+        spawned += 1;
+    }
+    jobs[0].run();
+    for (sync_from..active) |w| jobs[w].run();
+    for (0..spawned) |t| threads[t].join();
+
+    for (0..active) |w| {
+        if (!jobs[w].ok) return false;
+    }
+    return true;
+}
+
+fn runBinaryTrianglesParallel(
+    raw: []const u8,
+    v_count: u32,
+    conn_base: usize,
+    offsets: []u32,
+    conn: []u32,
+    opts: ParseOptions,
+) TriChunkStatus {
+    const n = offsets.len;
+    const workers = parallelChunkCount(n, opts);
+    if (workers <= 1) return decodeBinaryTrianglesChunk(raw, v_count, conn_base, offsets, conn);
+
+    const ChunkJob = struct {
+        raw: []const u8,
+        v_count: u32,
+        conn_offset_base: usize,
+        offsets: []u32,
+        conn: []u32,
+        status: TriChunkStatus = .ok,
+        fn run(self: *@This()) void {
+            self.status = decodeBinaryTrianglesChunk(
+                self.raw,
+                self.v_count,
+                self.conn_offset_base,
+                self.offsets,
+                self.conn,
+            );
+        }
+    };
+
+    var jobs: [max_parallel_workers]ChunkJob = undefined;
+    var threads: [max_parallel_workers]std.Thread = undefined;
+    const chunk_len = (n + workers - 1) / workers;
+    var active: usize = 0;
+    for (0..workers) |w| {
+        const start = w * chunk_len;
+        if (start >= n) break;
+        const end = @min(start + chunk_len, n);
+        jobs[active] = .{
+            .raw = raw[start * 16 .. end * 16],
+            .v_count = v_count,
+            .conn_offset_base = conn_base + start * 3,
+            .offsets = offsets[start..end],
+            .conn = conn[start * 3 .. end * 3],
+        };
+        active += 1;
+    }
+
+    var spawned: usize = 0;
+    var sync_from: usize = active;
+    for (1..active) |w| {
+        threads[spawned] = std.Thread.spawn(.{}, ChunkJob.run, .{&jobs[w]}) catch {
+            sync_from = w;
+            break;
+        };
+        spawned += 1;
+    }
+    jobs[0].run();
+    for (sync_from..active) |w| jobs[w].run();
+    for (0..spawned) |t| threads[t].join();
+
+    // Mixed cells can misalign later chunks, so ANY `.non_triangle` takes priority.
+    var saw_invalid_index = false;
+    for (0..active) |w| {
+        switch (jobs[w].status) {
+            .non_triangle => return .non_triangle,
+            .invalid_index => saw_invalid_index = true,
+            .ok => {},
+        }
+    }
+    return if (saw_invalid_index) .invalid_index else .ok;
+}
+
+fn runBinaryScalarsParallel(raw: []const u8, dt: VtkDataType, dst: []f32, opts: ParseOptions) bool {
+    const n = dst.len;
+    const workers = parallelChunkCount(n, opts);
+    if (workers <= 1) return decodeBinaryScalarsChunk(raw, dt, dst);
+
+    const stride: usize = if (dt == .float) 4 else 8;
+    const ChunkJob = struct {
+        raw: []const u8,
+        dt: VtkDataType,
+        dst: []f32,
+        all_fin: bool = true,
+        fn run(self: *@This()) void {
+            self.all_fin = decodeBinaryScalarsChunk(self.raw, self.dt, self.dst);
+        }
+    };
+
+    var jobs: [max_parallel_workers]ChunkJob = undefined;
+    var threads: [max_parallel_workers]std.Thread = undefined;
+    const chunk_len = (n + workers - 1) / workers;
+    var active: usize = 0;
+    for (0..workers) |w| {
+        const start = w * chunk_len;
+        if (start >= n) break;
+        const end = @min(start + chunk_len, n);
+        jobs[active] = .{
+            .raw = raw[start * stride .. end * stride],
+            .dt = dt,
+            .dst = dst[start..end],
+        };
+        active += 1;
+    }
+
+    var spawned: usize = 0;
+    var sync_from: usize = active;
+    for (1..active) |w| {
+        threads[spawned] = std.Thread.spawn(.{}, ChunkJob.run, .{&jobs[w]}) catch {
+            sync_from = w;
+            break;
+        };
+        spawned += 1;
+    }
+    jobs[0].run();
+    for (sync_from..active) |w| jobs[w].run();
+    for (0..spawned) |t| threads[t].join();
+
+    var all_fin = true;
+    for (0..active) |w| {
+        if (!jobs[w].all_fin) all_fin = false;
+    }
+    return all_fin;
+}
+
 fn parsePolySection(
     gpa: std.mem.Allocator,
     reader: *Reader,
@@ -597,6 +930,7 @@ fn parsePolySection(
     kind: PolySectionKind,
     mesh: *soa.SoaMesh,
     scratch: *std.ArrayList(u32),
+    opts: ParseOptions,
 ) ParseError!void {
     const num_cells64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
     const total_ints64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
@@ -606,13 +940,58 @@ fn parsePolySection(
 
     const num_cells: usize = @intCast(num_cells64);
     const total_ints: usize = @intCast(total_ints64);
+    const cell_base = mesh.cellCount();
+    const conn_base = mesh.cell_connectivity.items.len;
     try mesh.reserveCells(
         gpa,
-        mesh.cellCount() + num_cells,
-        mesh.cell_connectivity.items.len + (total_ints - num_cells),
+        cell_base + num_cells,
+        conn_base + (total_ints - num_cells),
     );
 
     const v_count = mesh.vertexCount();
+
+    if (format == .binary and kind == .polygons and num_cells > 0 and total_ints == num_cells * 4) {
+        if (std.math.cast(u32, conn_base + num_cells * 3) == null) return error.InvalidCount;
+        const v_count_u32: u32 = @intCast(v_count);
+        const start_pos = reader.pos;
+        const bytes_needed = total_ints * 4;
+        const raw = reader.data[start_pos .. start_pos + bytes_needed];
+
+        mesh.cell_types.items.len = cell_base + num_cells;
+        mesh.cell_offsets.items.len = cell_base + num_cells;
+        mesh.cell_connectivity.items.len = conn_base + num_cells * 3;
+
+        const status = runBinaryTrianglesParallel(
+            raw,
+            v_count_u32,
+            conn_base,
+            mesh.cell_offsets.items[cell_base..],
+            mesh.cell_connectivity.items[conn_base..],
+            opts,
+        );
+        switch (status) {
+            .ok => {
+                @memset(mesh.cell_types.items[cell_base..], .triangle);
+                reader.pos = start_pos + bytes_needed;
+                return;
+            },
+            .invalid_index => {
+                mesh.cell_types.items.len = cell_base;
+                mesh.cell_offsets.items.len = cell_base;
+                mesh.cell_connectivity.items.len = conn_base;
+                return error.InvalidCellIndex;
+            },
+            .non_triangle => {
+                // Mixed polygon section whose average size happened to be 4 ints/cell;
+                // roll back lengths and fall through to the exact general loop.
+                mesh.cell_types.items.len = cell_base;
+                mesh.cell_offsets.items.len = cell_base;
+                mesh.cell_connectivity.items.len = conn_base;
+                reader.pos = start_pos;
+            },
+        }
+    }
+
     var ints_read: usize = 0;
 
     for (0..num_cells) |_| {
@@ -849,6 +1228,7 @@ fn parseScalars(
     domain: AttrDomain,
     count: usize,
     mesh: *soa.SoaMesh,
+    opts: ParseOptions,
 ) ParseError!void {
     const name = toks.next() orelse return error.InvalidHeader;
     const dt_str = toks.next() orelse return error.InvalidHeader;
@@ -868,6 +1248,36 @@ fn parseScalars(
         .ascii => {
             if (total_vals > reader.remaining()) return error.TruncatedFile;
         },
+    }
+
+    if (format == .binary and num_comp == 1 and (dt == .float or dt == .double)) {
+        if (total_vals > max_points * 9) return error.TruncatedFile;
+        const bytes_needed: usize = @intCast(total_vals * dt.byteSize());
+        const raw = reader.data[reader.pos .. reader.pos + bytes_needed];
+
+        const values = try gpa.alloc(f32, count);
+        var owns_values = true;
+        defer if (owns_values) gpa.free(values);
+
+        const all_fin = runBinaryScalarsParallel(raw, dt, values, opts);
+        reader.pos += bytes_needed;
+
+        if (domain == .point) {
+            if (!all_fin) return error.InvalidNumber;
+            @memcpy(mesh.scalarsMut(), values);
+            mesh.has_scalar = true;
+        }
+        if (toScalarDomain(domain)) |scalar_domain| {
+            if (all_fin and values.len == mesh.domainLength(scalar_domain)) {
+                if (mesh.scalar_fields.addFieldOwned(gpa, scalar_domain, name, values)) |_| {
+                    owns_values = false;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                }
+            }
+        }
+        return;
     }
 
     const values = try readValueBuffer(gpa, reader, format, dt, total_vals);
@@ -2251,4 +2661,592 @@ test "013 FR-034: peekVtkLegacyTime is unknown (null) for a FIELD after the mesh
     try std.testing.expect((try peekVtkLegacyTime(gpa, before[0 .. before.len - 6])) == null);
     // Cut in the middle of the number: not 0.2.
     try std.testing.expect((try peekVtkLegacyTime(gpa, before[0 .. before.len - 3])) == null);
+}
+
+// ---------------------------------------------------------------------------
+// 015 FR-002: Reference element-by-element BINARY POLYDATA parser & tests
+// ---------------------------------------------------------------------------
+
+fn refParsePoints(
+    gpa: std.mem.Allocator,
+    reader: *Reader,
+    format: Format,
+    toks: *std.mem.TokenIterator(u8, .any),
+    mesh: *soa.SoaMesh,
+) ParseError!void {
+    const n64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
+    const dt_str = toks.next() orelse return error.InvalidHeader;
+    if (toks.next() != null) return error.InvalidHeader;
+    const dt = VtkDataType.fromStr(dt_str) orelse return error.InvalidHeader;
+    if (n64 > max_points) return error.TruncatedFile;
+    const elem_size = dt.byteSize();
+    switch (format) {
+        .binary => if (n64 * 3 * elem_size > reader.remaining()) return error.TruncatedFile,
+        .ascii => if (n64 * 5 > reader.remaining()) return error.TruncatedFile,
+    }
+    const n: usize = @intCast(n64);
+    try mesh.reserveVertices(gpa, n);
+    for (0..n) |_| {
+        const x = try readScalarAsF32(reader, format, dt);
+        const y = try readScalarAsF32(reader, format, dt);
+        const z = try readScalarAsF32(reader, format, dt);
+        if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(z)) {
+            return error.InvalidNumber;
+        }
+        try mesh.appendVertex(gpa, .{ .x = x, .y = y, .z = z });
+    }
+}
+
+fn refParsePolySection(
+    gpa: std.mem.Allocator,
+    reader: *Reader,
+    format: Format,
+    toks: *std.mem.TokenIterator(u8, .any),
+    kind: PolySectionKind,
+    mesh: *soa.SoaMesh,
+    scratch: *std.ArrayList(u32),
+) ParseError!void {
+    const num_cells64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
+    const total_ints64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
+    if (toks.next() != null) return error.InvalidHeader;
+    try validateCellHeaderBounds(format, num_cells64, total_ints64, reader.remaining(), true);
+    const num_cells: usize = @intCast(num_cells64);
+    const total_ints: usize = @intCast(total_ints64);
+    try mesh.reserveCells(
+        gpa,
+        mesh.cellCount() + num_cells,
+        mesh.cell_connectivity.items.len + (total_ints - num_cells),
+    );
+    const v_count = mesh.vertexCount();
+    var ints_read: usize = 0;
+    for (0..num_cells) |_| {
+        const k_i64 = try readInt32TokenOrBin(reader, format);
+        if (k_i64 < 1) return error.InvalidCellIndex;
+        const k: usize = @intCast(k_i64);
+        if (k > total_ints - (ints_read + 1)) return error.TruncatedFile;
+        scratch.clearRetainingCapacity();
+        try scratch.ensureTotalCapacity(gpa, k);
+        for (0..k) |_| {
+            const idx_i64 = try readInt32TokenOrBin(reader, format);
+            if (idx_i64 < 0 or @as(u64, @intCast(idx_i64)) >= v_count) {
+                return error.InvalidCellIndex;
+            }
+            scratch.appendAssumeCapacity(@intCast(idx_i64));
+        }
+        ints_read += 1 + k;
+        const ctype: soa.CellType = switch (kind) {
+            .vertices => if (k == 1) .vertex else .poly_vertex,
+            .lines => if (k == 2) .line else .poly_line,
+            .polygons => if (k == 3) .triangle else if (k == 4) .quad else .polygon,
+            .triangle_strips => .triangle_strip,
+        };
+        mesh.appendCell(gpa, ctype, scratch.items) catch |err| switch (err) {
+            error.ConnectivityOverflow => return error.InvalidCount,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+    if (ints_read != total_ints) return error.InvalidCount;
+}
+
+fn refParseScalars(
+    gpa: std.mem.Allocator,
+    reader: *Reader,
+    format: Format,
+    toks: *std.mem.TokenIterator(u8, .any),
+    domain: AttrDomain,
+    count: usize,
+    mesh: *soa.SoaMesh,
+) ParseError!void {
+    const name = toks.next() orelse return error.InvalidHeader;
+    const dt_str = toks.next() orelse return error.InvalidHeader;
+    const dt = VtkDataType.fromStr(dt_str) orelse return error.InvalidHeader;
+    const num_comp: u64 = if (toks.next()) |comp_tok| try parseCount64(comp_tok) else 1;
+    if (toks.next() != null) return error.InvalidHeader;
+    if (num_comp == 0 or num_comp > 64) return error.InvalidCount;
+    try consumeOptionalLookupTable(reader, format);
+    const total_vals = @as(u64, count) * num_comp;
+    switch (format) {
+        .binary => if (total_vals * dt.byteSize() > reader.remaining()) return error.TruncatedFile,
+        .ascii => if (total_vals > reader.remaining()) return error.TruncatedFile,
+    }
+    const values = try readValueBuffer(gpa, reader, format, dt, total_vals);
+    defer gpa.free(values);
+    const ncomp_usize: usize = @intCast(num_comp);
+    if (domain == .point) {
+        if (!allFinite(values)) return error.InvalidNumber;
+        const scalars = mesh.scalarsMut();
+        for (0..count) |i| scalars[i] = values[i * ncomp_usize];
+        mesh.has_scalar = true;
+    }
+    if (ncomp_usize == 1) {
+        try registerScalar(gpa, mesh, domain, name, values);
+    } else {
+        const first = try gpa.alloc(f32, count);
+        defer gpa.free(first);
+        for (first, 0..) |*v, i| v.* = values[i * ncomp_usize];
+        try registerScalar(gpa, mesh, domain, name, first);
+    }
+}
+
+/// Reference element-by-element parser for BINARY `POLYDATA` equivalence tests.
+fn refParseBinaryPolydata(gpa: std.mem.Allocator, data: []const u8) ParseError!soa.SoaMesh {
+    var reader = Reader{ .data = data };
+    const line1 = reader.nextLine() orelse return error.InvalidHeader;
+    if (!std.mem.startsWith(u8, line1, "# vtk DataFile Version")) return error.InvalidHeader;
+    _ = reader.nextLine() orelse return error.InvalidHeader;
+    const fmt_line = std.mem.trim(u8, reader.nextLine() orelse return error.InvalidHeader, " \t\r");
+    if (!std.ascii.eqlIgnoreCase(fmt_line, "BINARY")) return error.UnsupportedFormat;
+    const ds_line = reader.nextNonEmptyLine() orelse return error.InvalidHeader;
+    var ds_toks = std.mem.tokenizeAny(u8, ds_line, " \t");
+    if (!std.ascii.eqlIgnoreCase(ds_toks.next() orelse return error.InvalidHeader, "DATASET")) return error.InvalidHeader;
+    if (!std.ascii.eqlIgnoreCase(ds_toks.next() orelse return error.UnsupportedDataset, "POLYDATA")) return error.UnsupportedDataset;
+
+    var mesh: soa.SoaMesh = .empty;
+    errdefer mesh.deinit(gpa);
+    var scratch: std.ArrayList(u32) = .empty;
+    defer scratch.deinit(gpa);
+    var attr_domain: AttrDomain = .none;
+    var attr_count: usize = 0;
+
+    while (reader.nextNonEmptyLine()) |line| {
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const kw = toks.next() orelse continue;
+        if (std.ascii.eqlIgnoreCase(kw, "POINTS")) {
+            try refParsePoints(gpa, &reader, .binary, &toks, &mesh);
+            attr_domain = .none;
+        } else if (std.ascii.eqlIgnoreCase(kw, "VERTICES")) {
+            try refParsePolySection(gpa, &reader, .binary, &toks, .vertices, &mesh, &scratch);
+            attr_domain = .none;
+        } else if (std.ascii.eqlIgnoreCase(kw, "LINES")) {
+            try refParsePolySection(gpa, &reader, .binary, &toks, .lines, &mesh, &scratch);
+            attr_domain = .none;
+        } else if (std.ascii.eqlIgnoreCase(kw, "POLYGONS")) {
+            try refParsePolySection(gpa, &reader, .binary, &toks, .polygons, &mesh, &scratch);
+            attr_domain = .none;
+        } else if (std.ascii.eqlIgnoreCase(kw, "TRIANGLE_STRIPS")) {
+            try refParsePolySection(gpa, &reader, .binary, &toks, .triangle_strips, &mesh, &scratch);
+            attr_domain = .none;
+        } else if (std.ascii.eqlIgnoreCase(kw, "POINT_DATA")) {
+            const count64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
+            if (toks.next() != null) return error.InvalidHeader;
+            if (count64 != mesh.vertexCount()) return error.InvalidCount;
+            attr_domain = .point;
+            attr_count = @intCast(count64);
+        } else if (std.ascii.eqlIgnoreCase(kw, "CELL_DATA")) {
+            const count64 = try parseCount64(toks.next() orelse return error.InvalidHeader);
+            if (toks.next() != null) return error.InvalidHeader;
+            if (count64 != mesh.cellCount()) return error.InvalidCount;
+            attr_domain = .cell;
+            attr_count = @intCast(count64);
+        } else if (std.ascii.eqlIgnoreCase(kw, "SCALARS")) {
+            if (attr_domain == .none) return error.InvalidHeader;
+            try refParseScalars(gpa, &reader, .binary, &toks, attr_domain, attr_count, &mesh);
+        } else {
+            return error.InvalidHeader;
+        }
+    }
+    return mesh;
+}
+
+fn expectMeshesIdentical(a: *const soa.SoaMesh, b: *const soa.SoaMesh) !void {
+    try std.testing.expectEqual(a.vertexCount(), b.vertexCount());
+    try std.testing.expectEqual(a.cellCount(), b.cellCount());
+    try std.testing.expectEqual(a.has_scalar, b.has_scalar);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.xs()), std.mem.sliceAsBytes(b.xs()));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.ys()), std.mem.sliceAsBytes(b.ys()));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.zs()), std.mem.sliceAsBytes(b.zs()));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.scalars()), std.mem.sliceAsBytes(b.scalars()));
+    try std.testing.expectEqualSlices(soa.CellType, a.cell_types.items, b.cell_types.items);
+    try std.testing.expectEqualSlices(u32, a.cell_offsets.items, b.cell_offsets.items);
+    try std.testing.expectEqualSlices(u32, a.cell_connectivity.items, b.cell_connectivity.items);
+    try std.testing.expectEqual(a.scalar_fields.fieldCount(), b.scalar_fields.fieldCount());
+    for (0..a.scalar_fields.fieldCount()) |i| {
+        const fa = a.scalar_fields.fields.items[i];
+        const fb = b.scalar_fields.fields.items[i];
+        try std.testing.expectEqual(fa.domain, fb.domain);
+        try std.testing.expectEqualStrings(fa.name, fb.name);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fa.values), std.mem.sliceAsBytes(fb.values));
+    }
+}
+
+const RefMixedMode = enum { all_tri, avg_four_mixed, general_mixed };
+
+fn buildRandomBinaryPolydata(
+    gpa: std.mem.Allocator,
+    rng: std.Random,
+    use_double_pts: bool,
+    n_pts: usize,
+    n_cells: usize,
+    mixed_mode: RefMixedMode,
+    scalar_spec: ?struct {
+        domain: AttrDomain,
+        name: []const u8,
+        use_double: bool,
+        num_comp: usize,
+        inject_non_finite: bool,
+    },
+    extra_dup_or_long_scalar: bool,
+) !std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const dt_pts = if (use_double_pts) "double" else "float";
+    const hdr = try std.fmt.allocPrint(
+        gpa,
+        "# vtk DataFile Version 3.0\nrand\nBINARY\nDATASET POLYDATA\nPOINTS {d} {s}\n",
+        .{ n_pts, dt_pts },
+    );
+    defer gpa.free(hdr);
+    try out.appendSlice(gpa, hdr);
+    for (0..n_pts * 3) |_| {
+        const v: f32 = (rng.float(f32) - 0.5) * 100.0;
+        if (use_double_pts) try appendBigF64(&out, gpa, v) else try appendBigF32(&out, gpa, v);
+    }
+
+    if (n_cells > 0) {
+        var poly_ints: std.ArrayList(i32) = .empty;
+        defer poly_ints.deinit(gpa);
+        switch (mixed_mode) {
+            .all_tri => {
+                for (0..n_cells) |_| {
+                    try poly_ints.append(gpa, 3);
+                    for (0..3) |_| try poly_ints.append(gpa, @intCast(rng.uintLessThan(usize, n_pts)));
+                }
+            },
+            .avg_four_mixed => {
+                // Pairs of (quad: 1+4=5) + (2-vertex polygon: 1+2=3) => total_ints == n_cells * 4!
+                var ci: usize = 0;
+                while (ci + 1 < n_cells) : (ci += 2) {
+                    try poly_ints.append(gpa, 4);
+                    for (0..4) |_| try poly_ints.append(gpa, @intCast(rng.uintLessThan(usize, n_pts)));
+                    try poly_ints.append(gpa, 2);
+                    for (0..2) |_| try poly_ints.append(gpa, @intCast(rng.uintLessThan(usize, n_pts)));
+                }
+                if (ci < n_cells) {
+                    try poly_ints.append(gpa, 3);
+                    for (0..3) |_| try poly_ints.append(gpa, @intCast(rng.uintLessThan(usize, n_pts)));
+                }
+            },
+            .general_mixed => {
+                for (0..n_cells) |_| {
+                    const k: usize = 3 + rng.uintLessThan(usize, 3); // 3, 4, or 5
+                    try poly_ints.append(gpa, @intCast(k));
+                    for (0..k) |_| try poly_ints.append(gpa, @intCast(rng.uintLessThan(usize, n_pts)));
+                }
+            },
+        }
+        const poly_hdr = try std.fmt.allocPrint(gpa, "\nPOLYGONS {d} {d}\n", .{ n_cells, poly_ints.items.len });
+        defer gpa.free(poly_hdr);
+        try out.appendSlice(gpa, poly_hdr);
+        for (poly_ints.items) |v| try appendBigInt32(&out, gpa, v);
+    }
+
+    if (scalar_spec) |sp| {
+        const count = if (sp.domain == .point) n_pts else n_cells;
+        const dom_kw = if (sp.domain == .point) "POINT_DATA" else "CELL_DATA";
+        const dt_sc = if (sp.use_double) "double" else "float";
+        const sc_hdr = try std.fmt.allocPrint(
+            gpa,
+            "\n{s} {d}\nSCALARS {s} {s} {d}\nLOOKUP_TABLE default\n",
+            .{ dom_kw, count, sp.name, dt_sc, sp.num_comp },
+        );
+        defer gpa.free(sc_hdr);
+        try out.appendSlice(gpa, sc_hdr);
+        const total = count * sp.num_comp;
+        const bad_idx = if (sp.inject_non_finite and total > 0) rng.uintLessThan(usize, total) else total;
+        for (0..total) |i| {
+            const v: f32 = if (i == bad_idx) std.math.nan(f32) else rng.float(f32) * 10.0 - 5.0;
+            if (sp.use_double) try appendBigF64(&out, gpa, v) else try appendBigF32(&out, gpa, v);
+        }
+        if (extra_dup_or_long_scalar) {
+            // Duplicate name + >128-byte name must both be ignored without leaking.
+            const dup_hdr = try std.fmt.allocPrint(gpa, "\nSCALARS {s} float 1\nLOOKUP_TABLE default\n", .{sp.name});
+            defer gpa.free(dup_hdr);
+            try out.appendSlice(gpa, dup_hdr);
+            for (0..count) |i| try appendBigF32(&out, gpa, @floatFromInt(i));
+            const long_name: [140]u8 = @splat('s');
+            const long_hdr = try std.fmt.allocPrint(gpa, "\nSCALARS {s} float 1\nLOOKUP_TABLE default\n", .{&long_name});
+            defer gpa.free(long_hdr);
+            try out.appendSlice(gpa, long_hdr);
+            for (0..count) |i| try appendBigF32(&out, gpa, @floatFromInt(i));
+        }
+    }
+    return out;
+}
+
+test "015 FR-002: vtk_legacy BINARY POLYDATA matches reference element-by-element parser across randomized cases" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x015_2026_1219);
+    const rng = prng.random();
+
+    const cases = [_]struct {
+        double_pts: bool,
+        n_pts: usize,
+        n_cells: usize,
+        mixed: RefMixedMode,
+        dom: AttrDomain,
+        double_sc: bool,
+        ncomp: usize,
+        dup_long: bool,
+    }{
+        .{ .double_pts = false, .n_pts = 64, .n_cells = 48, .mixed = .all_tri, .dom = .point, .double_sc = false, .ncomp = 1, .dup_long = true },
+        .{ .double_pts = true, .n_pts = 48, .n_cells = 32, .mixed = .all_tri, .dom = .point, .double_sc = true, .ncomp = 1, .dup_long = false },
+        .{ .double_pts = false, .n_pts = 32, .n_cells = 20, .mixed = .all_tri, .dom = .cell, .double_sc = false, .ncomp = 1, .dup_long = true },
+        .{ .double_pts = true, .n_pts = 32, .n_cells = 16, .mixed = .all_tri, .dom = .point, .double_sc = true, .ncomp = 3, .dup_long = false },
+        // Critical trap: total_ints == num_cells * 4 but cells are quads (5) + 2-vertex (3).
+        .{ .double_pts = false, .n_pts = 40, .n_cells = 12, .mixed = .avg_four_mixed, .dom = .point, .double_sc = false, .ncomp = 1, .dup_long = false },
+        .{ .double_pts = true, .n_pts = 40, .n_cells = 11, .mixed = .avg_four_mixed, .dom = .cell, .double_sc = true, .ncomp = 1, .dup_long = false },
+        // General mixed polygons.
+        .{ .double_pts = false, .n_pts = 50, .n_cells = 24, .mixed = .general_mixed, .dom = .point, .double_sc = false, .ncomp = 2, .dup_long = false },
+        // Zero vertices / zero cells.
+        .{ .double_pts = false, .n_pts = 0, .n_cells = 0, .mixed = .all_tri, .dom = .point, .double_sc = false, .ncomp = 1, .dup_long = false },
+        .{ .double_pts = true, .n_pts = 10, .n_cells = 0, .mixed = .all_tri, .dom = .point, .double_sc = true, .ncomp = 1, .dup_long = false },
+    };
+
+    for (cases) |tc| {
+        var buf = try buildRandomBinaryPolydata(
+            gpa,
+            rng,
+            tc.double_pts,
+            tc.n_pts,
+            tc.n_cells,
+            tc.mixed,
+            .{ .domain = tc.dom, .name = "temp", .use_double = tc.double_sc, .num_comp = tc.ncomp, .inject_non_finite = false },
+            tc.dup_long,
+        );
+        defer buf.deinit(gpa);
+
+        var ref = try refParseBinaryPolydata(gpa, buf.items);
+        defer ref.deinit(gpa);
+        var got = try parseVtkLegacy(gpa, buf.items);
+        defer got.deinit(gpa);
+        try expectMeshesIdentical(&ref, &got);
+    }
+
+    // Also run 20 additional random all-tri & mixed combinations.
+    for (0..20) |iter| {
+        const use_double = (iter & 1) != 0;
+        const n_pts = 5 + rng.uintLessThan(usize, 60);
+        const n_cells = 1 + rng.uintLessThan(usize, 40);
+        const mixed: RefMixedMode = switch (iter % 3) {
+            0 => .all_tri,
+            1 => .avg_four_mixed,
+            else => .general_mixed,
+        };
+        var buf = try buildRandomBinaryPolydata(
+            gpa,
+            rng,
+            use_double,
+            n_pts,
+            n_cells,
+            mixed,
+            .{ .domain = if (iter % 2 == 0) .point else .cell, .name = "p", .use_double = (iter % 4 >= 2), .num_comp = 1, .inject_non_finite = false },
+            false,
+        );
+        defer buf.deinit(gpa);
+
+        var ref = try refParseBinaryPolydata(gpa, buf.items);
+        defer ref.deinit(gpa);
+        var got = try parseVtkLegacy(gpa, buf.items);
+        defer got.deinit(gpa);
+        try expectMeshesIdentical(&ref, &got);
+    }
+}
+
+test "015 FR-002/FR-003: vtk_legacy NaN, OOB index, truncation, and VTK 5.x semantics match reference" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x015_E770);
+    const rng = prng.random();
+
+    // 1. POINTS containing NaN / +Inf / -Inf -> InvalidNumber in both.
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "# vtk DataFile Version 3.0\nbadpts\nBINARY\nDATASET POLYDATA\nPOINTS 4 float\n");
+        for (0..12) |i| try appendBigF32(&buf, gpa, if (i == 7) bad else 1.0);
+        try std.testing.expectError(error.InvalidNumber, refParseBinaryPolydata(gpa, buf.items));
+        try std.testing.expectError(error.InvalidNumber, parseVtkLegacy(gpa, buf.items));
+    }
+
+    // 2. POINT_DATA SCALARS containing NaN -> InvalidNumber in both.
+    {
+        var buf = try buildRandomBinaryPolydata(
+            gpa,
+            rng,
+            false,
+            16,
+            8,
+            .all_tri,
+            .{ .domain = .point, .name = "s", .use_double = false, .num_comp = 1, .inject_non_finite = true },
+            false,
+        );
+        defer buf.deinit(gpa);
+        try std.testing.expectError(error.InvalidNumber, refParseBinaryPolydata(gpa, buf.items));
+        try std.testing.expectError(error.InvalidNumber, parseVtkLegacy(gpa, buf.items));
+    }
+
+    // 3. CELL_DATA BINARY SCALARS containing NaN -> BOTH succeed and skip registration.
+    for ([_]bool{ false, true }) |use_double| {
+        var buf = try buildRandomBinaryPolydata(
+            gpa,
+            rng,
+            use_double,
+            12,
+            6,
+            .all_tri,
+            .{ .domain = .cell, .name = "cbad", .use_double = use_double, .num_comp = 1, .inject_non_finite = true },
+            false,
+        );
+        defer buf.deinit(gpa);
+        var ref = try refParseBinaryPolydata(gpa, buf.items);
+        defer ref.deinit(gpa);
+        var got = try parseVtkLegacy(gpa, buf.items);
+        defer got.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), ref.scalar_fields.fieldCount());
+        try expectMeshesIdentical(&ref, &got);
+    }
+
+    // 4. Out-of-bounds cell index (negative and >= v_count) in all-triangle POLYGONS.
+    for ([_]i32{ -1, 4 }) |bad_idx| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "# vtk DataFile Version 3.0\noob\nBINARY\nDATASET POLYDATA\nPOINTS 4 float\n");
+        for (0..12) |_| try appendBigF32(&buf, gpa, 0.0);
+        try buf.appendSlice(gpa, "\nPOLYGONS 2 8\n");
+        for ([_]i32{ 3, 0, 1, 2, 3, 0, 1, bad_idx }) |v| try appendBigInt32(&buf, gpa, v);
+        try std.testing.expectError(error.InvalidCellIndex, refParseBinaryPolydata(gpa, buf.items));
+        try std.testing.expectError(error.InvalidCellIndex, parseVtkLegacy(gpa, buf.items));
+    }
+
+    // 5. Truncated payloads inside POINTS, POLYGONS, and SCALARS.
+    {
+        var buf = try buildRandomBinaryPolydata(
+            gpa,
+            rng,
+            false,
+            10,
+            6,
+            .all_tri,
+            .{ .domain = .point, .name = "t", .use_double = false, .num_comp = 1, .inject_non_finite = false },
+            false,
+        );
+        defer buf.deinit(gpa);
+        for ([_]usize{ 1, 7, 45, buf.items.len / 2, buf.items.len - 1 }) |cut| {
+            const sub = buf.items[0..cut];
+            const ref_err: ?ParseError = if (refParseBinaryPolydata(gpa, sub)) |m_val| blk: {
+                var m = m_val;
+                m.deinit(gpa);
+                break :blk null;
+            } else |e| e;
+            const got_err: ?ParseError = if (parseVtkLegacy(gpa, sub)) |m_val| blk: {
+                var m = m_val;
+                m.deinit(gpa);
+                break :blk null;
+            } else |e| e;
+            try std.testing.expectEqual(ref_err, got_err);
+        }
+    }
+
+    // 6. VTK 5.x UNSTRUCTURED_GRID OFFSETS/CONNECTIVITY continues to parse via existing path.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "# vtk DataFile Version 5.1\nv5\nBINARY\nDATASET UNSTRUCTURED_GRID\nPOINTS 4 float\n");
+        for ([_]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 }) |v| try appendBigF32(&buf, gpa, v);
+        try buf.appendSlice(gpa, "\nCELLS 2 3\nOFFSETS vtktypeint32\n");
+        for ([_]i32{ 0, 3 }) |v| try appendBigInt32(&buf, gpa, v);
+        try buf.appendSlice(gpa, "\nCONNECTIVITY vtktypeint32\n");
+        for ([_]i32{ 0, 1, 2 }) |v| try appendBigInt32(&buf, gpa, v);
+        try buf.appendSlice(gpa, "\nCELL_TYPES 1\n");
+        try appendBigInt32(&buf, gpa, 5);
+        var m = try parseVtkLegacy(gpa, buf.items);
+        defer m.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 4), m.vertexCount());
+        try std.testing.expectEqual(@as(usize, 1), m.cellCount());
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, m.cellIndices(0));
+    }
+}
+
+test "015 FR-005: parallel ParseOptions matches single-threaded output and joins safely on errors" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x015_FA7A_11E1);
+    const rng = prng.random();
+    const par_opts: ParseOptions = .{ .max_threads = 4, .min_parallel_elements = 16 };
+
+    // 1. All-triangle float and double datasets match single-threaded output identically.
+    for ([_]bool{ false, true }) |use_double| {
+        for ([_]AttrDomain{ .point, .cell }) |dom| {
+            var buf = try buildRandomBinaryPolydata(
+                gpa,
+                rng,
+                use_double,
+                137,
+                97,
+                .all_tri,
+                .{ .domain = dom, .name = "val", .use_double = use_double, .num_comp = 1, .inject_non_finite = false },
+                false,
+            );
+            defer buf.deinit(gpa);
+
+            var seq = try parseVtkLegacyWithOptions(gpa, buf.items, .{ .max_threads = 1 });
+            defer seq.deinit(gpa);
+            var par = try parseVtkLegacyWithOptions(gpa, buf.items, par_opts);
+            defer par.deinit(gpa);
+            try expectMeshesIdentical(&seq, &par);
+        }
+    }
+
+    // 2. Average-4 mixed POLYGONS falls back cleanly under parallel mode.
+    {
+        var buf = try buildRandomBinaryPolydata(
+            gpa,
+            rng,
+            false,
+            120,
+            64,
+            .avg_four_mixed,
+            .{ .domain = .point, .name = "m", .use_double = false, .num_comp = 1, .inject_non_finite = false },
+            false,
+        );
+        defer buf.deinit(gpa);
+        var seq = try parseVtkLegacyWithOptions(gpa, buf.items, .{ .max_threads = 1 });
+        defer seq.deinit(gpa);
+        var par = try parseVtkLegacyWithOptions(gpa, buf.items, par_opts);
+        defer par.deinit(gpa);
+        try expectMeshesIdentical(&seq, &par);
+    }
+
+    // 3. Error injection in late worker chunks returns exact errors with zero leaks.
+    {
+        // NaN in POINTS (chunk 3).
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "# vtk DataFile Version 3.0\nparbad\nBINARY\nDATASET POLYDATA\nPOINTS 100 float\n");
+        for (0..300) |i| try appendBigF32(&buf, gpa, if (i == 275) std.math.nan(f32) else 1.0);
+        try std.testing.expectError(error.InvalidNumber, parseVtkLegacyWithOptions(gpa, buf.items, par_opts));
+    }
+    {
+        // NaN in POINT_DATA SCALARS (chunk 2).
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "# vtk DataFile Version 3.0\nparsc\nBINARY\nDATASET POLYDATA\nPOINTS 100 float\n");
+        for (0..300) |_| try appendBigF32(&buf, gpa, 0.5);
+        try buf.appendSlice(gpa, "\nPOINT_DATA 100\nSCALARS s float 1\nLOOKUP_TABLE default\n");
+        for (0..100) |i| try appendBigF32(&buf, gpa, if (i == 63) std.math.inf(f32) else 2.0);
+        try std.testing.expectError(error.InvalidNumber, parseVtkLegacyWithOptions(gpa, buf.items, par_opts));
+    }
+    {
+        // Out-of-bounds index in POLYGONS (chunk 3).
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "# vtk DataFile Version 3.0\nparoob\nBINARY\nDATASET POLYDATA\nPOINTS 100 float\n");
+        for (0..300) |_| try appendBigF32(&buf, gpa, 0.0);
+        try buf.appendSlice(gpa, "\nPOLYGONS 80 320\n");
+        for (0..80) |ci| {
+            try appendBigInt32(&buf, gpa, 3);
+            try appendBigInt32(&buf, gpa, 0);
+            try appendBigInt32(&buf, gpa, 1);
+            try appendBigInt32(&buf, gpa, if (ci == 75) 100 else 2);
+        }
+        try std.testing.expectError(error.InvalidCellIndex, parseVtkLegacyWithOptions(gpa, buf.items, par_opts));
+    }
 }

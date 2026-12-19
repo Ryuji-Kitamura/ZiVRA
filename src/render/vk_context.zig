@@ -233,6 +233,8 @@ const GpuBuffer = struct {
     buffer: c.VkBuffer = null,
     memory: c.VkDeviceMemory = null,
     size: c.VkDeviceSize = 0,
+    capacity: c.VkDeviceSize = 0,
+    usage: c.VkBufferUsageFlags = 0,
 
     fn destroy(self: *GpuBuffer, device: c.VkDevice) void {
         if (self.buffer != null) {
@@ -244,7 +246,23 @@ const GpuBuffer = struct {
             self.memory = null;
         }
         self.size = 0;
+        self.capacity = 0;
+        self.usage = 0;
     }
+};
+
+/// Precomputed mesh payload for fence-safe, `vkDeviceWaitIdle`-free GPU uploads
+/// from the Studio worker (`015` FR-011, FR-012).
+pub const PreparedMeshUpload = struct {
+    mesh: *const soa.SoaMesh,
+    normals: []const [3]f32,
+    tri_indices: []const u32,
+    topology_id: u64,
+    explicit_line_indices: []const u32,
+    scalars: []const f32,
+    bbox: soa.BoundingBox,
+    scalar_range: soa.ScalarRange,
+    has_scalar: bool,
 };
 
 /// GPU-side buffers and draw state of one mesh layer (data-model.md `GpuMeshSlot`).
@@ -266,6 +284,8 @@ pub const GpuMeshSlot = struct {
     vertex_count: u32 = 0,
     /// Triangle index count (`extractRenderTriangles`).
     index_count: u32 = 0,
+    /// `SharedIndexBuffer.topology_id` currently resident in `index_buf` (`0` = unknown).
+    uploaded_topology_id: u64 = 0,
     line_index_count: u32 = 0,
     edge_index_count: u32 = 0,
     mesh_bbox: soa.BoundingBox = .empty,
@@ -299,6 +319,7 @@ pub const GpuMeshSlot = struct {
         self.edge_index_buf.destroy(device);
         self.vertex_count = 0;
         self.index_count = 0;
+        self.uploaded_topology_id = 0;
         self.line_index_count = 0;
         self.edge_index_count = 0;
     }
@@ -445,6 +466,10 @@ pub const VkContext = struct {
     /// One GPU mesh slot per layer, in draw order. Slot 0 is the mesh of the
     /// single-mesh API (`uploadSoaMesh`). Allocated with `gpa`.
     layer_slots: std.ArrayList(GpuMeshSlot) = .empty,
+    /// Buffers replaced without `vkDeviceWaitIdle`, awaiting `in_flight_fence` completion (`015` FR-012).
+    retired_buffers: std.ArrayList(GpuBuffer) = .empty,
+    /// Reclaimed host-visible buffers ready for reuse without kernel page faults (`015` FR-012).
+    free_buffers: std.ArrayList(GpuBuffer) = .empty,
 
     /// Current display settings. Change through `setDisplayConfig` so a
     /// switch to wireframe can report that edges must be uploaded.
@@ -898,6 +923,8 @@ pub const VkContext = struct {
             _ = c.vkDeviceWaitIdle(self.device);
 
             for (self.layer_slots.items) |*slot| slot.destroyBuffers(self.device);
+            for (self.retired_buffers.items) |*b| b.destroy(self.device);
+            for (self.free_buffers.items) |*b| b.destroy(self.device);
             self.ui_vertex_buf.destroy(self.device);
             self.guide_line_buf.destroy(self.device);
             self.atlas_staging_buf.destroy(self.device);
@@ -977,9 +1004,13 @@ pub const VkContext = struct {
             c.vkDestroyDevice(self.device, null);
             self.device = null;
         }
-        // Slot buffers were destroyed above; this frees only the slot array.
+        // Slot buffers were destroyed above; this frees only the slot and pool arrays.
         self.layer_slots.deinit(self.gpa);
         self.layer_slots = .empty;
+        self.retired_buffers.deinit(self.gpa);
+        self.retired_buffers = .empty;
+        self.free_buffers.deinit(self.gpa);
+        self.free_buffers = .empty;
 
         if (self.debug_messenger != null and self.instance != null) {
             const destroy_dbg: c.PFN_vkDestroyDebugUtilsMessengerEXT = @ptrCast(
@@ -1118,13 +1149,13 @@ pub const VkContext = struct {
         slot.scalars_buf = try self.createAndUploadSlice(f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mesh.scalars());
         errdefer slot.scalars_buf.destroy(self.device);
 
-        const normals = try mesh.computeVertexNormals(gpa);
+        const indices = try mesh.extractRenderTriangles(gpa);
+        defer gpa.free(indices);
+
+        const normals = try mesh.computeVertexNormalsWithTriangles(gpa, indices);
         defer gpa.free(normals);
         slot.normals_buf = try self.createAndUploadSlice([3]f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, normals);
         errdefer slot.normals_buf.destroy(self.device);
-
-        const indices = try mesh.extractRenderTriangles(gpa);
-        defer gpa.free(indices);
 
         if (indices.len > 0) {
             slot.index_buf = try self.createAndUploadSlice(u32, c.VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices);
@@ -1156,6 +1187,142 @@ pub const VkContext = struct {
         slot.mesh_color_from_scalar = mesh.has_scalar or slot.scalar_range.max > slot.scalar_range.min;
     }
 
+    const max_free_buffers: usize = 32;
+
+    /// Moves all retired buffers into `free_buffers` (destroying excess past
+    /// `max_free_buffers`). Caller must ensure the GPU is no longer reading them
+    /// (e.g. immediately after `in_flight_fence` or `vkDeviceWaitIdle`).
+    pub fn reclaimRetiredBuffers(self: *VkContext) void {
+        if (self.retired_buffers.items.len == 0) return;
+        for (self.retired_buffers.items) |*b| {
+            if (self.free_buffers.items.len < max_free_buffers) {
+                self.free_buffers.append(self.gpa, b.*) catch {
+                    b.destroy(self.device);
+                };
+            } else {
+                b.destroy(self.device);
+            }
+        }
+        self.retired_buffers.clearRetainingCapacity();
+    }
+
+    fn retireBuffer(self: *VkContext, buf: *GpuBuffer) void {
+        if (buf.buffer == null) {
+            buf.* = .{};
+            return;
+        }
+        self.retired_buffers.append(self.gpa, buf.*) catch {
+            buf.destroy(self.device);
+        };
+        buf.* = .{};
+    }
+
+    fn acquireOrCreateAndUploadSlice(
+        self: *VkContext,
+        comptime T: type,
+        usage: c.VkBufferUsageFlags,
+        slice: []const T,
+    ) !GpuBuffer {
+        const byte_len: c.VkDeviceSize = @intCast(slice.len * @sizeOf(T));
+        const max_cap: c.VkDeviceSize = byte_len * 2 + 4096;
+        for (self.free_buffers.items, 0..) |b, i| {
+            if (b.usage == usage and b.capacity >= byte_len and b.capacity <= max_cap) {
+                var reused = self.free_buffers.swapRemove(i);
+                errdefer reused.destroy(self.device);
+                var mapped: ?*anyopaque = null;
+                try vkCheck(c.vkMapMemory(self.device, reused.memory, 0, byte_len, 0, &mapped));
+                defer c.vkUnmapMemory(self.device, reused.memory);
+                const dst: [*]u8 = @ptrCast(mapped.?);
+                const src = std.mem.sliceAsBytes(slice);
+                @memcpy(dst[0..src.len], src);
+                reused.size = byte_len;
+                return reused;
+            }
+        }
+        return self.createAndUploadSlice(T, usage, slice);
+    }
+
+    /// Uploads a precomputed Studio mesh payload into `layer_slots[slot_index]`
+    /// WITHOUT calling `vkDeviceWaitIdle` (`015` FR-011, FR-012).
+    /// Replaced buffers enter `retired_buffers` and are reclaimed after the
+    /// swapchain `in_flight_fence` signals. Matching `topology_id` skips
+    /// triangle index buffer re-upload completely.
+    pub fn uploadPreparedMeshToSlot(
+        self: *VkContext,
+        gpa: std.mem.Allocator,
+        slot_index: usize,
+        prep: PreparedMeshUpload,
+    ) !void {
+        if (slot_index >= self.layer_slots.items.len) return error.InvalidSlotIndex;
+
+        const wireframe = self.slotRepresentation(slot_index) == .wireframe;
+        const slot = &self.layer_slots.items[slot_index];
+
+        self.retireBuffer(&slot.xs_buf);
+        self.retireBuffer(&slot.ys_buf);
+        self.retireBuffer(&slot.zs_buf);
+        self.retireBuffer(&slot.scalars_buf);
+        self.retireBuffer(&slot.normals_buf);
+        self.retireBuffer(&slot.line_index_buf);
+        self.retireBuffer(&slot.edge_index_buf);
+        slot.line_index_count = 0;
+        slot.edge_index_count = 0;
+        slot.vertex_count = 0;
+        slot.mesh_color_from_scalar = false;
+        slot.guide_bbox = null;
+
+        const v_count = prep.mesh.vertexCount();
+        if (v_count == 0) {
+            self.retireBuffer(&slot.index_buf);
+            slot.index_count = 0;
+            slot.uploaded_topology_id = 0;
+            slot.mesh_bbox = .empty;
+            slot.scalar_range = GpuMeshSlot.default_scalar_range;
+            return;
+        }
+
+        const want_tri_len: u32 = @intCast(prep.tri_indices.len);
+        const reuse_index = prep.topology_id != 0 and
+            slot.uploaded_topology_id == prep.topology_id and
+            slot.index_buf.buffer != null and
+            slot.index_count == want_tri_len;
+        if (!reuse_index) {
+            self.retireBuffer(&slot.index_buf);
+            slot.index_count = 0;
+            slot.uploaded_topology_id = 0;
+            if (prep.tri_indices.len > 0) {
+                slot.index_buf = try self.acquireOrCreateAndUploadSlice(u32, c.VK_BUFFER_USAGE_INDEX_BUFFER_BIT, prep.tri_indices);
+                slot.index_count = want_tri_len;
+                slot.uploaded_topology_id = prep.topology_id;
+            }
+        }
+
+        slot.xs_buf = try self.acquireOrCreateAndUploadSlice(f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, prep.mesh.xs());
+        slot.ys_buf = try self.acquireOrCreateAndUploadSlice(f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, prep.mesh.ys());
+        slot.zs_buf = try self.acquireOrCreateAndUploadSlice(f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, prep.mesh.zs());
+        slot.scalars_buf = try self.acquireOrCreateAndUploadSlice(f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, prep.scalars);
+        slot.normals_buf = try self.acquireOrCreateAndUploadSlice([3]f32, c.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, prep.normals);
+
+        if (prep.explicit_line_indices.len > 0) {
+            slot.line_index_buf = try self.acquireOrCreateAndUploadSlice(u32, c.VK_BUFFER_USAGE_INDEX_BUFFER_BIT, prep.explicit_line_indices);
+            slot.line_index_count = @intCast(prep.explicit_line_indices.len);
+        }
+
+        if (wireframe and prep.tri_indices.len > 0) {
+            const edge_indices = try prep.mesh.extractRenderLines(gpa, .all_edges);
+            defer gpa.free(edge_indices);
+            if (edge_indices.len > 0) {
+                slot.edge_index_buf = try self.acquireOrCreateAndUploadSlice(u32, c.VK_BUFFER_USAGE_INDEX_BUFFER_BIT, edge_indices);
+                slot.edge_index_count = @intCast(edge_indices.len);
+            }
+        }
+
+        slot.vertex_count = @intCast(v_count);
+        slot.mesh_bbox = prep.bbox;
+        slot.scalar_range = prep.scalar_range;
+        slot.mesh_color_from_scalar = prep.has_scalar or prep.scalar_range.max > prep.scalar_range.min;
+    }
+
     /// Number of GPU mesh slots (`layer_slots.items.len`).
     pub fn slotCount(self: *const VkContext) usize {
         return self.layer_slots.items.len;
@@ -1173,6 +1340,7 @@ pub const VkContext = struct {
     pub fn removeSlot(self: *VkContext, slot_index: usize) !void {
         if (slot_index >= self.layer_slots.items.len) return error.InvalidSlotIndex;
         try vkCheck(c.vkDeviceWaitIdle(self.device));
+        self.reclaimRetiredBuffers();
         var removed = self.layer_slots.orderedRemove(slot_index);
         removed.destroyBuffers(self.device);
     }
@@ -2166,7 +2334,7 @@ pub const VkContext = struct {
         usage: c.VkBufferUsageFlags,
         mem_props: c.VkMemoryPropertyFlags,
     ) !GpuBuffer {
-        var out: GpuBuffer = .{ .size = size };
+        var out: GpuBuffer = .{ .size = size, .capacity = size, .usage = usage };
         errdefer out.destroy(self.device);
 
         const buf_ci = c.VkBufferCreateInfo{
@@ -2537,8 +2705,9 @@ pub const SwapchainState = struct {
         }
     }
 
-    pub fn drawFrame(self: *SwapchainState, vk: *const VkContext, params: RenderParams) !void {
+    pub fn drawFrame(self: *SwapchainState, vk: *VkContext, params: RenderParams) !void {
         try vkCheck(c.vkWaitForFences(vk.device, 1, &self.in_flight_fence, c.VK_TRUE, std.math.maxInt(u64)));
+        vk.reclaimRetiredBuffers();
 
         var img_idx: u32 = 0;
         const acq_res = c.vkAcquireNextImageKHR(
@@ -3579,6 +3748,59 @@ test "pin (refactor step 6): VkContext slots: removeSlot, setSlotRepresentation,
     try ctx.removeSlot(1);
     try ctx.removeSlot(0);
     try std.testing.expect(ctx.primarySlot() == null);
+    try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
+}
+
+test "015 FR-011/FR-012: uploadPreparedMeshToSlot skips index reupload on matching topology_id and reuses retired buffers" {
+    const gpa = std.testing.allocator;
+    var ctx = VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = 64, .height = 64 }) catch return;
+    defer ctx.deinit();
+
+    var mesh = try testT039CubeMesh(gpa);
+    defer mesh.deinit(gpa);
+    const tris = try mesh.extractRenderTriangles(gpa);
+    defer gpa.free(tris);
+    const normals = try mesh.computeVertexNormalsWithTriangles(gpa, tris);
+    defer gpa.free(normals);
+    const lines = try mesh.extractRenderLines(gpa, .explicit_lines_only);
+    defer gpa.free(lines);
+
+    try ctx.ensureSlotCount(1);
+    const prep = PreparedMeshUpload{
+        .mesh = &mesh,
+        .normals = normals,
+        .tri_indices = tris,
+        .topology_id = 42,
+        .explicit_line_indices = lines,
+        .scalars = mesh.scalars(),
+        .bbox = mesh.computeBoundingBox(),
+        .scalar_range = mesh.computeScalarRange(),
+        .has_scalar = mesh.has_scalar,
+    };
+
+    try ctx.uploadPreparedMeshToSlot(gpa, 0, prep);
+    const idx_buf_handle_1 = ctx.layer_slots.items[0].index_buf.buffer;
+    const xs_buf_handle_1 = ctx.layer_slots.items[0].xs_buf.buffer;
+    try std.testing.expect(idx_buf_handle_1 != null);
+    try std.testing.expectEqual(@as(u64, 42), ctx.layer_slots.items[0].uploaded_topology_id);
+    try std.testing.expectEqual(@as(usize, 0), ctx.retired_buffers.items.len);
+
+    // Second upload with SAME topology_id keeps exact index buffer handle and retires 5 vertex buffers.
+    try ctx.uploadPreparedMeshToSlot(gpa, 0, prep);
+    try std.testing.expectEqual(idx_buf_handle_1, ctx.layer_slots.items[0].index_buf.buffer);
+    try std.testing.expectEqual(@as(usize, 5), ctx.retired_buffers.items.len);
+
+    // Reclaim after simulated fence completion -> free_buffers gets those 5 buffers.
+    ctx.reclaimRetiredBuffers();
+    try std.testing.expectEqual(@as(usize, 0), ctx.retired_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 5), ctx.free_buffers.items.len);
+
+    // Third upload with a DIFFERENT topology_id reuses the free vertex buffers.
+    var prep2 = prep;
+    prep2.topology_id = 43;
+    try ctx.uploadPreparedMeshToSlot(gpa, 0, prep2);
+    try std.testing.expectEqual(@as(u64, 43), ctx.layer_slots.items[0].uploaded_topology_id);
+    try std.testing.expect(ctx.layer_slots.items[0].xs_buf.buffer == xs_buf_handle_1 or ctx.free_buffers.items.len == 0);
     try std.testing.expectEqual(@as(u32, 0), ctx.validationErrorCount());
 }
 
