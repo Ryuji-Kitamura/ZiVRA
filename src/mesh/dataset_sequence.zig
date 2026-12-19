@@ -539,15 +539,17 @@ pub const DatasetSequence = struct {
                     }
                 },
                 .vtu_xml => {
-                    if (vtu_xml.parseVtkXml(gpa, bytes.data)) |parsed| {
-                        var result = parsed;
-                        entry.field_time = result.time_value;
-                        entry.field_time_float32 = result.time_float32;
-                        if (field_name == null and result.time_value != null) field_name = xml_field_time_name;
-                        result.deinit(gpa);
-                    } else |err| switch (err) {
+                    const fast_time = (vtu_xml.peekVtkXmlTime(gpa, bytes.data) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => {},
+                        else => null,
+                    }) orelse (vtu_xml.scanVtkXmlTime(gpa, bytes.data) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    });
+                    if (fast_time) |ht| {
+                        entry.field_time = ht.value;
+                        entry.field_time_float32 = ht.float32;
+                        if (field_name == null) field_name = xml_field_time_name;
                     }
                 },
                 .csv => {
@@ -870,7 +872,7 @@ fn parseByFormatWithOptions(
         .vtk_legacy => try vtk_legacy.parseVtkLegacyWithOptions(gpa, data, parse_opts),
         .vtu_xml => blk: {
             // Every VTK XML kind (`.vtu`, `.vtp`, `.vti`, `.vts`, `.vtr`); the mesh is moved out.
-            const result = try vtu_xml.parseVtkXml(gpa, data);
+            const result = try vtu_xml.parseVtkXmlWithOptions(gpa, data, .{ .max_threads = parse_opts.max_threads });
             break :blk result.mesh;
         },
         .csv => try csv_parser.parseCsv(gpa, data),
