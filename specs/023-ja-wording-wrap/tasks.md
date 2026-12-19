@@ -68,7 +68,7 @@ T014〜T030 は、1 回目（T001〜T013）のあとに足した。T003 の `Bre
 ## Phase 11: Polish
 
 - [X] T029 README の「同梱しているもの」に BudouX（版・入手先・`assets/budoux/ja.json` の sha256・計算を Zig に書き直したこと・ライセンス文の場所）を足す。`specs/current/spec.md` の末尾に、2 回目で変わったこと（文節の切れ目で折り返すこと、印、CLI と MCP の出力は変わらないこと）の節を足す（1 回目の節は書き換えない）。空のキャッシュで `zig build test --summary all`、5 つのクロスビルド、`tools/quint-check.sh`（PR #10 がマージ済みなら）を流し、結果と `sha256sum assets/budoux/ja.json` を「記録」に書く。根拠: FR-014・FR-011・SC-003・SC-005、quickstart の 1〜9
-- [ ] T030 GUI の目で見る確かめ（quickstart の 10）を利用者に頼む。根拠: quickstart
+- [X] T030 GUI の目で見る確かめ（quickstart の 10）を利用者に頼む。根拠: quickstart
 
 ## Dependencies
 
@@ -120,3 +120,4 @@ T014〜T030 は、1 回目（T001〜T013）のあとに足した。T003 の `Bre
   - 5 つのクロスビルド（x86_64-linux・aarch64-linux・x86_64-windows・aarch64-macos・x86_64-macos）: すべて終了コード 0。
   - `sha256sum assets/budoux/ja.json`: `bbfb3a6e3bcfd4e808ce6cbd65518cfa4730d398de40692e0f7057d4d01b4dc3`（T014 の記録と同じ）。
   - Quint: モデルは変えていない（`git diff 4e57755 -- 'specs/*.qnt'` は空）。PR #10 はまだ OPEN で `tools/quint-check.sh` が master に無いので、流していない。
+- T030（2026-12-20）: 実機の GUI の代わりに、ソフトウェアの Vulkan で描いた 12 枚の画像で、利用者が確かめた（一時的な試験で書き出し、試験はコミットしていない）。画像は、ようこその画面と左の欄（1280×720・960×600・800×600）、書き出しの画面の警告 2 つ、SVG の警告の完了画面、書き込みの失敗の画面、長いパスのバナー、ヘルプの吹き出し 30 個。利用者の判断は「今はこれでよい」。箇条書きにしたほうが分かりやすい所や、改行を入れたほうが収まりのよい所はあるが、文言の本文を変えることになるので、023 では扱わない。決まりどおりだが目立つ所として、800×600 のようこその見出しで「ZIP を」だけの行ができること、「インスペクタ・解析」の吹き出しで「カラー・／不透明度と」で行が変わることを伝えた。
