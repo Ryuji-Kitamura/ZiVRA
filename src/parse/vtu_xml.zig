@@ -649,6 +649,8 @@ const VtuDocument = struct {
     appended_data: ?[]const u8 = null,
     /// True when `appended_data` holds raw bytes (`encoding="raw"`) instead of Base64 text.
     appended_raw: bool = false,
+    /// Maximum worker threads for parallel compressed block decompression (`016`).
+    max_threads: u32 = 1,
     /// `WholeExtent` of `ImageData` / `StructuredGrid` / `RectilinearGrid`.
     whole_extent: ?[6]i64 = null,
     /// Point counts per axis of the first piece's `Extent` (structured kinds only).
@@ -1274,6 +1276,64 @@ fn isBase64Char(c: u8) bool {
         c == '+' or c == '/' or c == '=';
 }
 
+/// Options controlling parallel block decompression in `parseVtkXmlWithOptions`.
+pub const XmlParseOptions = struct {
+    /// 0 = auto (`min(cpu_count, 8)`), 1 = single-threaded. Clamped to 64.
+    max_threads: u32 = 0,
+
+    pub fn effectiveThreads(self: XmlParseOptions) u32 {
+        if (self.max_threads > 0) return @min(self.max_threads, 64);
+        const cpus = std.Thread.getCpuCount() catch 1;
+        return @intCast(@min(@max(cpus, 1), 8));
+    }
+};
+
+const PayloadSlice = struct {
+    bytes: []const u8,
+    owned: ?[]u8 = null,
+
+    fn release(self: PayloadSlice, gpa: std.mem.Allocator) void {
+        if (self.owned) |b| gpa.free(b);
+    }
+};
+
+const min_parallel_xml_blocks: usize = 4;
+const min_parallel_xml_bytes: usize = 256 * 1024;
+
+fn decodeBinaryPayloadSlice(
+    gpa: std.mem.Allocator,
+    desc: DataArrayDesc,
+    doc: *const VtuDocument,
+) ParseError!PayloadSlice {
+    const b64_src: []const u8 = switch (desc.format) {
+        .binary => desc.inline_content,
+        .appended => blk: {
+            const app = doc.appended_data orelse return error.InvalidXml;
+            const off = desc.offset orelse return error.InvalidXml;
+            if (off >= app.len) return error.TruncatedData;
+            break :blk app[off..];
+        },
+        .ascii => unreachable,
+    };
+
+    // Zero-copy borrow for uncompressed `<AppendedData encoding="raw">`.
+    if (desc.format == .appended and doc.appended_raw and doc.compressor == .none) {
+        var cursor = Base64Cursor{ .src = b64_src, .raw = true };
+        const payload_len_u64 = try cursor.readHeaderWord(doc.header_type, doc.endian);
+        if (payload_len_u64 > max_decompressed_bytes) return error.DecompressedTooLarge;
+        const payload_len: usize = std.math.cast(usize, payload_len_u64) orelse
+            return error.DecompressedTooLarge;
+        if (payload_len > cursor.src.len - cursor.pos) return error.TruncatedData;
+        return .{
+            .bytes = cursor.src[cursor.pos .. cursor.pos + payload_len],
+            .owned = null,
+        };
+    }
+
+    const owned = try decodeBinaryPayload(gpa, desc, doc);
+    return .{ .bytes = owned, .owned = owned };
+}
+
 fn decodeBinaryPayload(
     gpa: std.mem.Allocator,
     desc: DataArrayDesc,
@@ -1296,7 +1356,7 @@ fn decodeBinaryPayload(
     };
     const result = switch (doc.compressor) {
         .none => try decodeUncompressedBlocks(gpa, &cursor, doc.header_type, doc.endian),
-        .zlib, .lz4 => try decodeCompressedBlocks(gpa, &cursor, doc.compressor, doc.header_type, doc.endian),
+        .zlib, .lz4 => try decodeCompressedBlocks(gpa, &cursor, doc.compressor, doc.header_type, doc.endian, doc.max_threads),
     };
     errdefer gpa.free(result);
 
@@ -1326,12 +1386,70 @@ fn decodeUncompressedBlocks(
     return out;
 }
 
+const DecompRangeCtx = struct {
+    compressor: Compressor,
+    src_base: []const u8,
+    src_offsets: []const usize,
+    comp_sizes: []const usize,
+    out: []u8,
+    num_blocks: usize,
+    block_size: usize,
+    last_block_size: usize,
+    start_block: usize,
+    end_block: usize,
+    window_buf: []u8,
+    err: ?ParseError = null,
+
+    fn run(self: *DecompRangeCtx) void {
+        self.runInner() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runInner(self: *DecompRangeCtx) ParseError!void {
+        var i = self.start_block;
+        while (i < self.end_block) : (i += 1) {
+            const expected_block_len = if (i + 1 < self.num_blocks) self.block_size else self.last_block_size;
+            const cs = self.comp_sizes[i];
+            if (expected_block_len == 0) {
+                if (cs != 0) return error.DecompressionFailed;
+                continue;
+            }
+            if (cs == 0) return error.DecompressionFailed;
+
+            const comp_slice = self.src_base[self.src_offsets[i]..][0..cs];
+            const out_offset = i * self.block_size;
+            const dst_slice = self.out[out_offset..][0..expected_block_len];
+
+            switch (self.compressor) {
+                .zlib => {
+                    var in_reader: std.Io.Reader = .fixed(comp_slice);
+                    var decomp: flate.Decompress = .init(&in_reader, .zlib, self.window_buf);
+                    const n = decomp.reader.readSliceShort(dst_slice) catch
+                        return error.DecompressionFailed;
+                    if (n != dst_slice.len) return error.DecompressionFailed;
+                    var extra: [1]u8 = undefined;
+                    const extra_n = decomp.reader.readSliceShort(&extra) catch
+                        return error.DecompressionFailed;
+                    if (extra_n != 0) return error.DecompressedTooLarge;
+                },
+                .lz4 => {
+                    const n = try decompressLz4Block(comp_slice, dst_slice);
+                    if (n != dst_slice.len) return error.DecompressionFailed;
+                },
+                .none => unreachable,
+            }
+        }
+    }
+};
+
 fn decodeCompressedBlocks(
     gpa: std.mem.Allocator,
     cursor: *Base64Cursor,
     compressor: Compressor,
     header_type: HeaderType,
     endian: std.builtin.Endian,
+    max_threads: u32,
 ) ParseError![]u8 {
     const num_blocks_u64 = try cursor.readHeaderWord(header_type, endian);
     const block_size_u64 = try cursor.readHeaderWord(header_type, endian);
@@ -1370,12 +1488,14 @@ fn decodeCompressedBlocks(
     defer gpa.free(comp_sizes);
 
     var max_comp_size: usize = 0;
+    var total_comp_bytes: usize = 0;
     for (0..num_blocks) |i| {
         const cs_u64 = try cursor.readHeaderWord(header_type, endian);
         const cs = std.math.cast(usize, cs_u64) orelse return error.TruncatedData;
         if (cs > cursor.remainingUpperBound()) return error.TruncatedData;
         comp_sizes[i] = cs;
         if (cs > max_comp_size) max_comp_size = cs;
+        total_comp_bytes = std.math.add(usize, total_comp_bytes, cs) catch return error.TruncatedData;
     }
 
     if (total_len == 0) {
@@ -1385,6 +1505,79 @@ fn decodeCompressedBlocks(
 
     const out = try gpa.alloc(u8, total_len);
     errdefer gpa.free(out);
+
+    const can_parallel = max_threads > 1 and
+        num_blocks >= min_parallel_xml_blocks and
+        total_len >= min_parallel_xml_bytes;
+
+    // Parallel path for `<AppendedData encoding="raw">`: zero-copy input slices.
+    if (can_parallel and cursor.raw) {
+        if (total_comp_bytes > cursor.src.len - cursor.pos) return error.TruncatedData;
+        const src_offsets = try gpa.alloc(usize, num_blocks);
+        defer gpa.free(src_offsets);
+        var src_off: usize = cursor.pos;
+        for (0..num_blocks) |i| {
+            src_offsets[i] = src_off;
+            src_off += comp_sizes[i];
+        }
+        cursor.pos = src_off;
+
+        const worker_count = @min(@as(usize, max_threads), num_blocks);
+        const ctxs = try gpa.alloc(DecompRangeCtx, worker_count);
+        defer gpa.free(ctxs);
+        const threads = try gpa.alloc(?std.Thread, worker_count - 1);
+        defer gpa.free(threads);
+        @memset(threads, null);
+
+        var windows: [][]u8 = &.{};
+        if (compressor == .zlib) {
+            windows = try gpa.alloc([]u8, worker_count);
+            for (windows) |*w| w.* = &.{};
+        }
+        defer if (compressor == .zlib) {
+            for (windows) |w| {
+                if (w.len > 0) gpa.free(w);
+            }
+            gpa.free(windows);
+        };
+        if (compressor == .zlib) {
+            for (windows) |*w| {
+                w.* = try gpa.alloc(u8, flate.max_window_len);
+            }
+        }
+
+        const chunk = (num_blocks + worker_count - 1) / worker_count;
+        for (0..worker_count) |wi| {
+            const start = @min(wi * chunk, num_blocks);
+            const end = @min(start + chunk, num_blocks);
+            ctxs[wi] = .{
+                .compressor = compressor,
+                .src_base = cursor.src,
+                .src_offsets = src_offsets,
+                .comp_sizes = comp_sizes,
+                .out = out,
+                .num_blocks = num_blocks,
+                .block_size = block_size,
+                .last_block_size = last_block_size,
+                .start_block = start,
+                .end_block = end,
+                .window_buf = if (compressor == .zlib) windows[wi] else &.{},
+            };
+        }
+
+        for (0..worker_count - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, DecompRangeCtx.run, .{&ctxs[ti + 1]}) catch null;
+            if (threads[ti] == null) ctxs[ti + 1].run();
+        }
+        ctxs[0].run();
+        for (threads) |maybe_t| {
+            if (maybe_t) |t| t.join();
+        }
+        for (ctxs) |c| {
+            if (c.err) |e| return e;
+        }
+        return out;
+    }
 
     const comp_buf = try gpa.alloc(u8, max_comp_size);
     defer gpa.free(comp_buf);
@@ -1567,8 +1760,9 @@ fn decodePoints(
         return;
     }
 
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len != expected_bytes) return error.InvalidDataLength;
 
     try mesh.reserveVertices(gpa, doc.num_points);
@@ -1611,8 +1805,9 @@ fn decodeOffsets(
         return;
     }
 
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len != expected_bytes) return error.InvalidDataLength;
 
     try mesh.cell_offsets.ensureTotalCapacity(gpa, doc.num_cells);
@@ -1654,8 +1849,9 @@ fn decodeTypes(
         return;
     }
 
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len != expected_bytes) return error.InvalidDataLength;
 
     try mesh.cell_types.ensureTotalCapacity(gpa, doc.num_cells);
@@ -1686,8 +1882,9 @@ fn decodeConnectivity(
         return;
     }
 
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len % elem_size != 0) return error.InvalidDataLength;
 
     const count = raw.len / elem_size;
@@ -1729,8 +1926,9 @@ fn decodeScalar(
         return;
     }
 
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len != expected_bytes) return error.InvalidDataLength;
 
     if (doc.num_points > 0) {
@@ -1790,8 +1988,9 @@ fn decodeFloatArray(
     }
 
     const elem_size = desc.data_type.byteSize();
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len % elem_size != 0) return error.InvalidDataLength;
     const count = raw.len / elem_size;
     if (expected_count) |n| {
@@ -1834,8 +2033,9 @@ fn decodeIntArray(
     }
 
     const elem_size = desc.data_type.byteSize();
-    const raw = try decodeBinaryPayload(gpa, desc, doc);
-    defer gpa.free(raw);
+    const payload = try decodeBinaryPayloadSlice(gpa, desc, doc);
+    defer payload.release(gpa);
+    const raw = payload.bytes;
     if (raw.len % elem_size != 0) return error.InvalidDataLength;
     const count = raw.len / elem_size;
     if (expected_count) |n| {
@@ -2056,8 +2256,32 @@ pub fn parseVtuXml(gpa: std.mem.Allocator, data: []const u8) ParseError!soa.SoaM
 /// its dataset kind, and the `FieldData` `TimeValue` (if present).
 /// The caller owns `result.mesh` (release with `result.deinit(gpa)`).
 pub fn parseVtkXml(gpa: std.mem.Allocator, data: []const u8) ParseError!VtkXmlResult {
-    const doc = try scanVtuXml(data, false);
+    return parseVtkXmlWithOptions(gpa, data, .{ .max_threads = 1 });
+}
+
+/// Parses any supported VTK XML dataset with explicit parallel block decompression options (`016`).
+pub fn parseVtkXmlWithOptions(
+    gpa: std.mem.Allocator,
+    data: []const u8,
+    opts: XmlParseOptions,
+) ParseError!VtkXmlResult {
+    var doc = try scanVtuXml(data, false);
+    doc.max_threads = opts.effectiveThreads();
     return buildFromDocument(gpa, &doc);
+}
+
+/// Scans the full VTK XML tag structure (without decoding geometry, topology,
+/// or field arrays) and decodes only the `FieldData` `TimeValue` / `TIME` array (`016`).
+pub fn scanVtkXmlTime(gpa: std.mem.Allocator, data: []const u8) ParseError!?HeadTime {
+    const doc = try scanVtuXml(data, false);
+    const time_desc = doc.time_value orelse return null;
+    const values = try decodeFloatArray(f64, gpa, time_desc, &doc, null);
+    defer gpa.free(values);
+    if (values.len == 0) return null;
+    return .{
+        .value = values[0],
+        .float32 = time_desc.data_type == .float32 and time_desc.format != .ascii,
+    };
 }
 
 /// The step time found in the head of a VTK XML file (`peekVtkXmlTime`).
@@ -3360,4 +3584,151 @@ test "013 FR-034: peekVtkXmlTime is unknown (null) for a time after the piece, n
     try std.testing.expectEqual(@as(f64, 2.5), (try peekVtkXmlTime(gpa, with_app)).?.value);
     const app_at = std.mem.indexOf(u8, with_app, "<AppendedData").?;
     try std.testing.expectEqual(@as(?HeadTime, null), try peekVtkXmlTime(gpa, with_app[0..app_at]));
+}
+
+test "016: scanVtkXmlTime reads FieldData after </Piece> without decoding mesh arrays" {
+    const gpa = std.testing.allocator;
+    const field = try test034FieldAlloc(gpa, "Float64", "binary", 4.75);
+    defer gpa.free(field);
+    const after = try test034VtuAlloc(gpa, field, true, "0 0 0", "");
+    defer gpa.free(after);
+
+    try std.testing.expectEqual(@as(?HeadTime, null), try peekVtkXmlTime(gpa, after));
+    const scanned = (try scanVtkXmlTime(gpa, after)).?;
+    try std.testing.expectEqual(@as(f64, 4.75), scanned.value);
+    try std.testing.expect(!scanned.float32);
+}
+
+test "016: parseVtkXmlWithOptions parallel LZ4 appended raw matches single-threaded output" {
+    const gpa = std.testing.allocator;
+    // 32,768 points * 12 bytes = 393,216 bytes (> 256 KiB, 12 blocks of 32 KiB -> parallel path).
+    const num_points: usize = 32768;
+    const pts_bytes = try gpa.alloc(u8, num_points * 12);
+    defer gpa.free(pts_bytes);
+    for (0..num_points) |i| {
+        const x: f32 = @floatFromInt(i % 256);
+        const y: f32 = @floatFromInt(i / 256);
+        const z: f32 = @sin(x * 0.1) * @cos(y * 0.1);
+        std.mem.writeInt(u32, pts_bytes[i * 12 ..][0..4], @bitCast(x), .little);
+        std.mem.writeInt(u32, pts_bytes[i * 12 + 4 ..][0..4], @bitCast(y), .little);
+        std.mem.writeInt(u32, pts_bytes[i * 12 + 8 ..][0..4], @bitCast(z), .little);
+    }
+
+    const block_size: usize = 32768;
+    const num_blocks = pts_bytes.len / block_size;
+    var app: std.ArrayList(u8) = .empty;
+    defer app.deinit(gpa);
+
+    var hdr_word: [4]u8 = undefined;
+    std.mem.writeInt(u32, &hdr_word, @intCast(num_blocks), .little);
+    try app.appendSlice(gpa, &hdr_word);
+    std.mem.writeInt(u32, &hdr_word, @intCast(block_size), .little);
+    try app.appendSlice(gpa, &hdr_word);
+    std.mem.writeInt(u32, &hdr_word, @intCast(block_size), .little);
+    try app.appendSlice(gpa, &hdr_word);
+
+    var blocks = try gpa.alloc([]u8, num_blocks);
+    defer {
+        for (blocks) |b| gpa.free(b);
+        gpa.free(blocks);
+    }
+    for (0..num_blocks) |bi| {
+        blocks[bi] = try compressLz4Block(gpa, pts_bytes[bi * block_size ..][0..block_size]);
+        std.mem.writeInt(u32, &hdr_word, @intCast(blocks[bi].len), .little);
+        try app.appendSlice(gpa, &hdr_word);
+    }
+    for (blocks) |b| try app.appendSlice(gpa, b);
+
+    const xml = try std.fmt.allocPrint(
+        gpa,
+        "<?xml version=\"1.0\"?><VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\" header_type=\"UInt32\" compressor=\"vtkLZ4DataCompressor\"><UnstructuredGrid><Piece NumberOfPoints=\"{d}\" NumberOfCells=\"0\"><Points><DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"appended\" offset=\"0\"/></Points><Cells><DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\"/><DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\"/><DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\"/></Cells></Piece></UnstructuredGrid><AppendedData encoding=\"raw\">_{s}</AppendedData></VTKFile>",
+        .{ num_points, app.items },
+    );
+    defer gpa.free(xml);
+
+    var r1 = try parseVtkXmlWithOptions(gpa, xml, .{ .max_threads = 1 });
+    defer r1.deinit(gpa);
+    var r8 = try parseVtkXmlWithOptions(gpa, xml, .{ .max_threads = 8 });
+    defer r8.deinit(gpa);
+
+    try std.testing.expectEqual(r1.mesh.vertexCount(), r8.mesh.vertexCount());
+    try std.testing.expectEqualSlices(f32, r1.mesh.xs(), r8.mesh.xs());
+    try std.testing.expectEqualSlices(f32, r1.mesh.ys(), r8.mesh.ys());
+    try std.testing.expectEqualSlices(f32, r1.mesh.zs(), r8.mesh.zs());
+}
+
+test "016: parseVtkXmlWithOptions parallel zlib appended raw matches single-threaded output and handles errors" {
+    const gpa = std.testing.allocator;
+    const num_points: usize = 32768;
+    const pts_bytes = try gpa.alloc(u8, num_points * 12);
+    defer gpa.free(pts_bytes);
+    for (0..num_points) |i| {
+        const x: f32 = @floatFromInt(i % 256);
+        const y: f32 = @floatFromInt(i / 256);
+        const z: f32 = @sin(x * 0.05) * @cos(y * 0.05);
+        std.mem.writeInt(u32, pts_bytes[i * 12 ..][0..4], @bitCast(x), .little);
+        std.mem.writeInt(u32, pts_bytes[i * 12 + 4 ..][0..4], @bitCast(y), .little);
+        std.mem.writeInt(u32, pts_bytes[i * 12 + 8 ..][0..4], @bitCast(z), .little);
+    }
+
+    const block_size: usize = 32768;
+    const num_blocks = pts_bytes.len / block_size;
+    var app: std.ArrayList(u8) = .empty;
+    defer app.deinit(gpa);
+
+    var hdr_word: [4]u8 = undefined;
+    std.mem.writeInt(u32, &hdr_word, @intCast(num_blocks), .little);
+    try app.appendSlice(gpa, &hdr_word);
+    std.mem.writeInt(u32, &hdr_word, @intCast(block_size), .little);
+    try app.appendSlice(gpa, &hdr_word);
+    std.mem.writeInt(u32, &hdr_word, @intCast(block_size), .little);
+    try app.appendSlice(gpa, &hdr_word);
+
+    var blocks = try gpa.alloc([]u8, num_blocks);
+    defer {
+        for (blocks) |b| gpa.free(b);
+        gpa.free(blocks);
+    }
+    for (0..num_blocks) |bi| {
+        blocks[bi] = try testCompressZlib(gpa, pts_bytes[bi * block_size ..][0..block_size]);
+        std.mem.writeInt(u32, &hdr_word, @intCast(blocks[bi].len), .little);
+        try app.appendSlice(gpa, &hdr_word);
+    }
+    const payload_start = app.items.len;
+    for (blocks) |b| try app.appendSlice(gpa, b);
+
+    const xml = try std.fmt.allocPrint(
+        gpa,
+        "<?xml version=\"1.0\"?><VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\" header_type=\"UInt32\" compressor=\"vtkZLibDataCompressor\"><UnstructuredGrid><Piece NumberOfPoints=\"{d}\" NumberOfCells=\"0\"><Points><DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"appended\" offset=\"0\"/></Points><Cells><DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\"/><DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\"/><DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\"/></Cells></Piece></UnstructuredGrid><AppendedData encoding=\"raw\">_{s}</AppendedData></VTKFile>",
+        .{ num_points, app.items },
+    );
+    defer gpa.free(xml);
+
+    var r1 = try parseVtkXmlWithOptions(gpa, xml, .{ .max_threads = 1 });
+    defer r1.deinit(gpa);
+    var r8 = try parseVtkXmlWithOptions(gpa, xml, .{ .max_threads = 8 });
+    defer r8.deinit(gpa);
+
+    try std.testing.expectEqual(r1.mesh.vertexCount(), r8.mesh.vertexCount());
+    try std.testing.expectEqualSlices(f32, r1.mesh.xs(), r8.mesh.xs());
+    try std.testing.expectEqualSlices(f32, r1.mesh.ys(), r8.mesh.ys());
+    try std.testing.expectEqualSlices(f32, r1.mesh.zs(), r8.mesh.zs());
+
+    // Corrupt a middle compressed block and verify parallel decode fails cleanly without leaking.
+    const corrupted = try gpa.dupe(u8, xml);
+    defer gpa.free(corrupted);
+    const underscore = std.mem.indexOf(u8, corrupted, "<AppendedData encoding=\"raw\">_").? + "<AppendedData encoding=\"raw\">_".len;
+    const mid_off = underscore + payload_start + blocks[0].len + 2;
+    corrupted[mid_off] ^= 0xFF;
+    corrupted[mid_off + 1] ^= 0xFF;
+    try std.testing.expectError(error.DecompressionFailed, parseVtkXmlWithOptions(gpa, corrupted, .{ .max_threads = 8 }));
+
+    // Truncated appended stream fails cleanly without leaking.
+    const trunc = try std.fmt.allocPrint(
+        gpa,
+        "<?xml version=\"1.0\"?><VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\" header_type=\"UInt32\" compressor=\"vtkZLibDataCompressor\"><UnstructuredGrid><Piece NumberOfPoints=\"{d}\" NumberOfCells=\"0\"><Points><DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"appended\" offset=\"0\"/></Points><Cells><DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\"/><DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\"/><DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\"/></Cells></Piece></UnstructuredGrid><AppendedData encoding=\"raw\">_{s}</AppendedData></VTKFile>",
+        .{ num_points, app.items[0 .. app.items.len - 16] },
+    );
+    defer gpa.free(trunc);
+    try std.testing.expectError(error.TruncatedData, parseVtkXmlWithOptions(gpa, trunc, .{ .max_threads = 8 }));
 }
