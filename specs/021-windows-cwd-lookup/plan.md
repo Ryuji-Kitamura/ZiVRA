@@ -37,7 +37,7 @@ Linux と macOS の振る舞いは変えない（`research.md`）。
 - 起動の時間（憲章 IV の 0.2 秒）に効く処理は足さない。足すのは Windows の起動の最初の `SetDllDirectoryW` 1 回と、ダイアログの予備の経路に入ったときのファイルの有無の確かめ 1 回だけ。
 - MCP の応答の JSON の形は変えない（`contracts/messages.md` の 3）。
 
-**Scale/Scope**: 変えるファイルは、`src/export/ffmpeg_locator.zig`、`src/export_config/export_config.zig`、`src/media/ffmpeg_job.zig`、`src/media/frame_sink.zig`、`src/mcp/tool_options.zig`、`src/mcp/server.zig`、`src/cli/commands.zig`、`src/studio/studio_host.zig`（書き出しの部分）、`src/ui/ui_state.zig`・`src/ui/studio_overlay.zig`（確かめの画面の「探した場所」の行）、`src/platform/dialog.zig`、`src/main.zig`。新しいファイルは `src/platform/dll_search.zig` の 1 つ。文書は `specs/current/spec.md`・`README.md`・`specs/backlog.md`。
+**Scale/Scope**: 変えるファイルは、`src/export/ffmpeg_locator.zig`、`src/export_config/export_config.zig`、`src/media/ffmpeg_job.zig`、`src/media/frame_sink.zig`、`src/mcp/tool_options.zig`、`src/mcp/server.zig`、`src/cli/commands.zig`、`src/studio/studio_host.zig`（書き出しの部分）、`src/ui/ui_state.zig`・`src/ui/studio_overlay.zig`（確かめの画面の「探した場所」の行）、`src/platform/dialog.zig`、`src/platform/root.zig`、`src/root.zig`、`src/main.zig`。新しいファイルは `src/platform/dll_search.zig` の 1 つ。文書は `specs/current/spec.md`・`README.md`・`specs/backlog.md`。
 
 ## Constitution Check
 
@@ -84,8 +84,10 @@ specs/021-windows-cwd-lookup/
 ```text
 src/
 ├── main.zig                         # 起動の最初に dll_search.excludeWorkingDirectory()
+├── root.zig                         # platform_dll_search を公開
 ├── platform/
 │   ├── dll_search.zig               # 新規: SetDllDirectoryW("")（Windows のみ）
+│   ├── root.zig                     # dll_search を公開
 │   └── dialog.zig                   # PowerShell をシステムのフォルダから起動
 ├── export/ffmpeg_locator.zig        # Resolved（candidates・path_missing）、Windows の PATH の扱い
 ├── export_config/export_config.zig  # 候補 0 件を許す、ffmpeg_path_missing
