@@ -3837,26 +3837,18 @@ pub const StudioOverlay = struct {
         try self.emitIconAA(.help_circle, r.x + r.w * 0.5, r.y + r.h * 0.5, 14.0, style.content);
     }
 
-    /// `text` broken into lines no wider than `max_w`, by the glyph advances.
-    fn wrapByAdvance(self: *StudioOverlay, text: []const u8, px: u16, max_w: f32, out: [][]const u8) !usize {
-        var count: usize = 0;
-        var line_start: usize = 0;
-        var w: f32 = 0.0;
-        var idx: usize = 0;
-        while (idx < text.len) {
-            const cp_start = idx;
-            _ = nextUtf8Codepoint(text, &idx);
-            const cw = (try self.measureText(text[cp_start..idx], px, false)).width;
-            if (w + cw > max_w and cp_start > line_start and count + 1 < out.len) {
-                out[count] = text[line_start..cp_start];
-                count += 1;
-                line_start = cp_start;
-                w = 0.0;
-            }
-            w += cw;
+    const AdvanceWidth = struct {
+        overlay: *StudioOverlay,
+        px: u16,
+        pub fn width(self: @This(), bytes: []const u8) !f32 {
+            return (try self.overlay.measureText(bytes, self.px, false)).width;
         }
-        out[count] = text[line_start..];
-        return count + 1;
+    };
+
+    /// `text` broken into lines no wider than `max_w`, by the glyph advances
+    /// and the line-break rules of `overlay_logic.wrapWith`.
+    fn wrapByAdvance(self: *StudioOverlay, text: []const u8, px: u16, max_w: f32, out: [][]const u8) !usize {
+        return overlay_logic.wrapWith(text, max_w, out, AdvanceWidth{ .overlay = self, .px = px });
     }
 
     /// A `w` x `h` tip by `q` (`data-model.md` 5.2): below right, turned to
@@ -7053,7 +7045,7 @@ pub const StudioOverlay = struct {
         const anim_row = exportAnimRowRect(c);
         try self.emitExportRowLabelHelp(c, anim_row, "動き", .export_motion);
         if (s.format.kind() == .still) {
-            try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画は、今のステップを 1 枚書き出します", 12, t.text_secondary, false);
+            try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画では今のステップを 1 枚書き出します", 12, t.text_secondary, false);
         } else {
             const shown = effectiveAnimMode(s.anim_choice, state.total_steps);
             var anim_seg: [gui_anim_labels.len]SegmentChoice = undefined;
@@ -9589,7 +9581,7 @@ fn t079CheckRows(o: *StudioOverlay, verts: []const UiVertex, state: UiSnapshotSt
     // 「動き」: three choices of 120, or the note for still images.
     fails += try t079ExpectText(o, verts, tag, g.label(f.motion), scale, "動き", 12);
     if (s.format.kind() == .still) {
-        fails += try t079ExpectText(o, verts, tag, g.row(f.motion), scale, "静止画は、今のステップを 1 枚書き出します", 12);
+        fails += try t079ExpectText(o, verts, tag, g.row(f.motion), scale, "静止画では今のステップを 1 枚書き出します", 12);
     } else {
         fails += t079ExpectChoices(o, tag, .export_anim_mode, gui_anim_labels.len, g.row(f.motion), t079_motion_w, t079_motion_w);
     }
@@ -10109,7 +10101,7 @@ test "export modal motion row: three choices for moving formats, one selected; a
                 const verts = try overlay.buildVertices(state);
                 const row = StudioOverlay.exportAnimRowRect(card);
                 if (format.kind() == .still) {
-                    // No choices; 「静止画は、今のステップを 1 枚書き出します」 in their place.
+                    // No choices; 「静止画では今のステップを 1 枚書き出します」 in their place.
                     for (0..3) |k| {
                         const r = StudioOverlay.exportAnimRect(card, k);
                         try std.testing.expect(!hasFillColor(verts, r, active) and !hasFillColor(verts, r, idle));

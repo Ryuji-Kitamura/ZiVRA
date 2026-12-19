@@ -5084,7 +5084,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ d, out });
             const want = try std.fmt.allocPrint(arena, "zvr_export_media failed: 出力の拡張子から形式を決められません: {s}（UnknownOutputExtension）。format で形式を指定してください。{s}", .{
                 path,
-                if (hint) "フォルダに書くときは、末尾に / を付けてください。" else "",
+                if (hint) "フォルダに書くときは、出力の末尾に / を付けてください。" else "",
             });
             try std.testing.expectEqualStrings(want, toolResultText(result));
             try std.testing.expect(!testPathExists(io, path));

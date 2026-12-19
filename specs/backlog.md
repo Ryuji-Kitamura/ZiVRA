@@ -186,3 +186,4 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 触る所: `src/ui/`（`studio_overlay.zig`・`ui_state.zig`・`overlay_logic.zig`・`overlay_layout.zig` など）、`src/studio/`、`src/cli/`、`src/mcp/`、`specs/current/spec.md` の文言を引いた所
 - 重なり: 019・020 と `studio_overlay.zig` で重なる。022（英語の画面）とは画面のすべての文字列で重なる。016 とは重ならない。
 - 進める順: 016 と並べて進め、019・020・022 より前に終える。日本語を先に整えると、022 で訳す元の文が分かりやすくなる。
+- 2026-12-19: 実装した（ブランチ `023-ja-wording-wrap`）。直した文言は 20 件（`specs/023-ja-wording-wrap/wording.md`）。残りは GUI の目で見る確かめ（023 の `tasks.md` の T013）。
