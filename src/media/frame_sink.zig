@@ -2,6 +2,7 @@
 //! in refactor step G7).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ffmpeg_locator = @import("export").ffmpeg_locator;
 const vk_context = @import("render").vk_context;
 const png_writer = @import("export").png_writer;
@@ -223,7 +224,7 @@ pub const FrameSink = struct {
 
     fn openVideo(self: *FrameSink, v: *VideoState, container: ExportFormat, codec: VideoCodec, path: []const u8) !void {
         const s = self.settings;
-        const chosen = switch (chooseFfmpeg(s.ffmpeg_candidates, codec, ProbeCtx{ .io = s.io, .gpa = s.gpa }, probeWithCtx)) {
+        const chosen = switch (chooseFfmpeg(s.ffmpeg_candidates, codec, builtin.os.tag == .windows, ProbeCtx{ .io = s.io, .gpa = s.gpa }, probeWithCtx)) {
             .encoded => |e| e,
             .fallback => |fb| {
                 v.early = .{ .fallback = fb };

@@ -250,7 +250,7 @@
 
 - **UI-015（ネイティブのファイルダイアログ）**: 次を満たさなければならない（MUST）。
   - Windows では、`src/platform/dialog.zig` から `comdlg32.dll` の `GetOpenFileNameW`（`OFN_ALLOWMULTISELECT | OFN_EXPLORER`、`.tar`・`.tar.gz`・`.tgz`・`.gz` を含むフィルタ）を `std.DynLib` で直接呼ぶ。コンソールのちらつき無しで標準のエクスプローラーダイアログを出し、GUI の「開く」「フォルダを開く」「保存先フォルダ選択」につなぐ。つなぐ先は、ツールバーの［開く］と「ファイル」メニューの「開く…」「フォルダを開く…」、レイヤーパネルの［+ ファイル追加］［+ フォルダ追加］、書き出しモーダルの［フォルダを選択］。
-  - Windows でフォルダを選ぶとき（「ファイル」>「フォルダを開く…」、レイヤーパネルの［+ フォルダ追加］、書き出しモーダルの［フォルダを選択］の 3 か所）は、ファイルを開くときと同じエクスプローラーの形の画面（アドレスバー・左のナビゲーション・フォルダの一覧。`IFileOpenDialog` に `FOS_PICKFOLDERS`）を、フォルダを選ぶ形で出す。画面の題と最初に見せるフォルダ（前に選んだフォルダ）は今と同じ。この画面を出せないとき（古い Windows、COM の初期化の失敗など）は、ツリーの形の「フォルダーの参照」（`shell32.dll` / `ole32.dll` の `SHBrowseForFolderW` / `SHGetPathFromIDListW` / `CoTaskMemFree`）→ PowerShell → アプリ内ピッカーの順に切り替える。Linux（`zenity`・`kdialog`）と macOS（`osascript` の `choose folder`）は変えない。（012 で変更）
+  - Windows でフォルダを選ぶとき（「ファイル」>「フォルダを開く…」、レイヤーパネルの［+ フォルダ追加］、書き出しモーダルの［フォルダを選択］の 3 か所）は、ファイルを開くときと同じエクスプローラーの形の画面（アドレスバー・左のナビゲーション・フォルダの一覧。`IFileOpenDialog` に `FOS_PICKFOLDERS`）を、フォルダを選ぶ形で出す。画面の題と最初に見せるフォルダ（前に選んだフォルダ）は今と同じ。この画面を出せないとき（古い Windows、COM の初期化の失敗など）は、ツリーの形の「フォルダーの参照」（`shell32.dll` / `ole32.dll` の `SHBrowseForFolderW` / `SHGetPathFromIDListW` / `CoTaskMemFree`）→ PowerShell → アプリ内ピッカーの順に切り替える。PowerShell は、Windows が返すシステムのフォルダ（`GetSystemDirectoryW`）の `WindowsPowerShell\v1.0\powershell.exe` を絶対パスで起動し、名前だけでは起動しない（作業フォルダが先に探されるため）。システムのフォルダが取れないときや起動できないときは、アプリ内ピッカーへ進む（021 で変更）。Linux（`zenity`・`kdialog`）と macOS（`osascript` の `choose folder`）は変えない。（012 で変更）
   - 「ファイル」>「フォルダを開く…」で選んだフォルダは、1 つの時系列（`openDirectory`。DATA-005）として読み込む。
   - `GetOpenFileNameW` が `FNERR_BUFFERTOOSMALL` を返したら `DialogResult.too_many` を返し、GUI は「選択ファイルが多すぎます。フォルダごと開いてください」とトーストで知らせる。
   - OS のダイアログが使えないときは、アプリ内ピッカー（UI-016）に切り替える。
@@ -896,18 +896,20 @@
   2. 環境変数 `ZVR_FFMPEG`。
   3. ZiVRA の実行ファイルと同じフォルダの `ffmpeg`（Windows は `ffmpeg.exe`）。
   4. `PATH` の `ffmpeg`。
+  - Windows では、4 は `PATH` の絶対パスの項目にある `ffmpeg.exe` だけを探す（`.cmd`・`.bat` は探さない。使うときは 1 か 2 で指定する）。どこにも無ければ、4 の候補は入れない。区切りの無い名前 `ffmpeg` で起動すると作業フォルダが先に探されるため、3・4 では絶対パスでない ffmpeg を起動しない。1・2 で区切りの無い名前を指定したときは、今と同じくその名前で起動する（作業フォルダも探される）。候補が 0 件でも、内蔵の形式の書き出しはできる（021 で変更）。
   - 1 か 2 で指定したときは、その ffmpeg だけを使う。エンコーダが無い・起動できないときも、ほかの場所は探さない。
   - 指定が無いときは、3・4 の順に、選んだコーデックのエンコーダを持つ最初の ffmpeg を使う（同梱の ffmpeg に H.264 が無ければ、PATH の ffmpeg を使う）。どれにも無いときは、`encoder_unavailable` / `ffmpeg_not_found` として EXP-002 のとおりに扱う（GUI は確かめの画面、CLI・MCP は既定で失敗。012 で変更）。
-  - 出典: 007/C4・C5、012/FR-002・FR-005。
-- **EXP-015（使った ffmpeg の表示）**: 動画を書き出したときは、使った ffmpeg の出どころ（`option`（--ffmpeg）/ `env`（ZVR_FFMPEG）/ `bundled`（同梱）/ `path`（PATH））とパスを、CLI の結果、MCP の `zvr_export_media` の応答（`ffmpeg_source`・`ffmpeg_path`）、GUI の書き出し完了の表示に出さなければならない（MUST）。連番PNG に切り替えたときは、試した ffmpeg（指定したもの、または最後に試したもの）と切り替えの理由を出す。（012 で変更）
+  - 出典: 007/C4・C5、012/FR-002・FR-005、021/FR-001〜FR-003。
+- **EXP-015（使った ffmpeg の表示）**: 動画を書き出したときは、使った ffmpeg の出どころ（`option`（--ffmpeg）/ `env`（ZVR_FFMPEG）/ `bundled`（同梱）/ `path`（PATH））とパスを、CLI の結果、MCP の `zvr_export_media` の応答（`ffmpeg_source`・`ffmpeg_path`）、GUI の書き出し完了の表示に出さなければならない（MUST）。連番PNG に切り替えたときは、試した ffmpeg（指定したもの、または最後に試したもの）と切り替えの理由を出す。試した ffmpeg が無いとき（EXP-014 の候補が 0 件）は、理由だけを出す（CLI の `ffmpeg:` の行、MCP の `ffmpeg_source`・`ffmpeg_path`、GUI の完了の画面の ffmpeg の表示を出さない）。（021 で変更）
   - CLI・MCP で切り替えたとき（CLI の `--ffmpeg-fallback png-seq`、MCP の `ffmpeg_fallback: "png_sequence"`）の出し方は今と同じ。CLI は標準出力の `fallback_reason:` と `ffmpeg:` の行（終了コード `0`）、MCP は応答の `actual_format: "png_sequence"`・`fallback_reason`・`ffmpeg_source`・`ffmpeg_path`。
   - GUI では、試した ffmpeg と理由を、切り替える前の確かめの画面（EXP-002）に出す。［連番PNG で書き出す］を選んだあとは、連番PNG の書き出しとして進め、完了の画面には保存先を出す。
   - CLI で切り替えずに失敗したとき（`--ffmpeg-fallback` を省いたか `fail`）は、何も書かずに（途中の失敗は書きかけの動画を消してから）、標準エラーに次の 3 行を出し、終了コード `1` で終わる（今の書き出しの失敗と同じ終了コード）。
     - `error: export failed: <理由>`。`<理由>` は `ffmpeg not found` / `ffmpeg has no encoder for <codec>` / `ffmpeg failed while encoding`。
-    - `tried ffmpeg: <出どころ> <パス>[, <出どころ> <パス>...]`。出どころの綴りは `option`・`env`・`bundled`・`path`。書き出しに渡した候補をすべて並べる（途中で失敗したときも同じで、実際に動いたのが 1 つでも、ほかの候補まで出ることがある）。
+    - `tried ffmpeg: <出どころ> <パス>[, <出どころ> <パス>...]`。出どころの綴りは `option`・`env`・`bundled`・`path`。書き出しに渡した候補をすべて並べる（途中で失敗したときも同じで、実際に動いたのが 1 つでも、ほかの候補まで出ることがある）。候補が 0 件なら `none`。Windows で `PATH` に `ffmpeg.exe` が無かったときは、末尾に `, path (ffmpeg.exe not found on PATH)`（0 件のときは ` (ffmpeg.exe not found on PATH)`）を足す（例 `tried ffmpeg: bundled C:\Program Files\ZiVRA\ffmpeg.exe, path (ffmpeg.exe not found on PATH)`。021 で変更）。
     - `hint: add --ffmpeg-fallback png-seq to write a PNG sequence (<フォルダ>) instead`。`<フォルダ>` は、連番PNG にしたときに書くフォルダのパス（`-o` を土台にしたもの。例 `/tmp/x/out_frames`）。
-  - MCP で切り替えずに失敗したとき（`ffmpeg_fallback` を省いたか `fail`）は、何も書かずに、ツールのエラー（`"isError": true`）として、1 つの text で `zvr_export_media failed: <理由>. tried ffmpeg: <出どころ> <パス>[, ...]. Set ffmpeg_fallback to "png_sequence" to write a PNG sequence (<フォルダ>) instead.` を返す（`<理由>`・`<出どころ>`・`<フォルダ>` は CLI と同じ）。
-  - 出典: 007/C4、012/FR-002・FR-005a・FR-005b。参考: 012/contracts/cli-and-mcp.md 1.1・1.2・3.1・3.2 節、012/tasks.md の「記録」（試した候補をすべて並べる、2026-12-17 の実装）。
+  - MCP で切り替えずに失敗したとき（`ffmpeg_fallback` を省いたか `fail`）は、何も書かずに、ツールのエラー（`"isError": true`）として、1 つの text で `zvr_export_media failed: <理由>. tried ffmpeg: <出どころ> <パス>[, ...]. Set ffmpeg_fallback to "png_sequence" to write a PNG sequence (<フォルダ>) instead.` を返す（`<理由>`・`<出どころ>`・`<フォルダ>` と、`tried ffmpeg:` の後ろの書き方は CLI と同じ）。
+  - GUI の確かめの画面の「探した場所」は、試した ffmpeg の行の後に、Windows で `PATH` に `ffmpeg.exe` が無かったときは「探した場所: PATH（ffmpeg.exe は見つかりませんでした）」の行を足す（021 で変更）。
+  - 出典: 007/C4、012/FR-002・FR-005a・FR-005b、021/FR-004。参考: 012/contracts/cli-and-mcp.md 1.1・1.2・3.1・3.2 節、012/tasks.md の「記録」（試した候補をすべて並べる、2026-12-17 の実装）、021/contracts/messages.md。
 - **EXP-016（H.264・H.265 の注意書き）**: H.264 か H.265 を選んだときは、次の注意書きを出さなければならない（MUST）。GUI は書き出しモーダルのコーデックの選択肢の下、CLI は標準エラー、MCP は `zvr_export_media` の応答の `warnings`（文字列の配列）に出す。
   - 文面: 「H.264・H.265 は同梱の ffmpeg に含まれていません。指定した ffmpeg か、PATH にある ffmpeg を使います。」（008 で変更）
   - 出典: 007/C5、008/US2。
@@ -995,6 +997,7 @@
 - **PLAT-001（3 OS の抽象層）**: メモリマップのファイル I/O、ウィンドウの生成・ポインタ入力・Vulkan サーフェスの生成、ネイティブのファイルを開く／保存ダイアログ、ドラッグ＆ドロップを、薄い OS 抽象層（`src/platform/`）に閉じ込めなければならない（MUST）。Linux（XCB）・Windows（Win32、`VK_KHR_win32_surface`）・macOS（Cocoa と MoltenVK、`VK_EXT_metal_surface`・`VK_KHR_portability_enumeration`）の 3 つを備え、パーサ・SIMD・SoA・断面計算・TTF と UI のレイアウト・画像とアニメーションの書き出し・MCP は OS による分岐を 1 行も持たない（MUST）。
   - ファイルのマッピング: POSIX `mmap` / Win32 `CreateFileMappingW` と `MapViewOfFile`。D&D: `Xdnd` / `WM_DROPFILES` / macOS のドロップ。
   - macOS では MoltenVK（`libvulkan.1.dylib` / `libMoltenVK.dylib`）を動的に読み込む。外部の SDK ヘッダを使わず、明示的な ABI 定義（Objective-C runtime の `objc_msgSend`、Win32 API の `extern "system"`）を `src/platform/` の中に閉じ込める。`@cImport` は使わない（憲章 I。将来の外部 C ライブラリ連携だけに限る）。
+  - Windows では、起動の最初（DLL を名前で読む前）に、DLL を探す順から作業フォルダを外す（`SetDllDirectoryW` に空の文字列。`src/platform/dll_search.zig`）。`vulkan-1.dll` などを名前で読んでも、作業フォルダに置かれた DLL は読まない。アプリのフォルダ・システムのフォルダ・`PATH` は残るので、`zvr.exe` の隣や `PATH` の `vulkan-1.dll` は今までどおり読める。設定に失敗しても起動は続ける。この設定は、ZiVRA が起動する ffmpeg と PowerShell にも引き継がれる（021 で追加）。
   - 出典: 003/FR-014。参考: 003/Assumptions、004/Assumptions、憲章 I・VI、分析 G1・G2。
 - **PLAT-002（移植できるビルドと 3 OS のクロスビルド）**: `build.zig` に `/usr/bin/glslangValidator` や `/usr/bin/spirv-val` のような OS 固定のパスを書いてはならない（MUST）。ツールはホストの `PATH`、または `-Dglslang` / `-Dspirv-val` から探す。`x86_64-linux`・`aarch64-linux`・`x86_64-windows`・`aarch64-macos`・`x86_64-macos` の 5 ターゲットへのクロスコンパイルがすべて通らなければならない（MUST）。
   - 出典: 003/FR-015。参考: 003/Edge Cases、憲章 VI。
@@ -1206,7 +1209,7 @@
 - `DesignTokens`: Surface・Text・Accent・Semantic の色、`grid_unit_px = 8`、`radius_sm/md/lg = 4/6/8`、`radius_pill = 999`、影。
 - `FilePickerSortOrder`: `modified_desc`（既定）/ `name_asc`。`PickerKindBadge`: `dir` / `vtk` / `xml_vtk` / `archive` / `csv`。
 - FPS ポップアップの候補: `{ 5, 15, 24, 30, 60, 120 }`。
-- `ExportConfig`（002/data-model の `ExportConfig` と 003/data-model の `MediaExportOptions`）: `output_path`、`format`（省略時は出力パスの拡張子から判定）、`anim_mode`（`AnimationMode`）、`width` / `height`（`64..7680` / `64..4320`）、`fps`（`1..120`、既定 `30`）、`frame_count`（`1` 以上、`u32`。上限なし。EXP-022）、`png_compression`（既定 `default`）、`jpeg_quality`（`1..100`、既定 `90`）、`svg_max_vector_primitives`（既定 1 枚 `25,000` / アニメーション全体 `100,000`）、`video_codec`（既定 `av1`。`.webm` のときは `vp9`）、`ffmpeg_candidates`（EXP-014 で決めた ffmpeg の候補。パスと出どころの組）、`crf`（`0..63`、既定 `23`）、`encoder_preset`（既定 `medium`）、`loop_count`（`0` は無限ループ。既定）、`show_hud`（既定 `true`）、`hud`（`ExportHudOptions`）、`progress`（`?ProgressHook`、既定 `null`。書き出しの進み具合（EXP-017）を受け取る関数。`null` のとき（CLI・MCP）は、進み具合の表示を持たず、今と同じ順で同期に書く）。
+- `ExportConfig`（002/data-model の `ExportConfig` と 003/data-model の `MediaExportOptions`）: `output_path`、`format`（省略時は出力パスの拡張子から判定）、`anim_mode`（`AnimationMode`）、`width` / `height`（`64..7680` / `64..4320`）、`fps`（`1..120`、既定 `30`）、`frame_count`（`1` 以上、`u32`。上限なし。EXP-022）、`png_compression`（既定 `default`）、`jpeg_quality`（`1..100`、既定 `90`）、`svg_max_vector_primitives`（既定 1 枚 `25,000` / アニメーション全体 `100,000`）、`video_codec`（既定 `av1`。`.webm` のときは `vp9`）、`ffmpeg_candidates`（EXP-014 で決めた ffmpeg の候補。パスと出どころの組。Windows では 0 件でもよい。021 で変更）、`ffmpeg_path_missing`（Windows で `PATH` に `ffmpeg.exe` が無かったか。失敗の文に出す。既定 `false`。021 で追加）、`crf`（`0..63`、既定 `23`）、`encoder_preset`（既定 `medium`）、`loop_count`（`0` は無限ループ。既定）、`show_hud`（既定 `true`）、`hud`（`ExportHudOptions`）、`progress`（`?ProgressHook`、既定 `null`。書き出しの進み具合（EXP-017）を受け取る関数。`null` のとき（CLI・MCP）は、進み具合の表示を持たず、今と同じ順で同期に書く）。
 - `ExportHudOptions`: `colorbar`・`gizmo`・`info`（既定すべて `true`）。
 - `ExportModalPhase`: `closed` / `configuring` / `exporting_progress` / `completed` / `failed` / `confirm_fallback`（012）。
 - `AnimationMode`: `snapshot` / `timeseries` / `turntable` / `slice_sweep`。
@@ -1549,3 +1552,13 @@ feature の文書で直したもの:
 - 画面の名前（UI-029 の窓の題名とヘルプ、UI-027 ほか）: 窓の題名「P3 3D Studio」→「ZiVRA」、データを開く前の見出し「P3 Viewer」→「ZiVRA」、ヘルプの「p3 について」→「ZiVRA について」、その 1 行目「P3 3D Studio」→「ZiVRA」。名前が写る画面のハッシュの試験の値が変わる。
 - アイコン: 3 つの OS で、アプリにアイコンが付く（main は無し）。Windows は exe と窓、Linux（X11）は窓、macOS は Dock。
 - SVG の書き出し（EXP-001）: カラーバーの `class`・`id` が `p3-colorbar` → `zvr-colorbar`。SVG・Animated SVG のバイト列が変わる（画素のハッシュは変わらない）。
+
+## 021 の反映で分かった、main からの変化（2026-12-19）
+
+021（`specs/021-windows-cwd-lookup/spec.md`）で、Windows で作業フォルダに置かれたプログラムや DLL が動かないようにした。Linux と macOS は変わらない。Windows で変わるのは次のとおり。
+
+- ffmpeg の候補（EXP-014）: main は、`PATH` に `ffmpeg.exe` が無いと区切りの無い名前 `ffmpeg` を候補にし、作業フォルダ → `PATH` の順に、`PATHEXT` の拡張子（`.com`・`.exe`・`.bat`・`.cmd` など）を付けて探していた。021 の後は、`PATH` の絶対パスの項目にある `ffmpeg.exe` だけを候補にする。作業フォルダや `PATH` に `ffmpeg.cmd`・`ffmpeg.bat` だけを置いて使っていた環境では、ffmpeg が見つからなくなる（`--ffmpeg` か `ZVR_FFMPEG` で指定すれば使える）。
+- 失敗の文（EXP-015）: `PATH` に `ffmpeg.exe` が無いとき、CLI の標準エラーの `tried ffmpeg:` の行と MCP のエラーの文に `, path (ffmpeg.exe not found on PATH)` が付き、main で出ていた `path ffmpeg` は出ない。候補が 0 件なら `none (ffmpeg.exe not found on PATH)`。この行の文字列を見ているスクリプト・監視は、結果が変わる。GUI の確かめの画面の「探した場所」も、「探した場所: PATH ffmpeg」の代わりに「探した場所: PATH（ffmpeg.exe は見つかりませんでした）」になる。
+- 候補が 0 件になる場合: main では区切りの無い `ffmpeg` が必ず候補に入るので、0 件にはならなかった。021 の後は、実行ファイルのフォルダが取れず `PATH` にも `ffmpeg.exe` が無いと 0 件になる。このとき内蔵の形式は今と同じに書け、動画は `ffmpeg not found` として扱う（書き出しの設定の確かめで、0 件をエラーにしないようにした）。
+- PowerShell（ダイアログの予備の経路）: main は名前 `powershell.exe` で起動していた。021 の後は、システムのフォルダからの絶対パスで起動する。
+- DLL: 起動の最初に、DLL を探す順から作業フォルダを外す。作業フォルダに置いた DLL を読ませて使っていた環境（例: 作業フォルダの `vulkan-1.dll`）では、その DLL が読まれなくなる。

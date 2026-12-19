@@ -174,17 +174,44 @@ pub const VideoOutcome = union(enum) {
 };
 
 /// Picks the ffmpeg and encoder for `codec` from `candidates` (`EXP-014`).
-/// `probe_fn` runs `-encoders` (`probeFfmpeg` outside tests).
+/// `probe_fn` runs `-encoders` (`probeFfmpeg` outside tests). `windows` is
+/// `builtin.os.tag == .windows` outside tests (`mayStart`).
 pub fn chooseFfmpeg(
     candidates: []const ffmpeg_locator.Candidate,
     codec: VideoCodec,
+    windows: bool,
     ctx: anytype,
     comptime probe_fn: fn (@TypeOf(ctx), []const u8) ?FfmpegProbe,
+) VideoOutcome {
+    var visited: usize = 0;
+    return chooseFfmpegCounted(candidates, codec, windows, ctx, probe_fn, &visited);
+}
+
+/// False for a candidate that must not be started: on Windows, a bundled or
+/// `PATH` one whose path is not absolute, which the OS would look up in the
+/// working directory first (021 FR-002). A name the user chose is started.
+pub fn mayStart(c: ffmpeg_locator.Candidate, windows: bool) bool {
+    if (!windows or c.source.isExplicit()) return true;
+    return std.fs.path.isAbsoluteWindows(c.path);
+}
+
+/// `chooseFfmpeg`, also counting in `visited` the candidates looked at (a
+/// prefix of `candidates`; one not started by `mayStart` counts as one that
+/// did not start).
+fn chooseFfmpegCounted(
+    candidates: []const ffmpeg_locator.Candidate,
+    codec: VideoCodec,
+    windows: bool,
+    ctx: anytype,
+    comptime probe_fn: fn (@TypeOf(ctx), []const u8) ?FfmpegProbe,
+    visited: *usize,
 ) VideoOutcome {
     var any_answered = false;
     var report: ?ffmpeg_locator.Candidate = null;
     for (candidates) |c| {
-        const probe = probe_fn(ctx, c.path) orelse {
+        visited.* += 1;
+        const started = if (mayStart(c, windows)) probe_fn(ctx, c.path) else null;
+        const probe = started orelse {
             if (!any_answered) report = c;
             if (c.source.isExplicit()) break;
             continue;
@@ -228,26 +255,57 @@ pub const VideoCheck = struct {
 pub fn checkVideoFfmpeg(
     candidates: []const ffmpeg_locator.Candidate,
     codec: VideoCodec,
+    windows: bool,
     ctx: anytype,
     comptime probe_fn: fn (@TypeOf(ctx), []const u8) ?FfmpegProbe,
 ) VideoCheck {
-    const Counting = struct {
-        inner: @TypeOf(ctx),
-        calls: *usize,
-
-        fn probe(self: @This(), path: []const u8) ?FfmpegProbe {
-            self.calls.* += 1;
-            return probe_fn(self.inner, path);
-        }
-    };
-    var calls: usize = 0;
-    const outcome = chooseFfmpeg(candidates, codec, Counting{ .inner = ctx, .calls = &calls }, Counting.probe);
-    // `chooseFfmpeg` probes in order, so the tried ones are the first `calls`.
-    const tried = candidates[0..@min(calls, candidates.len)];
+    var visited: usize = 0;
+    const outcome = chooseFfmpegCounted(candidates, codec, windows, ctx, probe_fn, &visited);
+    // Candidates are looked at in order, so the tried ones are the first `visited`.
+    const tried = candidates[0..@min(visited, candidates.len)];
     return switch (outcome) {
         .encoded => |e| .{ .reason = .none, .tried = tried, .chosen = .{ .encoder = e.encoder, .ffmpeg = e.ffmpeg } },
         .fallback => |fb| .{ .reason = fb.reason, .tried = tried },
     };
+}
+
+test "021 FR-002: on Windows a bare bundled / PATH name is never started; an explicit one is" {
+    const Probe = struct {
+        started: [4][]const u8 = undefined,
+        n: usize = 0,
+        fn probe(self: *@This(), path: []const u8) ?FfmpegProbe {
+            self.started[self.n] = path;
+            self.n += 1;
+            return parseEncoderList(" V....D libsvtav1  AV1\n");
+        }
+    };
+    const bare = [_]ffmpeg_locator.Candidate{
+        .{ .path = "ffmpeg", .source = .bundled },
+        .{ .path = "ffmpeg.exe", .source = .path },
+    };
+    // Windows: neither bare name is started -> not found.
+    var w: Probe = .{};
+    const win = checkVideoFfmpeg(&bare, .av1, true, &w, Probe.probe);
+    try std.testing.expectEqual(@as(usize, 0), w.n);
+    try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, win.reason);
+    // Off Windows: started as before (021 FR-005).
+    var l: Probe = .{};
+    const lin = checkVideoFfmpeg(&bare, .av1, false, &l, Probe.probe);
+    try std.testing.expectEqual(@as(usize, 1), l.n);
+    try std.testing.expect(lin.usable());
+    // Windows: an absolute bundled path is started.
+    var a: Probe = .{};
+    const abs = [_]ffmpeg_locator.Candidate{.{ .path = "C:\\Program Files\\ZiVRA\\ffmpeg.exe", .source = .bundled }};
+    try std.testing.expect(checkVideoFfmpeg(&abs, .av1, true, &a, Probe.probe).usable());
+    try std.testing.expectEqual(@as(usize, 1), a.n);
+    // Windows: a bare name the user chose (`--ffmpeg ffmpeg`, `ZVR_FFMPEG=ffmpeg`) is started.
+    for ([_]ffmpeg_locator.FfmpegSource{ .option, .env }) |src| {
+        var e: Probe = .{};
+        const one = [_]ffmpeg_locator.Candidate{.{ .path = "ffmpeg", .source = src }};
+        try std.testing.expect(chooseFfmpeg(&one, .av1, true, &e, Probe.probe) == .encoded);
+        try std.testing.expectEqual(@as(usize, 1), e.n);
+        try std.testing.expectEqualStrings("ffmpeg", e.started[0]);
+    }
 }
 
 test "checkVideoFfmpeg reports usable or the reason with the tried candidates (012 T006, FR-001)" {
@@ -263,18 +321,18 @@ test "checkVideoFfmpeg reports usable or the reason with the tried candidates (0
         .{ .path = "/usr/bin/ffmpeg", .source = .path },
     };
     // VP9: the first candidate has it; only that one was tried.
-    const vp9 = checkVideoFfmpeg(&auto, .vp9, {}, Fake.probe);
+    const vp9 = checkVideoFfmpeg(&auto, .vp9, false, {}, Fake.probe);
     try std.testing.expect(vp9.usable());
     try std.testing.expectEqual(@as(usize, 1), vp9.tried.len);
     try std.testing.expectEqualStrings("/app/ffmpeg", vp9.chosen.?.ffmpeg.path);
     try std.testing.expectEqual(VideoEncoder.libvpx_vp9, vp9.chosen.?.encoder);
     // AV1: the second one.
-    const av1 = checkVideoFfmpeg(&auto, .av1, {}, Fake.probe);
+    const av1 = checkVideoFfmpeg(&auto, .av1, false, {}, Fake.probe);
     try std.testing.expect(av1.usable());
     try std.testing.expectEqual(@as(usize, 2), av1.tried.len);
     try std.testing.expectEqual(ffmpeg_locator.FfmpegSource.path, av1.chosen.?.ffmpeg.source);
     // H.265: nobody has it.
-    const h265 = checkVideoFfmpeg(&auto, .h265, {}, Fake.probe);
+    const h265 = checkVideoFfmpeg(&auto, .h265, false, {}, Fake.probe);
     try std.testing.expect(!h265.usable());
     try std.testing.expectEqual(FallbackReason.encoder_unavailable, h265.reason);
     try std.testing.expectEqual(@as(usize, 2), h265.tried.len);
@@ -284,7 +342,7 @@ test "checkVideoFfmpeg reports usable or the reason with the tried candidates (0
         .{ .path = "/nowhere/a", .source = .bundled },
         .{ .path = "/nowhere/b", .source = .path },
     };
-    const g = checkVideoFfmpeg(&gone, .av1, {}, Fake.probe);
+    const g = checkVideoFfmpeg(&gone, .av1, false, {}, Fake.probe);
     try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, g.reason);
     try std.testing.expectEqual(@as(usize, 2), g.tried.len);
     // An explicit choice that does not start: only it is tried.
@@ -292,12 +350,12 @@ test "checkVideoFfmpeg reports usable or the reason with the tried candidates (0
         .{ .path = "/nowhere/x", .source = .env },
         .{ .path = "/usr/bin/ffmpeg", .source = .path },
     };
-    const ex = checkVideoFfmpeg(&explicit, .av1, {}, Fake.probe);
+    const ex = checkVideoFfmpeg(&explicit, .av1, false, {}, Fake.probe);
     try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, ex.reason);
     try std.testing.expectEqual(@as(usize, 1), ex.tried.len);
     try std.testing.expectEqualStrings("/nowhere/x", ex.tried[0].path);
     // No candidates: not found, nothing tried.
-    const none = checkVideoFfmpeg(&.{}, .av1, {}, Fake.probe);
+    const none = checkVideoFfmpeg(&.{}, .av1, false, {}, Fake.probe);
     try std.testing.expectEqual(FallbackReason.ffmpeg_not_found, none.reason);
     try std.testing.expectEqual(@as(usize, 0), none.tried.len);
 }

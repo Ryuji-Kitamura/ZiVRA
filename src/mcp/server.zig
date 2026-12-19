@@ -108,6 +108,8 @@ pub const McpServer = struct {
     /// (`--ffmpeg` / `ZVR_FFMPEG` / bundled / PATH, `EXP-014`). No tool argument
     /// changes it, so a client cannot start an arbitrary program.
     ffmpeg_candidates: []const ffmpeg_locator.Candidate = &ffmpeg_locator.default_candidates,
+    /// `ffmpeg_locator.Resolved.path_missing` of `ffmpeg_candidates` (021 FR-004).
+    ffmpeg_path_missing: bool = false,
 
     /// Initializes an `McpServer` without touching Vulkan or TTF fonts until rendering is requested.
     pub fn init(
@@ -1200,6 +1202,7 @@ pub const McpServer = struct {
             // visible layer is exported through the layered path (layer 0 = `seq`).
             .layers = if (self.layers.layerCount() > 1 or hasCustomLayerComparison(&self.layers)) &self.layers else null,
             .ffmpeg_candidates = self.ffmpeg_candidates,
+            .ffmpeg_path_missing = self.ffmpeg_path_missing,
             // A video that ffmpeg cannot write is an error unless
             // `ffmpeg_fallback` asks for a PNG sequence (FR-005b).
             .ffmpeg_fallback = .fail,
@@ -2184,10 +2187,11 @@ pub fn runStdio(
     gpa: std.mem.Allocator,
     font_bytes: []const u8,
     prefer_software: bool,
-    ffmpeg_candidates: []const ffmpeg_locator.Candidate,
+    ffmpeg: ffmpeg_locator.Resolved,
 ) !void {
     var server = McpServer.init(io, gpa, font_bytes, prefer_software);
-    server.ffmpeg_candidates = ffmpeg_candidates;
+    server.ffmpeg_candidates = ffmpeg.candidates;
+    server.ffmpeg_path_missing = ffmpeg.path_missing;
     defer server.deinit();
 
     var stdin_buf: [64 * 1024]u8 = undefined;
@@ -2450,7 +2454,7 @@ fn writeFfmpegFailure(
     const frames_dir = try video_exporter.resolveSequenceDirAlloc(arena, output_path);
     var msg: std.Io.Writer.Allocating = .init(arena);
     try msg.writer.print("zvr_export_media failed: {s}. tried ffmpeg: ", .{reason});
-    try tool_options.writeTriedFfmpeg(&msg.writer, cfg.ffmpeg_candidates);
+    try tool_options.writeTriedFfmpeg(&msg.writer, cfg.ffmpeg_candidates, cfg.ffmpeg_path_missing);
     try msg.writer.print(". Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_dir});
     try writeToolErrorText(out_w, id_val, msg.written());
     return true;
@@ -3728,6 +3732,24 @@ test "McpServer zvr_render_snapshot jpg/svg and zvr_export_media gif report form
         const warnings = info.get("warnings").?.array.items;
         try std.testing.expectEqual(@as(usize, 1), warnings.len);
         try std.testing.expectEqualStrings("H.264・H.265 は同梱の ffmpeg に含まれていません。指定した ffmpeg か、PATH にある ffmpeg を使います。", warnings[0].string);
+
+        // 021 FR-004 (`contracts/messages.md` 3, 2a): Windows with no ffmpeg
+        // bundled or on PATH. The error names the PATH; a fallback carries no
+        // ffmpeg fields.
+        server.ffmpeg_candidates = &.{};
+        server.ffmpeg_path_missing = true;
+        defer server.ffmpeg_path_missing = false;
+        const none_fail = try callToolResult(&server, arena, 10, "zvr_export_media", try std.fmt.allocPrint(arena, "{{{s}}}", .{base_args}));
+        try std.testing.expect(isToolError(none_fail));
+        const want_none = try std.fmt.allocPrint(arena, "zvr_export_media failed: ffmpeg not found. tried ffmpeg: none (ffmpeg.exe not found on PATH). Set ffmpeg_fallback to \"png_sequence\" to write a PNG sequence ({s}) instead.", .{frames_path});
+        try std.testing.expectEqualStrings(want_none, toolResultText(none_fail));
+        const none_ok = try callToolResult(&server, arena, 11, "zvr_export_media", args);
+        try std.testing.expect(!isToolError(none_ok));
+        const none_info = try toolTextJson(arena, none_ok);
+        try std.testing.expectEqualStrings("png_sequence", none_info.get("actual_format").?.string);
+        try std.testing.expectEqualStrings("ffmpeg_not_found", none_info.get("fallback_reason").?.string);
+        try std.testing.expect(none_info.get("ffmpeg_source") == null);
+        try std.testing.expect(none_info.get("ffmpeg_path") == null);
     }
 
     try std.testing.expectEqual(@as(u32, 0), server.vk.?.validationErrorCount());

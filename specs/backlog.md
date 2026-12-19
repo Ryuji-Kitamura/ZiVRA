@@ -80,6 +80,7 @@ feature に入れずに残したものを置く。feature に入れたら、そ�
 - 起き得ること: 他人から受け取った zip に `ffmpeg.exe` が混ざっていて、そのフォルダを作業フォルダにして H.264 の動画を書き出すと、混ざっていた `ffmpeg.exe` が利用者の権限で動く。関連付けから開いたときに作業フォルダがどこになるかは未確認（Windows の実機が要るため）。
 - 直し方の案: Windows では区切りの無い名前に退避せず、PATH で見つかった絶対パスだけを候補にする。`ffmpeg_locator.zig` の冒頭のコメント（作業フォルダからは取らない）の意図とも合う。見つからないときは、今と同じ「ffmpeg が見つからない」の案内になる。
 - 同じ原因の軽いもの: `src/platform/dialog.zig:154` の `powershell.exe`（Win32 のダイアログが使えないときだけの予備の経路）、`src/platform/window.zig:186`・`:623` の `vulkan-1.dll`（システムに Vulkan が無いときだけ作業フォルダの DLL が読まれ得る）。
+- 2026-12-19: feature 021（`specs/021-windows-cwd-lookup`）に入れた。
 
 ## 読み込みと再生の改善案のうち、すぐ反映できるもの（2026-12-19）
 
@@ -152,6 +153,9 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 021 Windows で、作業フォルダに置かれたプログラムが動き得る件
   - 中身: 上の「Windows で、作業フォルダに置かれた ffmpeg が動くことがある」の直しと、同じ原因の `powershell.exe`・`vulkan-1.dll`
   - 触る所: `ffmpeg_locator.zig`、`dialog.zig`、`window.zig`
+  - 2026-12-19: spec（`specs/021-windows-cwd-lookup`）を作り、触る所が増えた。失敗の文と、候補が 0 件のときの扱いのために、`export_config.zig`・`ffmpeg_job.zig`・`cli/commands.zig`・`mcp/server.zig`・`studio_host.zig` の書き出しの部分も触る。018 と `src/cli/`・`mcp/server.zig` で重なる。015・019 とは `studio_host.zig` を共有する（触る部分は別）。
+  - 2026-12-19: plan で、さらに `src/main.zig`・`media/frame_sink.zig`・`mcp/tool_options.zig`・`ui/ui_state.zig`・`ui/studio_overlay.zig`（確かめの画面の「探した場所」の行）と、新しい `src/platform/dll_search.zig` を触ることになった。019 とは `studio_overlay.zig` でも重なる。
+  - 2026-12-19: 実装した（ブランチ `021-windows-cwd-lookup`）。残りは Windows の実機の確かめ（021 の `tasks.md` の T027）。
 - 022 英語の画面
   - 触る所: 画面のすべての文字列
 
@@ -161,3 +165,12 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 最後: 022
 
 どの feature にも入れないもの: 頂点バッファのメモリの種類の選び直しと、描画を速くする件（上の「相談して決めたもの」で保留にした。GPU のある Windows の PC が要る）。
+
+## macOS で、Vulkan のローダーを名前だけで読んでいる（2026-12-19）
+
+021（Windows で作業フォルダのプログラムや DLL を読まない）の spec を書くときに見つけた。021 は Windows だけを直したので、macOS の分を候補として残す。
+
+- 場所: `src/platform/window.zig:185-196` の `vulkan_library_candidates`。macOS では `libvulkan.1.dylib`・`libvulkan.dylib`・`libMoltenVK.dylib` を、フォルダを含まない名前で `dlopen` している（絶対パスの候補もあるが、名前だけの候補が先）。
+- `dlopen(3)`（dyld のソースにある man page。https://keith.github.io/xcode-man-pages/dlopen.3.html）によると、フォルダを含まない名前は、`DYLD_LIBRARY_PATH` → 呼び出したファイルや実行ファイルの `LC_RPATH` → 作業フォルダ（制限の無いプロセスのときだけ）→ 古い実行ファイル向けの予備の場所、の順に探す。今の ZiVRA は set-uid でも entitlements 付きの署名でもないので、作業フォルダも探される見込み。配布のときに署名の設定（hardened runtime など）を変えると、制限のあるプロセスになって作業フォルダを探さなくなるかは未確認（文書に書かれておらず、macOS の実機が要るため）。
+- 直し方の案: 名前だけの候補をやめ、`@rpath/` を付けた名前（アプリの中の `Contents/Frameworks`）と、決まった絶対パスだけを候補にする。
+

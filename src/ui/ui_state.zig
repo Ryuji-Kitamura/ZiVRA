@@ -236,11 +236,15 @@ pub const FallbackPrompt = struct {
     tried_count: u8 = 0,
     /// The codec that was chosen (named in the text).
     codec: export_config.VideoCodec,
+    /// `PATH` was searched for `ffmpeg.exe` and had none: one more line,
+    /// `fallback_prompt_path_missing_line` (021 FR-004).
+    path_missing: bool = false,
 
-    /// A prompt for `reason` listing the first `max_tried` of `tried`.
-    pub fn init(reason: export_config.FallbackReason, codec: export_config.VideoCodec, tried: []const ffmpeg_locator.Candidate) FallbackPrompt {
-        var p: FallbackPrompt = .{ .reason = reason, .codec = codec };
-        const n = @min(tried.len, max_tried);
+    /// A prompt for `reason` listing the first `max_tried` of `tried` (one
+    /// fewer when `path_missing` takes a line).
+    pub fn init(reason: export_config.FallbackReason, codec: export_config.VideoCodec, tried: []const ffmpeg_locator.Candidate, path_missing: bool) FallbackPrompt {
+        var p: FallbackPrompt = .{ .reason = reason, .codec = codec, .path_missing = path_missing };
+        const n = @min(tried.len, max_tried - @as(usize, @intFromBool(path_missing)));
         @memcpy(p.tried[0..n], tried[0..n]);
         p.tried_count = @intCast(n);
         return p;
@@ -249,7 +253,15 @@ pub const FallbackPrompt = struct {
     pub fn triedSlice(self: *const FallbackPrompt) []const ffmpeg_locator.Candidate {
         return self.tried[0..self.tried_count];
     }
+
+    /// 「探した場所」 lines: the tried places, and the `PATH` line when missing.
+    pub fn lineCount(self: *const FallbackPrompt) usize {
+        return self.tried_count + @intFromBool(self.path_missing);
+    }
 };
+
+/// 「探した場所」 line for a `PATH` without `ffmpeg.exe` (021 `contracts/messages.md` 4).
+pub const fallback_prompt_path_missing_line = "探した場所: PATH（ffmpeg.exe は見つかりませんでした）";
 
 /// Texts of the `confirm_fallback` modal (`012` contracts/gui-behavior.md 1).
 pub const fallback_prompt_title = "動画を書き出せません";
