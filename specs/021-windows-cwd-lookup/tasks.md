@@ -9,7 +9,7 @@
 ## 書き方
 
 - 形式: `- [ ] T001 [P] [US1] 説明（ファイルのパス）。根拠: FR・SC`。`[P]` は並べて進めてよいもの。`[US1]`〜`[US3]` は spec のユーザーストーリー（US1 ffmpeg、US2 PowerShell、US3 DLL）。
-- 1 つのブランチ（`021-windows-cwd-lookup`）で進める。US1・US2・US3 は触るファイルが重ならない（US1: `src/export/`・`src/export_config/`・`src/media/`・`src/mcp/`・`src/cli/`・`src/studio/`・`src/ui/`。US2: `src/platform/dialog.zig`。US3: `src/platform/dll_search.zig`・`src/main.zig`）。
+- 1 つのブランチ（`021-windows-cwd-lookup`）で進める。US1・US2・US3 は触るファイルが重ならない（US1: `src/export/`・`src/export_config/`・`src/media/`・`src/mcp/`・`src/cli/`・`src/studio/`・`src/ui/`。US2: `src/platform/dialog.zig`。US3: `src/platform/dll_search.zig`・`src/platform/root.zig`・`src/root.zig`・`src/main.zig`）。
 - ビルド・試験は docker の中で流す（`.refactor/scripts/zrun.sh`。同時に動く箱は 2 つまで、箱ごとに 4.5GiB）。ボリュームは `zvr-021-*`。
 - 行番号は 2026-12-19 の `699133e`。ずれていたら名前で探す。
 - 期待値を変えた試験は、名前と理由を末尾の「記録」に書く（SC-006）。
@@ -47,7 +47,7 @@
 
 - [ ] T008 [US1] `src/export/ffmpeg_locator.zig`: `Resolved` を足し、`resolve` が返す。Windows で PATH に無ければ候補を入れず `path_missing` を真にする（`research.md` 1 節・4 節）。T003 が緑。根拠: FR-001
 - [ ] T009 [US1] `src/export_config/export_config.zig`: 候補 0 件のエラー（`:747`）を外し、`ExportConfig.ffmpeg_path_missing`（`data-model.md`）を足す。T004 の `export_config` の部分が緑。根拠: FR-003
-- [ ] T010 [US1] `src/media/ffmpeg_job.zig`・`src/media/frame_sink.zig`: `chooseFfmpeg`・`checkVideoFfmpeg` に `windows: bool` を足し、起動の手前の確かめを入れる。製品の呼び出し元は `builtin.os.tag == .windows` を渡す（`builtin` を読むのは呼び出しの 1 か所）。T004・T005 が緑。根拠: FR-002・FR-003
+- [ ] T010 [US1] `src/media/ffmpeg_job.zig`: `chooseFfmpeg`・`checkVideoFfmpeg` に `windows: bool` を足し、起動の手前の確かめを入れる。製品の呼び出し元（`src/media/frame_sink.zig:226`、`src/studio/studio_host.zig:2779`・`:2795`）は `builtin.os.tag == .windows` を渡す。試験の呼び出し（`ffmpeg_job.zig`・`video_exporter.zig:538-562`）は `false` を渡し、期待値は変えない。T004・T005 が緑。根拠: FR-002・FR-003
 - [ ] T011 [US1] `src/mcp/tool_options.zig`: `writeTriedFfmpeg` に `path_missing` を足す。T006 が緑。根拠: FR-004
 - [ ] T012 [US1] `src/ui/ui_state.zig`・`src/ui/studio_overlay.zig`: `FallbackPrompt.path_missing` と「探した場所: PATH（…）」の行。T007 が緑。根拠: FR-004
 
@@ -81,8 +81,8 @@
 
 **Independent Test**: Linux では何もしないこと、Windows 向けのビルドが通ること（実機での見分けは `quickstart.md` 4 の注意のとおり）。
 
-- [ ] T019 [P] [US3] `src/platform/dll_search.zig`（新規）: `excludeWorkingDirectory()`。Windows では `extern "kernel32" fn SetDllDirectoryW(?[*:0]const u16) callconv(.winapi) BOOL` に空の文字列を渡し、失敗は捨てる。ほかの OS では何もしない。Linux で呼んで何も起きない試験を 1 つ置き、`src/root.zig` から試験に入るようにする。根拠: FR-007、`research.md` 6 節
-- [ ] T020 [US3] `src/main.zig`: `main` の最初の文で `zvr.dll_search.excludeWorkingDirectory()`（公開の名前は `src/root.zig` に合わせる）を呼ぶ。根拠: FR-007、`contracts/messages.md` 6
+- [ ] T019 [P] [US3] `src/platform/dll_search.zig`（新規。`src/platform/root.zig` から公開する）: `excludeWorkingDirectory()`。Windows では `extern "kernel32" fn SetDllDirectoryW(?[*:0]const u16) callconv(.winapi) BOOL` に空の文字列を渡し、失敗は捨てる。ほかの OS では何もしない。Linux で呼んで何も起きない試験を 1 つ置き、`zig build test` に入ることを確かめる。根拠: FR-007、`research.md` 6 節
+- [ ] T020 [US3] `src/root.zig`（`platform_dialog` などと同じ形で `platform_dll_search` を公開）・`src/main.zig`: `main` の最初の文で `zvr.platform_dll_search.excludeWorkingDirectory()` を呼ぶ。根拠: FR-007、`contracts/messages.md` 6
 
 **Checkpoint**: US3 だけで確かめられる。
 
