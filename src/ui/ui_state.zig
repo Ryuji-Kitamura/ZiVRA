@@ -90,6 +90,8 @@ pub const UiAction = union(enum) {
     set_comparison_layout: layer_manager.ComparisonLayoutMode,
     /// Comparison panel: switch Global Unified <-> Per-Layer color scale (`FR-010`).
     set_color_scale_mode: layer_manager.ColorScaleMode,
+    /// Comparison panel: switch Step Index <-> Time Value timeline sync (`018` FR-001).
+    set_time_sync: layer_manager.TimeSyncMode,
     /// Comparison panel: toggle Comparison HUD summary card (`FR-014`).
     toggle_compare_hud,
     /// Comparison summary card heading: the overlay folded or unfolded the
@@ -109,6 +111,10 @@ pub const UiAction = union(enum) {
     layer_set_opacity: LayerOpacityRequest,
     /// Layer row: nudge X translation offset (`dir = -1` or `+1`, `FR-013`).
     layer_nudge_offset_x: LayerOffsetNudge,
+    /// Layer row: nudge Y translation offset (`dir = -1` or `+1`, `018` FR-004).
+    layer_nudge_offset_y: LayerOffsetNudge,
+    /// Layer row: nudge Z translation offset (`dir = -1` or `+1`, `018` FR-004).
+    layer_nudge_offset_z: LayerOffsetNudge,
     /// Menu command only the host can run (`hostCommandAction`): quit, reset
     /// view, grid floor, bounding box, full screen (T074 runs it).
     command: menu_model.Command,

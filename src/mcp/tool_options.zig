@@ -104,6 +104,20 @@ pub fn colorScaleLabel(mode: layer_manager.ColorScaleMode) []const u8 {
     };
 }
 
+/// Parses `zvr_configure_comparison` `time_sync` values (`018` FR-001).
+pub fn parseTimeSync(text: []const u8) ?layer_manager.TimeSyncMode {
+    if (std.ascii.eqlIgnoreCase(text, "step") or std.ascii.eqlIgnoreCase(text, "step-index") or std.ascii.eqlIgnoreCase(text, "step_index")) return .step_index;
+    if (std.ascii.eqlIgnoreCase(text, "time") or std.ascii.eqlIgnoreCase(text, "time-value") or std.ascii.eqlIgnoreCase(text, "time_value")) return .time_value;
+    return null;
+}
+
+pub fn timeSyncLabel(mode: layer_manager.TimeSyncMode) []const u8 {
+    return switch (mode) {
+        .step_index => "step_index",
+        .time_value => "time_value",
+    };
+}
+
 /// Parses the `zvr_configure_layer` `color_mode` values `scalar` / `tint`.
 pub fn parseLayerColorMode(text: []const u8) ?layer_manager.LayerColorMode {
     if (std.ascii.eqlIgnoreCase(text, "scalar")) return .scalar_colormap;
