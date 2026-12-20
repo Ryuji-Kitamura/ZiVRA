@@ -42,14 +42,35 @@ pub const LayerColorMode = enum {
     solid_tint,
 };
 
+/// How multiple layers synchronize along the shared timeline (`018` FR-001).
+pub const TimeSyncMode = enum {
+    /// Default: synchronize by step index (`clampLocalStep`).
+    step_index,
+    /// Synchronize by physical time value (sorted union of visible finite times,
+    /// floor match per layer, pre-start hidden before first finite time, tail held).
+    time_value,
+};
+
 pub const ComparisonConfig = struct {
     layout: ComparisonLayoutMode = .overlay,
     color_scale: ColorScaleMode = .global_unified,
     show_compare_hud: bool = true,
+    /// Timeline synchronization mode (`018` FR-001).
+    time_sync: TimeSyncMode = .step_index,
     /// Column widths of the side-by-side panes (`013` FR-030). Only the GUI
     /// changes it; CLI and MCP keep the equal split (FR-031).
     pane_split: PaneSplit = .{},
 };
+
+/// Normalizes `Float32`-sourced timestamps through shortest decimal round-trip
+/// so `f32(0.1)` and `f64(0.1)` compare equal without breaking transitivity (`018` FR-001).
+pub fn canonicalTimeValue(t: f64, is_f32: bool) f64 {
+    if (!is_f32 or !std.math.isFinite(t)) return t;
+    const v32: f32 = @floatCast(t);
+    var buf: [32]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "{d}", .{v32}) catch return t;
+    return std.fmt.parseFloat(f64, txt) catch return t;
+}
 
 /// Column widths of the side-by-side panes as fractions of the area
 /// (`013` FR-030). Equal unless it was set for the visible layer count of now,
@@ -474,11 +495,30 @@ pub fn planSlotSync(
     const actions = try gpa.alloc(SlotSyncAction, count);
     errdefer gpa.free(actions);
 
-    const unified = lm.unifiedVisibleScalarRange();
-    const slice_bbox = lm.unionVisibleShiftedBBox();
+    var unified_min: f32 = std.math.inf(f32);
+    var unified_max: f32 = -std.math.inf(f32);
+    var any_scalar = false;
+    var slice_bbox: soa.BoundingBox = .empty;
+    for (lm.layers.items, 0..) |*layer, i| {
+        if (!layer.visible) continue;
+        if (lm.resolveLocalStep(i, lm.global_step) == null) continue;
+        if (layer.stats.has_scalar and std.math.isFinite(layer.stats.scalar_min) and std.math.isFinite(layer.stats.scalar_max)) {
+            unified_min = @min(unified_min, layer.stats.scalar_min);
+            unified_max = @max(unified_max, layer.stats.scalar_max);
+            any_scalar = true;
+        }
+        const sb = shiftedBoundingBox(layer.raw_bbox, layer.appearance.offset);
+        if (sb.isValid()) {
+            slice_bbox.include(sb.min[0], sb.min[1], sb.min[2]);
+            slice_bbox.include(sb.max[0], sb.max[1], sb.max[2]);
+        }
+    }
+    const unified: ?soa.ScalarRange = if (any_scalar) .{ .min = unified_min, .max = unified_max } else null;
 
     for (lm.layers.items, 0..) |*layer, i| {
-        const target = clampLocalStep(lm.global_step, layer.seq.stepCount());
+        const resolved = lm.resolveLocalStep(i, lm.global_step);
+        const target = resolved orelse 0;
+        const draw_visible = layer.visible and resolved != null;
         const local_range: soa.ScalarRange = if (layer.stats.has_scalar)
             .{ .min = layer.stats.scalar_min, .max = layer.stats.scalar_max }
         else
@@ -491,9 +531,9 @@ pub fn planSlotSync(
 
         actions[i] = .{
             .layer_index = i,
-            .visible = layer.visible,
+            .visible = draw_visible,
             .target_step = target,
-            .needs_mesh_upload = layer.visible and (force_all_visible or lm.needsUpload(i)),
+            .needs_mesh_upload = draw_visible and (force_all_visible or layer.uploaded_step == null or layer.uploaded_step.? != target),
             .effective_scalar_range = eff_range,
             .appearance = layer.appearance,
         };
@@ -562,6 +602,10 @@ pub const Layer = struct {
     /// The layer has no time axis of the name given last to
     /// `LayerManager.applyTimeAxisByName` and keeps the step order (`013` FR-032).
     time_axis_missing: bool = false,
+    /// True when the layer is hidden at the current `global_step` solely because
+    /// `time_value` sync has not yet reached its first finite timestamp (`018` FR-001).
+    /// Independent of `visible` (eye icon stays ON and Side-by-Side pane stays allocated).
+    pre_start_hidden: bool = false,
 
     fn deinit(self: *Layer, gpa: std.mem.Allocator) void {
         self.step_cache.clear(gpa);
@@ -581,6 +625,8 @@ pub const LayerManager = struct {
     global_step: u32 = 0,
     /// Multi-simulation comparison view configuration (`FR-010`, `FR-011`, `FR-014`).
     comparison: ComparisonConfig = .{},
+    /// Sorted unique finite canonical timestamps across visible layers for `time_value` sync (`018` FR-001).
+    time_timeline: std.ArrayList(f64) = .empty,
 
     pub const IndexError = error{IndexOutOfBounds};
 
@@ -590,6 +636,7 @@ pub const LayerManager = struct {
             layer.deinit(gpa);
         }
         self.layers.deinit(gpa);
+        self.time_timeline.deinit(gpa);
         self.* = .{};
     }
 
@@ -616,6 +663,101 @@ pub const LayerManager = struct {
             if (id != layer.seq.activeTimeAxis()) layer.seq.selectTimeAxis(id) catch {};
             layer.time_axis_missing = found == null;
         }
+        self.time_timeline.clearRetainingCapacity();
+    }
+
+    /// Rebuilds the cached sorted unique finite canonical timestamp union across all
+    /// visible layers that have the chosen time axis (`018` FR-001).
+    pub fn rebuildTimeTimeline(self: *LayerManager, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        self.time_timeline.clearRetainingCapacity();
+        if (self.comparison.time_sync != .time_value) {
+            for (self.layers.items) |*layer| layer.pre_start_hidden = false;
+            return;
+        }
+        for (self.layers.items) |*layer| {
+            if (!layer.visible or layer.time_axis_missing) continue;
+            for (layer.seq.entries) |e| {
+                const ct = canonicalTimeValue(e.time_value, e.time_float32);
+                if (std.math.isFinite(ct)) {
+                    try self.time_timeline.append(gpa, ct);
+                }
+            }
+        }
+        if (self.time_timeline.items.len > 1) {
+            std.mem.sort(f64, self.time_timeline.items, {}, std.sort.asc(f64));
+            var write: usize = 1;
+            for (self.time_timeline.items[1..]) |t| {
+                if (t != self.time_timeline.items[write - 1]) {
+                    self.time_timeline.items[write] = t;
+                    write += 1;
+                }
+            }
+            self.time_timeline.items.len = write;
+        }
+        self.clampGlobalStep();
+        self.refreshPreStartFlags();
+    }
+
+    /// Updates each layer's `pre_start_hidden` flag for the current `global_step`.
+    pub fn refreshPreStartFlags(self: *LayerManager) void {
+        for (self.layers.items, 0..) |*layer, i| {
+            layer.pre_start_hidden = self.comparison.time_sync == .time_value and
+                layer.visible and
+                self.resolveLocalStep(i, self.global_step) == null;
+        }
+    }
+
+    /// Switches timeline synchronization mode and returns the nearest position
+    /// matching the active layer's current time/step (`018` FR-001).
+    pub fn setTimeSyncMode(self: *LayerManager, gpa: std.mem.Allocator, mode: TimeSyncMode) error{OutOfMemory}!u32 {
+        const old_mode = self.comparison.time_sync;
+        const old_global = self.global_step;
+        if (old_mode == mode) {
+            try self.rebuildTimeTimeline(gpa);
+            return self.global_step;
+        }
+
+        const active_idx: ?usize = if (self.active_layer_index < self.layers.items.len and self.layers.items[self.active_layer_index].visible)
+            self.active_layer_index
+        else blk: {
+            for (self.layers.items, 0..) |l, i| {
+                if (l.visible) break :blk i;
+            }
+            break :blk null;
+        };
+
+        var anchor_local: u32 = 0;
+        var anchor_time: ?f64 = null;
+        if (active_idx) |ai| {
+            const al = &self.layers.items[ai];
+            const loc = self.resolveLocalStep(ai, old_global) orelse 0;
+            anchor_local = loc;
+            if (!al.time_axis_missing and loc < al.seq.entries.len) {
+                const e = al.seq.entries[loc];
+                const ct = canonicalTimeValue(e.time_value, e.time_float32);
+                if (std.math.isFinite(ct)) anchor_time = ct;
+            }
+        }
+
+        self.comparison.time_sync = mode;
+        try self.rebuildTimeTimeline(gpa);
+
+        const next_step: u32 = if (mode == .time_value and self.time_timeline.items.len > 0) blk: {
+            const t = anchor_time orelse break :blk 0;
+            var best_idx: usize = 0;
+            var best_dist: f64 = @abs(self.time_timeline.items[0] - t);
+            for (self.time_timeline.items[1..], 1..) |cand, gi| {
+                const dist = @abs(cand - t);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best_idx = gi;
+                }
+            }
+            break :blk @intCast(best_idx);
+        } else @min(anchor_local, self.globalTotalSteps() - 1);
+
+        self.setGlobalStep(next_step);
+        return self.global_step;
     }
 
     /// The time axis candidates (`013` FR-032): those of the visible layers in
@@ -679,6 +821,8 @@ pub const LayerManager = struct {
             .stats = .{ .step_count = @max(step_count, 1) },
         });
         self.next_id += 1;
+        self.time_timeline.clearRetainingCapacity();
+        if (self.comparison.time_sync == .time_value) self.rebuildTimeTimeline(gpa) catch {};
         self.clampGlobalStep();
         self.resetPaneSplitIfCountChanged(visible_before);
         return id;
@@ -793,7 +937,11 @@ pub const LayerManager = struct {
         const layer = &self.layers.items[index];
         const visible_before = self.visibleLayerCount();
         layer.visible = visible;
-        if (!visible) layer.uploaded_step = null;
+        if (!visible) {
+            layer.uploaded_step = null;
+            layer.pre_start_hidden = false;
+        }
+        self.time_timeline.clearRetainingCapacity();
         self.resetPaneSplitIfCountChanged(visible_before);
     }
 
@@ -861,12 +1009,18 @@ pub const LayerManager = struct {
         };
     }
 
+    /// Nudges layer `index`'s offset along `axis` (`0` = X, `1` = Y, `2` = Z) (`018` FR-004).
+    pub fn nudgeOffsetAxis(self: *LayerManager, index: usize, axis: u2, delta: f32) IndexError!void {
+        if (index >= self.layers.items.len) return error.IndexOutOfBounds;
+        if (axis > 2 or !std.math.isFinite(delta)) return;
+        var cur = self.layers.items[index].appearance.sanitizedOffset();
+        cur[axis] += delta;
+        self.layers.items[index].appearance.offset = cur;
+    }
+
     /// Nudges layer `index`'s X offset by `delta_x`.
     pub fn nudgeOffsetX(self: *LayerManager, index: usize, delta_x: f32) IndexError!void {
-        if (index >= self.layers.items.len) return error.IndexOutOfBounds;
-        if (!std.math.isFinite(delta_x)) return;
-        const cur = self.layers.items[index].appearance.sanitizedOffset();
-        self.layers.items[index].appearance.offset = .{ cur[0] + delta_x, cur[1], cur[2] };
+        return self.nudgeOffsetAxis(index, 0, delta_x);
     }
 
     /// Automatically arranges all visible layers side-by-side along +X without overlap (`FR-013`).
@@ -928,7 +1082,7 @@ pub const LayerManager = struct {
         var umax: f32 = -std.math.inf(f32);
         var any = false;
         for (self.layers.items) |*layer| {
-            if (!layer.visible or !layer.stats.has_scalar) continue;
+            if (!layer.visible or layer.pre_start_hidden or !layer.stats.has_scalar) continue;
             if (std.math.isFinite(layer.stats.scalar_min) and std.math.isFinite(layer.stats.scalar_max)) {
                 umin = @min(umin, layer.stats.scalar_min);
                 umax = @max(umax, layer.stats.scalar_max);
@@ -954,11 +1108,11 @@ pub const LayerManager = struct {
         return .{ .min = 0.0, .max = 1.0 };
     }
 
-    /// Returns the union of all visible layers' offset-shifted bounding boxes.
+    /// Returns the union of all visible (non-pre-start-hidden) layers' offset-shifted bounding boxes.
     pub fn unionVisibleShiftedBBox(self: *const LayerManager) soa.BoundingBox {
         var out: soa.BoundingBox = .empty;
         for (self.layers.items) |*layer| {
-            if (!layer.visible) continue;
+            if (!layer.visible or layer.pre_start_hidden) continue;
             const sb = shiftedBoundingBox(layer.raw_bbox, layer.appearance.offset);
             if (sb.isValid()) {
                 out.include(sb.min[0], sb.min[1], sb.min[2]);
@@ -968,8 +1122,45 @@ pub const LayerManager = struct {
         return out;
     }
 
-    /// Returns the shared timeline length `max(1, max_i stepCount_i)`.
+    const stack_timeline_cap = 4096;
+
+    fn computeStackTimeline(self: *const LayerManager, buf: *[stack_timeline_cap]f64) ?[]const f64 {
+        var n: usize = 0;
+        for (self.layers.items) |*layer| {
+            if (!layer.visible or layer.time_axis_missing) continue;
+            for (layer.seq.entries) |e| {
+                const ct = canonicalTimeValue(e.time_value, e.time_float32);
+                if (!std.math.isFinite(ct)) continue;
+                if (n >= buf.len) return null;
+                buf[n] = ct;
+                n += 1;
+            }
+        }
+        if (n == 0) return buf[0..0];
+        std.mem.sort(f64, buf[0..n], {}, std.sort.asc(f64));
+        var write: usize = 1;
+        for (buf[1..n]) |t| {
+            if (t != buf[write - 1]) {
+                buf[write] = t;
+                write += 1;
+            }
+        }
+        return buf[0..write];
+    }
+
+    /// Returns the shared timeline length:
+    /// - `step_index`: `max(1, max_i stepCount_i)`.
+    /// - `time_value`: unique finite canonical timestamps across visible layers (fallback to `step_index` if empty).
     pub fn globalTotalSteps(self: *const LayerManager) u32 {
+        if (self.comparison.time_sync == .time_value) {
+            if (self.time_timeline.items.len > 0) {
+                return @intCast(self.time_timeline.items.len);
+            }
+            var stack_buf: [stack_timeline_cap]f64 = undefined;
+            if (self.computeStackTimeline(&stack_buf)) |tl| {
+                if (tl.len > 0) return @intCast(tl.len);
+            }
+        }
         var total: u32 = 1;
         for (self.layers.items) |*layer| {
             total = @max(total, layer.seq.stepCount());
@@ -977,24 +1168,87 @@ pub const LayerManager = struct {
         return total;
     }
 
+    /// Returns the union timeline timestamp at `global_step` when in `time_value` sync mode
+    /// and a non-empty finite union timeline exists; otherwise `null` (`018` FR-001).
+    pub fn timelineTimeAt(self: *const LayerManager, global_step: u32) ?f64 {
+        if (self.comparison.time_sync != .time_value) return null;
+        if (self.time_timeline.items.len > 0) {
+            return self.time_timeline.items[@min(global_step, @as(u32, @intCast(self.time_timeline.items.len - 1)))];
+        }
+        var stack_buf: [stack_timeline_cap]f64 = undefined;
+        if (self.computeStackTimeline(&stack_buf)) |tl| {
+            if (tl.len > 0) {
+                return tl[@min(global_step, @as(u32, @intCast(tl.len - 1)))];
+            }
+        }
+        return null;
+    }
+
     /// Seeks the shared timeline, clamping `step` to `[0, globalTotalSteps() - 1]`.
     pub fn setGlobalStep(self: *LayerManager, step: u32) void {
         self.global_step = @min(step, self.globalTotalSteps() - 1);
+        self.refreshPreStartFlags();
     }
 
-    /// Returns the local step the layer at `index` shows at `global_step`.
-    pub fn localStep(self: *const LayerManager, index: usize, global_step: u32) u32 {
+    const FloorLookup = union(enum) {
+        /// No finite timestamps exist in the layer (caller falls back to `clampLocalStep`).
+        no_finite_times,
+        /// Every finite timestamp in the layer is strictly greater than `target_t` (pre-start hidden).
+        pre_start,
+        /// Step index of the latest finite time `<= target_t` (tail held after end).
+        step: u32,
+    };
+
+    fn resolveFloorStep(entries: []const dataset_sequence.TimestepEntry, target_t: f64) FloorLookup {
+        var has_finite = false;
+        var best_idx: ?u32 = null;
+        var best_t: f64 = -std.math.inf(f64);
+
+        for (entries, 0..) |e, i| {
+            const ct = canonicalTimeValue(e.time_value, e.time_float32);
+            if (!std.math.isFinite(ct)) continue;
+            has_finite = true;
+            if (ct <= target_t) {
+                if (best_idx == null or ct >= best_t) {
+                    best_idx = @intCast(i);
+                    best_t = ct;
+                }
+            }
+        }
+        if (!has_finite) return .no_finite_times;
+        if (best_idx) |idx| return .{ .step = idx };
+        return .pre_start;
+    }
+
+    /// Resolves the local step for layer `index` at `global_step` (`018` FR-001).
+    /// Returns `null` when the layer is pre-start hidden in `time_value` mode.
+    pub fn resolveLocalStep(self: *const LayerManager, index: usize, global_step: u32) ?u32 {
         if (index >= self.layers.items.len) return 0;
-        return clampLocalStep(global_step, self.layers.items[index].seq.stepCount());
+        const layer = &self.layers.items[index];
+        if (self.comparison.time_sync == .time_value and !layer.time_axis_missing) {
+            if (self.timelineTimeAt(global_step)) |target_t| {
+                return switch (resolveFloorStep(layer.seq.entries, target_t)) {
+                    .step => |s| s,
+                    .pre_start => null,
+                    .no_finite_times => clampLocalStep(global_step, layer.seq.stepCount()),
+                };
+            }
+        }
+        return clampLocalStep(global_step, layer.seq.stepCount());
     }
 
-    /// Returns `true` when the layer at `index` is visible and its uploaded step differs
-    /// from its local step at the current `global_step`.
+    /// Returns the local step the layer at `index` shows at `global_step` (0 when pre-start hidden).
+    pub fn localStep(self: *const LayerManager, index: usize, global_step: u32) u32 {
+        return self.resolveLocalStep(index, global_step) orelse 0;
+    }
+
+    /// Returns `true` when the layer at `index` is visible, not pre-start hidden,
+    /// and its uploaded step differs from its target local step at `global_step`.
     pub fn needsUpload(self: *const LayerManager, index: usize) bool {
         if (index >= self.layers.items.len) return false;
         const layer = &self.layers.items[index];
         if (!layer.visible) return false;
-        const target = clampLocalStep(self.global_step, layer.seq.stepCount());
+        const target = self.resolveLocalStep(index, self.global_step) orelse return false;
         const uploaded = layer.uploaded_step orelse return true;
         return uploaded != target;
     }
@@ -1922,4 +2176,89 @@ test "015 FR-009: Layer.seq_gen starts at 0 and increments on every replaceSeq" 
     const new_seq2 = try testSequence(gpa, 1);
     try mgr.replaceSeq(gpa, 0, new_seq2, null);
     try std.testing.expectEqual(@as(u64, 2), mgr.layers.items[0].seq_gen);
+}
+
+test "018 FR-001/FR-004: time_value union timeline, Float32 canonical equality, pre-start hiding, mode switch, and 3-axis nudge" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+
+    // Layer 0: Float64 [0.0, 0.1, 0.2, 0.3]
+    var seq_a = try testSequence(gpa, 4);
+    seq_a.entries[0].time_value = 0.0;
+    seq_a.entries[1].time_value = 0.1;
+    seq_a.entries[2].time_value = 0.2;
+    seq_a.entries[3].time_value = 0.3;
+    _ = try mgr.addLayer(gpa, seq_a, "a", "a");
+    mgr.layers.items[0].stats = .{ .has_scalar = true, .scalar_min = 0.0, .scalar_max = 10.0 };
+    mgr.layers.items[0].raw_bbox = .{ .min = .{ 0, 0, 0 }, .max = .{ 1, 1, 1 } };
+
+    // Layer 1: Float32-sourced [0.1, 0.2] -> starts at 0.1 (pre-start hidden at t=0.0!)
+    // and Float32 0.1 must unify with Float64 0.1.
+    var seq_b = try testSequence(gpa, 2);
+    seq_b.entries[0].time_value = @as(f64, @as(f32, 0.1));
+    seq_b.entries[0].time_float32 = true;
+    seq_b.entries[1].time_value = @as(f64, @as(f32, 0.2));
+    seq_b.entries[1].time_float32 = true;
+    _ = try mgr.addLayer(gpa, seq_b, "b", "b");
+    mgr.layers.items[1].stats = .{ .has_scalar = true, .scalar_min = -50.0, .scalar_max = 100.0 };
+    mgr.layers.items[1].raw_bbox = .{ .min = .{ 10, 0, 0 }, .max = .{ 20, 1, 1 } };
+
+    // Layer 2: NaN-only + missing axis fallback.
+    var seq_c = try testSequence(gpa, 2);
+    seq_c.entries[0].time_value = std.math.nan(f64);
+    seq_c.entries[1].time_value = std.math.inf(f64);
+    _ = try mgr.addLayer(gpa, seq_c, "c", "c");
+
+    // Default is step_index.
+    try std.testing.expectEqual(TimeSyncMode.step_index, mgr.comparison.time_sync);
+    try std.testing.expectEqual(@as(u32, 4), mgr.globalTotalSteps());
+
+    // Switch from step 1 of layer 0 (t=0.1) to time_value -> union = [0.0, 0.1, 0.2, 0.3] (NOT 5 or 6!).
+    mgr.setGlobalStep(1);
+    const landed = try mgr.setTimeSyncMode(gpa, .time_value);
+    try std.testing.expectEqual(@as(u32, 4), mgr.globalTotalSteps());
+    try std.testing.expectEqual(@as(u32, 1), landed);
+    try std.testing.expectEqual(@as(?f64, 0.1), mgr.timelineTimeAt(1));
+
+    // At t=0.0: layer 1 is pre-start hidden (visible flag stays ON, excluded from unified scale & bbox).
+    mgr.setGlobalStep(0);
+    try std.testing.expect(mgr.layers.items[1].visible);
+    try std.testing.expect(mgr.layers.items[1].pre_start_hidden);
+    try std.testing.expectEqual(@as(?u32, 0), mgr.resolveLocalStep(0, 0));
+    try std.testing.expectEqual(@as(?u32, null), mgr.resolveLocalStep(1, 0));
+    try std.testing.expectEqual(@as(?u32, 0), mgr.resolveLocalStep(2, 0)); // NaN-only fallback
+    const ur0 = mgr.unifiedVisibleScalarRange().?;
+    try std.testing.expectEqual(@as(f32, 0.0), ur0.min);
+    try std.testing.expectEqual(@as(f32, 10.0), ur0.max);
+    try std.testing.expectEqual(@as(f32, 1.0), mgr.unionVisibleShiftedBBox().max[0]);
+
+    var plan0 = try planSlotSync(gpa, &mgr, 3, false);
+    defer plan0.deinit(gpa);
+    try std.testing.expect(plan0.actions[0].visible);
+    try std.testing.expect(!plan0.actions[1].visible);
+    try std.testing.expectEqual(@as(usize, 3), mgr.visibleLayerCount()); // Side-by-Side panes stay allocated
+
+    // At t=0.1: layer 1 becomes active at step 0 (Float32 == Float64!).
+    mgr.setGlobalStep(1);
+    try std.testing.expect(!mgr.layers.items[1].pre_start_hidden);
+    try std.testing.expectEqual(@as(?u32, 0), mgr.resolveLocalStep(1, 1));
+    try std.testing.expectEqual(@as(f32, 100.0), mgr.unifiedVisibleScalarRange().?.max);
+
+    // At t=0.3: layer 1 holds tail step 1.
+    mgr.setGlobalStep(3);
+    try std.testing.expectEqual(@as(?u32, 1), mgr.resolveLocalStep(1, 3));
+
+    // Switch back to step_index follows active layer's local step (3).
+    const back = try mgr.setTimeSyncMode(gpa, .step_index);
+    try std.testing.expectEqual(@as(u32, 3), back);
+    try std.testing.expect(!mgr.layers.items[1].pre_start_hidden);
+
+    // 3-axis offset nudge + reset.
+    try mgr.nudgeOffsetAxis(0, 0, 1.0);
+    try mgr.nudgeOffsetAxis(0, 1, -2.5);
+    try mgr.nudgeOffsetAxis(0, 2, 3.25);
+    try std.testing.expectEqual([3]f32{ 1.0, -2.5, 3.25 }, mgr.layers.items[0].appearance.offset);
+    mgr.resetLayerOffsets();
+    try std.testing.expectEqual([3]f32{ 0.0, 0.0, 0.0 }, mgr.layers.items[0].appearance.offset);
 }

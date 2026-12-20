@@ -383,6 +383,10 @@ const apply_common_scalar_label = overlay_texts.apply_common_scalar_label;
 const auto_space_label = overlay_texts.auto_space_label;
 const reset_offsets_label = overlay_texts.reset_offsets_label;
 const offset_nudge_labels = overlay_texts.offset_nudge_labels;
+const offset_nudge_y_labels = overlay_texts.offset_nudge_y_labels;
+const offset_nudge_z_labels = overlay_texts.offset_nudge_z_labels;
+const time_sync_title = overlay_texts.time_sync_title;
+const time_sync_labels = overlay_texts.time_sync_labels;
 const layer_stats_format = overlay_texts.layer_stats_format;
 const layer_stats_unread = overlay_texts.layer_stats_unread;
 const right_section_titles = overlay_texts.right_section_titles;
@@ -3212,6 +3216,9 @@ pub const StudioOverlay = struct {
             .compare_color_scale => return .{
                 .set_color_scale_mode = if (hit.index == 0) .global_unified else .per_layer,
             },
+            .compare_time_sync => return .{
+                .set_time_sync = if (hit.index == 0) .step_index else .time_value,
+            },
             .compare_common_scalar => return .apply_common_scalar,
             .compare_auto_space => return .layers_auto_space_x,
             .compare_reset_offset => return .layers_reset_offsets,
@@ -3240,6 +3247,18 @@ pub const StudioOverlay = struct {
                 const item = hit.index / 2;
                 const dir: i8 = if (hit.index % 2 == 0) -1 else 1;
                 if (layerIdAt(state, item)) |id| return .{ .layer_nudge_offset_x = .{ .id = id, .dir = dir } };
+                return .none;
+            },
+            .layer_offset_nudge_y => {
+                const item = hit.index / 2;
+                const dir: i8 = if (hit.index % 2 == 0) -1 else 1;
+                if (layerIdAt(state, item)) |id| return .{ .layer_nudge_offset_y = .{ .id = id, .dir = dir } };
+                return .none;
+            },
+            .layer_offset_nudge_z => {
+                const item = hit.index / 2;
+                const dir: i8 = if (hit.index % 2 == 0) -1 else 1;
+                if (layerIdAt(state, item)) |id| return .{ .layer_nudge_offset_z = .{ .id = id, .dir = dir } };
                 return .none;
             },
             .toast_undo => return .undo_layer_change,
@@ -3837,26 +3856,18 @@ pub const StudioOverlay = struct {
         try self.emitIconAA(.help_circle, r.x + r.w * 0.5, r.y + r.h * 0.5, 14.0, style.content);
     }
 
-    /// `text` broken into lines no wider than `max_w`, by the glyph advances.
-    fn wrapByAdvance(self: *StudioOverlay, text: []const u8, px: u16, max_w: f32, out: [][]const u8) !usize {
-        var count: usize = 0;
-        var line_start: usize = 0;
-        var w: f32 = 0.0;
-        var idx: usize = 0;
-        while (idx < text.len) {
-            const cp_start = idx;
-            _ = nextUtf8Codepoint(text, &idx);
-            const cw = (try self.measureText(text[cp_start..idx], px, false)).width;
-            if (w + cw > max_w and cp_start > line_start and count + 1 < out.len) {
-                out[count] = text[line_start..cp_start];
-                count += 1;
-                line_start = cp_start;
-                w = 0.0;
-            }
-            w += cw;
+    const AdvanceWidth = struct {
+        overlay: *StudioOverlay,
+        px: u16,
+        pub fn width(self: @This(), bytes: []const u8) !f32 {
+            return (try self.overlay.measureText(bytes, self.px, false)).width;
         }
-        out[count] = text[line_start..];
-        return count + 1;
+    };
+
+    /// `text` broken into lines no wider than `max_w`, by the glyph advances
+    /// and the line-break rules of `overlay_logic.wrapWith`.
+    fn wrapByAdvance(self: *StudioOverlay, text: []const u8, px: u16, max_w: f32, out: [][]const u8) !usize {
+        return overlay_logic.wrapWith(text, max_w, out, AdvanceWidth{ .overlay = self, .px = px });
     }
 
     /// A `w` x `h` tip by `q` (`data-model.md` 5.2): below right, turned to
@@ -4162,9 +4173,15 @@ pub const StudioOverlay = struct {
         reset_offset: Rect,
         nudge_head: Rect,
         nudge_row: Rect,
+        nudge_y_head: Rect,
+        nudge_y_row: Rect,
+        nudge_z_head: Rect,
+        nudge_z_row: Rect,
         compare_head: Rect,
         scale_head: Rect,
         scale_row: Rect,
+        time_sync_head: Rect,
+        time_sync_row: Rect,
         common_scalar: Rect,
         /// Top of the full-width lines between the sections (`013` FR-023):
         /// below 比較モード, above 位置調整, above 比較設定.
@@ -4215,11 +4232,17 @@ pub const StudioOverlay = struct {
         it.auto_space = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
         it.reset_offset = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
         it.nudge_head = c.take(left_sub_h * offset_h, 0.0);
-        it.nudge_row = c.take(left_ctrl_h * offset_h, 0.0);
+        it.nudge_row = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
+        it.nudge_y_head = c.take(left_sub_h * offset_h, 0.0);
+        it.nudge_y_row = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
+        it.nudge_z_head = c.take(left_sub_h * offset_h, 0.0);
+        it.nudge_z_row = c.take(left_ctrl_h * offset_h, 0.0);
         it.rules[2] = c.rule();
         it.compare_head = c.take(left_section_header_h, 0.0);
         it.scale_head = c.take(left_sub_h * compare_h, 0.0);
         it.scale_row = c.take(left_ctrl_h * compare_h, left_gap * compare_h);
+        it.time_sync_head = c.take(left_sub_h * compare_h, 0.0);
+        it.time_sync_row = c.take(left_ctrl_h * compare_h, left_gap * compare_h);
         it.common_scalar = c.take(left_ctrl_h * compare_h, 0.0);
         it.bottom = c.y + left_body_pad_bottom;
         return it;
@@ -4336,10 +4359,19 @@ pub const StudioOverlay = struct {
             for (0..2) |k| {
                 if (v.visit(WidgetId.at(.layer_offset_nudge, a * 2 + k), slotRect(it.nudge_row, 2, k, 60.0), active == null)) |r| return r;
             }
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.layer_offset_nudge_y, a * 2 + k), slotRect(it.nudge_y_row, 2, k, 60.0), active == null)) |r| return r;
+            }
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.layer_offset_nudge_z, a * 2 + k), slotRect(it.nudge_z_row, 2, k, 60.0), active == null)) |r| return r;
+            }
         }
         if (!it.folded.get(.compare_settings)) {
             for (0..2) |k| {
                 if (v.visit(WidgetId.at(.compare_color_scale, k), slotRect(it.scale_row, 2, k, slot_no_cap), cmp_off)) |r| return r;
+            }
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.compare_time_sync, k), slotRect(it.time_sync_row, 2, k, slot_no_cap), cmp_off)) |r| return r;
             }
             if (v.visit(.{ .kind = .compare_common_scalar }, it.common_scalar, cmp_off)) |r| return r;
         }
@@ -4521,9 +4553,19 @@ pub const StudioOverlay = struct {
             const active = activeLayerIndex(state);
             try self.emitTextVCenteredLeft(it.nudge_head, 0.0, "X のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
             const a = active orelse 0;
-            const shifted = if (active) |i| @abs(state.layers[i].offset[0]) > 1e-4 else false;
+            const shifted_x = if (active) |i| @abs(state.layers[i].offset[0]) > 1e-4 else false;
             for (offset_nudge_labels, 0..) |nl, k| {
-                try self.emitControl(slotRect(it.nudge_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge, a * 2 + k), .control, .{ .active = shifted, .disabled = active == null }, nl, null, 11);
+                try self.emitControl(slotRect(it.nudge_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge, a * 2 + k), .control, .{ .active = shifted_x, .disabled = active == null }, nl, null, 11);
+            }
+            try self.emitTextVCenteredLeft(it.nudge_y_head, 0.0, "Y のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
+            const shifted_y = if (active) |i| @abs(state.layers[i].offset[1]) > 1e-4 else false;
+            for (offset_nudge_y_labels, 0..) |nl, k| {
+                try self.emitControl(slotRect(it.nudge_y_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge_y, a * 2 + k), .control, .{ .active = shifted_y, .disabled = active == null }, nl, null, 11);
+            }
+            try self.emitTextVCenteredLeft(it.nudge_z_head, 0.0, "Z のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
+            const shifted_z = if (active) |i| @abs(state.layers[i].offset[2]) > 1e-4 else false;
+            for (offset_nudge_z_labels, 0..) |nl, k| {
+                try self.emitControl(slotRect(it.nudge_z_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge_z, a * 2 + k), .control, .{ .active = shifted_z, .disabled = active == null }, nl, null, 11);
             }
         }
 
@@ -4537,6 +4579,13 @@ pub const StudioOverlay = struct {
                 scale_seg[k] = .{ .rect = slotRect(it.scale_row, 2, k, slot_no_cap), .id = WidgetId.at(.compare_color_scale, k), .label = lbl, .selected = state.comparison.color_scale == scale_modes[k], .disabled = cmp_off };
             }
             try self.emitSegmented(&scale_seg, 11);
+            try self.emitTextVCenteredLeft(it.time_sync_head, 0.0, time_sync_title, 12, cmp_color, false);
+            const sync_modes = [_]layer_manager.TimeSyncMode{ .step_index, .time_value };
+            var sync_seg: [2]SegmentChoice = undefined;
+            for (time_sync_labels, 0..) |lbl, k| {
+                sync_seg[k] = .{ .rect = slotRect(it.time_sync_row, 2, k, slot_no_cap), .id = WidgetId.at(.compare_time_sync, k), .label = lbl, .selected = state.comparison.time_sync == sync_modes[k], .disabled = cmp_off };
+            }
+            try self.emitSegmented(&sync_seg, 11);
             try self.emitControl(it.common_scalar, .{ .kind = .compare_common_scalar }, .control, .{ .disabled = cmp_off }, apply_common_scalar_label, null, 12);
         }
 
@@ -7053,7 +7102,7 @@ pub const StudioOverlay = struct {
         const anim_row = exportAnimRowRect(c);
         try self.emitExportRowLabelHelp(c, anim_row, "動き", .export_motion);
         if (s.format.kind() == .still) {
-            try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画は、今のステップを 1 枚書き出します", 12, t.text_secondary, false);
+            try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画では今のステップを 1 枚書き出します", 12, t.text_secondary, false);
         } else {
             const shown = effectiveAnimMode(s.anim_choice, state.total_steps);
             var anim_seg: [gui_anim_labels.len]SegmentChoice = undefined;
@@ -9589,7 +9638,7 @@ fn t079CheckRows(o: *StudioOverlay, verts: []const UiVertex, state: UiSnapshotSt
     // 「動き」: three choices of 120, or the note for still images.
     fails += try t079ExpectText(o, verts, tag, g.label(f.motion), scale, "動き", 12);
     if (s.format.kind() == .still) {
-        fails += try t079ExpectText(o, verts, tag, g.row(f.motion), scale, "静止画は、今のステップを 1 枚書き出します", 12);
+        fails += try t079ExpectText(o, verts, tag, g.row(f.motion), scale, "静止画では今のステップを 1 枚書き出します", 12);
     } else {
         fails += t079ExpectChoices(o, tag, .export_anim_mode, gui_anim_labels.len, g.row(f.motion), t079_motion_w, t079_motion_w);
     }
@@ -10109,7 +10158,7 @@ test "export modal motion row: three choices for moving formats, one selected; a
                 const verts = try overlay.buildVertices(state);
                 const row = StudioOverlay.exportAnimRowRect(card);
                 if (format.kind() == .still) {
-                    // No choices; 「静止画は、今のステップを 1 枚書き出します」 in their place.
+                    // No choices; 「静止画では今のステップを 1 枚書き出します」 in their place.
                     for (0..3) |k| {
                         const r = StudioOverlay.exportAnimRect(card, k);
                         try std.testing.expect(!hasFillColor(verts, r, active) and !hasFillColor(verts, r, idle));
@@ -10834,6 +10883,76 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
     try std.testing.expect(scrim.action == .none and scrim.visual_changed);
     try std.testing.expectEqual(ExportModalPhase.configuring, overlay.exportModalPhase());
     try t063Invariants(&overlay);
+}
+
+test "023 FR-013: with the real font the marks take no width and add no vertices" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.frame_scale = 1.0;
+    const plain = "切り替え";
+    const marked = [_][]const u8{ "切り\u{2060}替え", "切り\u{200B}替え" };
+    const plain_w = (try overlay.measureText(plain, 12, false)).width;
+    const box = Rect{ .x = 10.0, .y = 10.0, .w = 200.0, .h = 20.0 };
+    overlay.vertices.clearRetainingCapacity();
+    try overlay.emitTextVCenteredLeft(box, 0.0, plain, 12, .{ 1, 1, 1, 1 }, false);
+    const plain_v = overlay.vertices.items.len;
+    try std.testing.expect(plain_v > 0);
+    for (marked) |m| {
+        try std.testing.expectEqual(plain_w, (try overlay.measureText(m, 12, false)).width);
+        overlay.vertices.clearRetainingCapacity();
+        try overlay.emitTextVCenteredLeft(box, 0.0, m, 12, .{ 1, 1, 1, 1 }, false);
+        try std.testing.expectEqual(plain_v, overlay.vertices.items.len);
+    }
+}
+
+test "023 SC-006: the wrapped GUI texts stay within the line limits of their places" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.frame_scale = 1.0;
+    var lines: [32][]const u8 = undefined;
+
+    // Help tips: title and body together in 12 lines of the widest tip.
+    const tip_inner = tip_max_w - tip_pad * 2.0;
+    for (std.enums.values(help_texts.HelpTopic)) |topic| {
+        const nt = try overlay.wrapByAdvance(help_texts.title(topic), tip_title_px, tip_inner, &lines);
+        const nb = try overlay.wrapByAdvance(help_texts.body(topic), tip_body_px, tip_inner, &lines);
+        if (nt + nb > tip_max_lines) std.debug.print("023 SC-006: tip {s}: {d} lines\n", .{ @tagName(topic), nt + nb });
+        try std.testing.expect(nt + nb <= tip_max_lines);
+    }
+
+    // Welcome: heading and note in 4 lines each at the narrowest card
+    // (`welcome_min_w` 240 minus `welcome_pad` 20 on each side).
+    try std.testing.expect(wrapLineCount(overlay_texts.welcome_heading_text, welcome_heading_px, 200.0) <= welcome_max_lines);
+    try std.testing.expect(wrapLineCount(overlay_texts.welcome_note_text, welcome_note_px, 200.0) <= welcome_max_lines);
+
+    const state = testState(true, false, 10);
+    const layout = overlay.computeLayout(state);
+    // The text width of the result card (`text_box` in the result modals).
+    const result_w = layout.export_result_card.w - 40.0;
+
+    // Result and failure texts: 4 lines (`banner_max_lines`).
+    const results = [_][]const u8{
+        "保存しました: /home/user/simulation/results/run01_frames/",
+        "出力の拡張子から形式を決められません: C:\\data\\out.xyz（UnknownOutputExtension）。--format で形式を指定してください。",
+    };
+    for (results) |text| try std.testing.expect(wrapByEstimate(text, banner_path_px, result_w, &lines) <= banner_max_lines);
+
+    // The completion warning: 3 lines without 「…」 for numbers of 9 digits.
+    const warning = "ベクター SVG の要素が上限を超えました（123,456,789 > 25,000）。ベクターのまま書き出しましたが、開くのに時間がかかることがあります。";
+    try std.testing.expect(wrapByEstimate(warning, 12, result_w, &lines) <= 3);
+
+    // The codec warnings of the export modal: the 2 lines of `emitWarningLines`.
+    const warn_w = StudioOverlay.exportWarningRect(layout.export_card).w;
+    try std.testing.expect(wrapByEstimate(export_config.codecWarning(.mp4, .h264).?, 12, warn_w, &lines) <= 2);
+    try std.testing.expect(wrapByEstimate("WebM では VP9・AV1 だけを選べます", 12, warn_w, &lines) <= 2);
 }
 
 test "export completion modal shows the vector SVG warning in 3 lines on a 248 card; none keeps the 008 modal (T033)" {
@@ -12412,21 +12531,30 @@ test "StudioOverlay side-by-side pane badge moves clear of open cards" {
 //   export_modal         0xa59544e591db3d14
 //   completed            0x5686a6661a452920
 //   completed_warning    0x6002073e75b8ea1c
-const sc0085_hash_welcome: u64 = 0xa3bceb45f08f5b44;
-const sc0085_hash_main_variables: u64 = 0xacc1b6de2feee57e;
-const sc0085_hash_display_fps_banner: u64 = 0x621abc9a569f4b4b;
+/// 023 (T021) changed this screen on purpose: the left panel note breaks at
+/// phrase boundaries (「ここに|データの」, not 「ここにデー|タの」). Value before 023:
+/// 0xa3bceb45f08f5b44.
+const sc0085_hash_welcome: u64 = 0x34743f9ef36b1b6a;
+// 018 (T011): left panel added time-sync segmented control and Y/Z offset
+// nudges; hashes updated intentionally where the left panel is drawn.
+const sc0085_hash_main_variables: u64 = 18188541168497166410;
+const sc0085_hash_display_fps_banner: u64 = 362796020561516724;
 /// 012 (T022・T026) changed this screen on purpose: the left panel button reads
 /// 「比較サマリ」, the summary heading has its fold triangle and each layer row
 /// its tint dot (the name 14 px right). Value before 012: 0xe6493daa8701b53b.
-const sc0085_hash_layers_side_by_side: u64 = 0x242cf2c0bcf30b45;
-const sc0085_hash_export_modal: u64 = 0x591cd3f950d4dc87;
-const sc0085_hash_picker: u64 = 0x6d8861619a883f1a;
-const sc0085_hash_exporting: u64 = 0x439eba557bf16fb5;
-const sc0085_hash_completed: u64 = 0xc591f9934cf2ce9d;
-const sc0085_hash_failed: u64 = 0x17386e0121f47431;
+const sc0085_hash_layers_side_by_side: u64 = 0xbc2922c30b9e8b70;
+const sc0085_hash_export_modal: u64 = 0xac825d2fdf19ae5e;
+/// 023 (T021): the left panel note behind the picker changed as in
+/// `sc0085_hash_welcome`. Value before 023: 0x6d8861619a883f1a.
+const sc0085_hash_picker: u64 = 0xee526b93c75803b0;
+const sc0085_hash_exporting: u64 = 0x33b38bec229b2943;
+const sc0085_hash_completed: u64 = 0x2bcb6169926a1f37;
+const sc0085_hash_failed: u64 = 0xd5d69241e1294834;
 /// 009 (T033 / T038): the completion modal with the vector SVG warning, a new
-/// screen (not one of the nine above). Taken by T038.
-const sc0085_hash_completed_warning: u64 = 0x4aa3000a7a04d198;
+/// screen (not one of the nine above). Taken by T038. 023 (T021) changed it on
+/// purpose: the warning breaks before 「書き出しました」, not inside it. Value
+/// before 023 (with 018): 15166222353431497099.
+const sc0085_hash_completed_warning: u64 = 1961315819768675195;
 
 /// Folds the vertices field by field (no padding bytes) into a Wyhash.
 fn sc0085VertexHash(verts: []const UiVertex) u64 {
@@ -13721,6 +13849,7 @@ const Sc0111Op = union(enum) {
     compare_hud,
     compare_layout: layer_manager.ComparisonLayoutMode,
     compare_scale: layer_manager.ColorScaleMode,
+    compare_time_sync: layer_manager.TimeSyncMode,
     common_scalar,
     auto_space,
     reset_offsets,
@@ -13735,6 +13864,8 @@ const Sc0111Op = union(enum) {
     layer_tint: struct { pos: usize, palette: usize },
     layer_opacity: struct { pos: usize, k: usize },
     layer_nudge: struct { pos: usize, dir: i8 },
+    layer_nudge_y: struct { pos: usize, dir: i8 },
+    layer_nudge_z: struct { pos: usize, dir: i8 },
     toast_undo,
     banner_close,
     picker_open_folder,
@@ -13833,6 +13964,8 @@ const sc011_1_ops = [_]Sc0111Row{
     .{ .name = "比較 並べて比較", .op = .{ .compare_layout = .side_by_side }, .want = .{ .set_comparison_layout = .side_by_side } },
     .{ .name = "色の範囲 共通", .op = .{ .compare_scale = .global_unified }, .want = .{ .set_color_scale_mode = .global_unified } },
     .{ .name = "色の範囲 レイヤーごと", .op = .{ .compare_scale = .per_layer }, .want = .{ .set_color_scale_mode = .per_layer } },
+    .{ .name = "時刻の合わせ方 ステップ番号", .op = .{ .compare_time_sync = .step_index }, .want = .{ .set_time_sync = .step_index } },
+    .{ .name = "時刻の合わせ方 時刻値", .op = .{ .compare_time_sync = .time_value }, .want = .{ .set_time_sync = .time_value } },
     .{ .name = "同じ変数にそろえる", .op = .common_scalar, .want = .apply_common_scalar },
     .{ .name = "X 方向に並べる", .op = .auto_space, .want = .layers_auto_space_x },
     .{ .name = "ずらしを戻す", .op = .reset_offsets, .want = .layers_reset_offsets },
@@ -13859,6 +13992,10 @@ const sc011_1_ops = [_]Sc0111Row{
     .{ .name = "レイヤーの不透明度 25%", .op = .{ .layer_opacity = .{ .pos = 1, .k = 3 } }, .want = .{ .layer_set_opacity = .{ .id = 12, .opacity = 0.25 } } },
     .{ .name = "レイヤーを -X へずらす", .op = .{ .layer_nudge = .{ .pos = 1, .dir = -1 } }, .want = .{ .layer_nudge_offset_x = .{ .id = 12, .dir = -1 } } },
     .{ .name = "レイヤーを +X へずらす", .op = .{ .layer_nudge = .{ .pos = 1, .dir = 1 } }, .want = .{ .layer_nudge_offset_x = .{ .id = 12, .dir = 1 } } },
+    .{ .name = "レイヤーを -Y へずらす", .op = .{ .layer_nudge_y = .{ .pos = 1, .dir = -1 } }, .want = .{ .layer_nudge_offset_y = .{ .id = 12, .dir = -1 } } },
+    .{ .name = "レイヤーを +Y へずらす", .op = .{ .layer_nudge_y = .{ .pos = 1, .dir = 1 } }, .want = .{ .layer_nudge_offset_y = .{ .id = 12, .dir = 1 } } },
+    .{ .name = "レイヤーを -Z へずらす", .op = .{ .layer_nudge_z = .{ .pos = 1, .dir = -1 } }, .want = .{ .layer_nudge_offset_z = .{ .id = 12, .dir = -1 } } },
+    .{ .name = "レイヤーを +Z へずらす", .op = .{ .layer_nudge_z = .{ .pos = 1, .dir = 1 } }, .want = .{ .layer_nudge_offset_z = .{ .id = 12, .dir = 1 } } },
     // トースト・書き出しのバナー
     .{ .name = "削除のトースト［元に戻す］", .op = .toast_undo, .want = .undo_layer_change },
     .{ .name = "書き出しのバナーの［×］", .op = .banner_close, .want = .none, .after = .banner_closed },
@@ -13912,7 +14049,7 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         // 013 T025: 背景 and テーマ are the preferences' (the Display Settings card is gone).
         .background => overlay.openPreferences(.display),
         .theme => overlay.openPreferences(.general),
-        .compare_hud, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_row, .layer_eye, .layer_remove, .layer_repr, .layer_color_mode, .layer_tint, .layer_opacity, .layer_nudge => overlay.layer_panel_open = true,
+        .compare_hud, .compare_layout, .compare_scale, .compare_time_sync, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_row, .layer_eye, .layer_remove, .layer_repr, .layer_color_mode, .layer_tint, .layer_opacity, .layer_nudge, .layer_nudge_y, .layer_nudge_z => overlay.layer_panel_open = true,
         .fps_option => overlay.fps_popup_open = true,
         .banner_close => try overlay.showExportBanner("/data/exports/zvr_export_frames", .ffmpeg_not_found),
         .picker_open_folder, .picker_select_folder, .picker_file_row, .picker_close => {
@@ -13937,6 +14074,8 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         .layer_tint => |r| r.pos,
         .layer_opacity => |r| r.pos,
         .layer_nudge => |r| r.pos,
+        .layer_nudge_y => |r| r.pos,
+        .layer_nudge_z => |r| r.pos,
         else => null,
     };
     if (detail_pos) |pos| {
@@ -14043,7 +14182,7 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
             const eye = StudioOverlay.layerEyeRect(left_rect.?);
             break :blk .{ eye.x + eye.w + 24.0, eye.y + eye.h * 0.5 };
         },
-        .scalar_row, .time_row, .scan, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_eye, .layer_remove, .layer_nudge => centerOf(left_rect.?),
+        .scalar_row, .time_row, .scan, .compare_layout, .compare_scale, .compare_time_sync, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_eye, .layer_remove, .layer_nudge, .layer_nudge_y, .layer_nudge_z => centerOf(left_rect.?),
         .toast_undo => centerOf(layout.toast_box),
         .banner_close => centerOf(StudioOverlay.bannerCloseRect(overlay.bannerBox(layout))),
         .picker_open_folder, .picker_select_folder => centerOf(StudioOverlay.pickerSelectFolderRect(layout.picker_card)),
@@ -14078,6 +14217,7 @@ fn sc0111LeftPart(op: Sc0111Op) ?WidgetId {
     return switch (op) {
         .compare_layout => |m| WidgetId.at(.compare_layout, @intFromBool(m == .side_by_side)),
         .compare_scale => |m| WidgetId.at(.compare_color_scale, @intFromBool(m == .per_layer)),
+        .compare_time_sync => |m| WidgetId.at(.compare_time_sync, @intFromBool(m == .time_value)),
         .common_scalar => .{ .kind = .compare_common_scalar },
         .auto_space => .{ .kind = .compare_auto_space },
         .reset_offsets => .{ .kind = .compare_reset_offset },
@@ -14087,6 +14227,8 @@ fn sc0111LeftPart(op: Sc0111Op) ?WidgetId {
         .layer_eye => |pos| WidgetId.at(.layer_eye, pos),
         .layer_remove => |pos| WidgetId.at(.layer_remove, pos),
         .layer_nudge => |r| WidgetId.at(.layer_offset_nudge, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
+        .layer_nudge_y => |r| WidgetId.at(.layer_offset_nudge_y, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
+        .layer_nudge_z => |r| WidgetId.at(.layer_offset_nudge_z, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
         else => null,
     };
 }

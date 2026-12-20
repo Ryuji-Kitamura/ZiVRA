@@ -146,6 +146,8 @@ fn estimateTextWidth(text: []const u8, px: u16) f32 {
     var idx: usize = 0;
     while (idx < text.len) {
         const cp = nextUtf8Codepoint(text, &idx);
+        // The break and join marks take no width (023 FR-013).
+        if (cp == 0x200B or cp == 0x2060) continue;
         w += if (cp < 0x80) em * 0.6 else em;
     }
     return w;
@@ -920,6 +922,9 @@ pub const WidgetKind = enum {
     colormap_area,
     /// Layer X-offset nudge: index = position * 2 + (0 for -X, 1 for +X).
     layer_offset_nudge,
+    layer_offset_nudge_y,
+    layer_offset_nudge_z,
+    compare_time_sync,
     /// Layer-removal toast while `UiSnapshotState.toast_undo` (`FR-015`).
     toast_undo,
     /// Name on the menu bar: index into `menu_model.all_menus`.
@@ -1047,3 +1052,7 @@ pub const VisualState = struct {
             a.prefs_scroll == b.prefs_scroll;
     }
 };
+
+test "023 FR-013: estimateTextWidth gives the marks no width" {
+    try std.testing.expectEqual(estimateTextWidth("書き出す画像", 12), estimateTextWidth("書き出す\u{2060}画\u{200B}像", 12));
+}

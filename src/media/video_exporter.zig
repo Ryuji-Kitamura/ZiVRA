@@ -54,6 +54,7 @@ pub const write_failure_buf_len = export_config.write_failure_buf_len;
 pub const unknown_extension_buf_len = export_config.unknown_extension_buf_len;
 pub const svg_over_limit_buf_len = export_config.svg_over_limit_buf_len;
 pub const formatWriteFailure = export_config.formatWriteFailure;
+pub const formatWriteFailureText = export_config.formatWriteFailureText;
 pub const MessageEntry = export_config.MessageEntry;
 pub const formatUnknownExtension = export_config.formatUnknownExtension;
 pub const hasTimeline = export_config.hasTimeline;
@@ -268,8 +269,9 @@ pub fn exportMedia(
         var any_visible = false;
         for (lm.layers.items, 0..) |*layer, i| {
             if (!layer.visible) continue;
+            const local = lm.resolveLocalStep(i, init_step) orelse continue;
             const c = if (i == 0) &cache else &extra_caches[i - 1];
-            c.ensureStepLoaded(io, &layer.seq, lm.localStep(i, init_step)) catch |err| {
+            c.ensureStepLoaded(io, &layer.seq, local) catch |err| {
                 noteLayerLoadFailure(cfg, i);
                 return err;
             };
@@ -4508,11 +4510,11 @@ test "SC-009-11: formatUnknownExtension names the option of each entry and the f
     );
     // No extension: add how to name a folder.
     try std.testing.expectEqualStrings(
-        "出力の拡張子から形式を決められません: data/out（UnknownOutputExtension）。--format で形式を指定してください。フォルダに書くときは、末尾に / を付けてください。",
+        "出力の拡張子から形式を決められません: data/out（UnknownOutputExtension）。--format で形式を指定してください。フォルダに書くときは、出力の末尾に / を付けてください。",
         formatUnknownExtension(&buf, "data/out", .cli),
     );
     try std.testing.expectEqualStrings(
-        "出力の拡張子から形式を決められません: a.b/out（UnknownOutputExtension）。format で形式を指定してください。フォルダに書くときは、末尾に / を付けてください。",
+        "出力の拡張子から形式を決められません: a.b/out（UnknownOutputExtension）。format で形式を指定してください。フォルダに書くときは、出力の末尾に / を付けてください。",
         formatUnknownExtension(&buf, "a.b/out", .mcp),
     );
 }
@@ -4612,7 +4614,7 @@ test "SC-009-11: formatUnknownExtension cuts the head of a path too long for the
     const cases = [_]Case{
         .{ .tail = "/clip.xyz", .entry = .cli, .ending = "clip.xyz（UnknownOutputExtension）。--format で形式を指定してください。" },
         .{ .tail = "/clip.xyz", .entry = .mcp, .ending = "clip.xyz（UnknownOutputExtension）。format で形式を指定してください。" },
-        .{ .tail = "/out", .entry = .cli, .ending = "/out（UnknownOutputExtension）。--format で形式を指定してください。フォルダに書くときは、末尾に / を付けてください。" },
+        .{ .tail = "/out", .entry = .cli, .ending = "/out（UnknownOutputExtension）。--format で形式を指定してください。フォルダに書くときは、出力の末尾に / を付けてください。" },
     };
     for (cases) |case| {
         // Longer than the whole buffer, from a multi-byte character so the cut

@@ -142,6 +142,10 @@ pub const apply_common_scalar_label = "共通の変数を適用";
 pub const auto_space_label = "X 方向に並べる";
 pub const reset_offsets_label = "ずらしを元に戻す";
 pub const offset_nudge_labels = [_][]const u8{ "-X", "+X" };
+pub const offset_nudge_y_labels = [_][]const u8{ "-Y", "+Y" };
+pub const offset_nudge_z_labels = [_][]const u8{ "-Z", "+Z" };
+pub const time_sync_title = "時刻の同期";
+pub const time_sync_labels = [_][]const u8{ "ステップ", "時刻" };
 /// Second line of a layer row: 「頂点 N・セル M」, or this before the layer is read.
 pub const layer_stats_format = "頂点 {d}・セル {d}";
 pub const layer_stats_unread = "—";

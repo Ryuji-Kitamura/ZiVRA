@@ -32,6 +32,7 @@ pub const LoadedMesh = struct {
     step_index: u32 = 0,
     total_steps: u32 = 1,
     step_time: f64 = 0.0,
+    step_time_float32: bool = false,
     label: []const u8 = "",
     owned_label: ?[]u8 = null,
     /// `dataset_format` (data-model.md `MeshFormat`, e.g. `"vtk_polydata"`, `"vtp_xml"`,
@@ -95,6 +96,7 @@ pub fn loadMeshFromSequenceStep(
         .step_index = step,
         .total_steps = total,
         .step_time = meta.time_value,
+        .step_time_float32 = meta.time_float32,
         .label = owned_label,
         .owned_label = owned_label,
     };

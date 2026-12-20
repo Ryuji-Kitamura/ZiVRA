@@ -113,6 +113,7 @@ const LayerPayloadKind = enum {
 const LayerCommitEntry = struct {
     layer_id: u32,
     visible: bool = false,
+    pre_start_hidden: bool = false,
     local_step: u32 = 0,
     key: WorkerGpuKey = .{ .local_step = 0, .slice_enabled = false, .local_plane = .{ 0, 0, 0, 0 }, .scalar_idx = null },
     has_mesh: bool = false,
@@ -832,6 +833,7 @@ const LayerWorkItem = struct {
     layer_id: u32 = 0,
     seq_gen: u64 = 0,
     visible: bool = false,
+    pre_start_hidden: bool = false,
     local_step: u32 = 0,
     active_scalar_idx: ?usize = null,
     offset: [3]f32 = .{ 0, 0, 0 },
@@ -917,6 +919,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
         // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
         ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
         ctx.loader.layers.setGlobalStep(req.step);
+        ctx.loader.layers.rebuildTimeTimeline(gpa) catch {};
         parse_threads = ctx.loader.perf.effectiveParseThreads();
 
         work_list.ensureTotalCapacity(gpa, n_layers) catch {
@@ -925,31 +928,34 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
         };
 
         const lru = ctx.loader.lruCacheLocked();
-        for (ctx.loader.layers.layers.items) |*layer| {
-            const local_step = layer_manager.clampLocalStep(req.step, layer.seq.stepCount());
-            const meta: ?dataset_sequence.TimestepEntry = layer.seq.stepMeta(local_step) catch null;
+        for (ctx.loader.layers.layers.items, 0..) |*layer, layer_idx| {
+            const resolved_local = ctx.loader.layers.resolveLocalStep(layer_idx, req.step);
+            const pre_start = layer.visible and resolved_local == null;
+            const local_step = resolved_local orelse 0;
+            const meta: ?dataset_sequence.TimestepEntry = if (!pre_start) (layer.seq.stepMeta(local_step) catch null) else null;
             var item = LayerWorkItem{
                 .layer_id = layer.id,
                 .seq_gen = layer.seq_gen,
                 .visible = layer.visible,
+                .pre_start_hidden = pre_start,
                 .local_step = local_step,
                 .active_scalar_idx = layer.active_scalar_idx,
                 .offset = layer.appearance.offset,
                 .step_count = layer.seq.stepCount(),
                 .step_time = if (meta) |m| m.time_value else 0.0,
                 .time_float32 = if (meta) |m| m.time_float32 else false,
-                .time_axis_missing = layer.time_axis_missing,
+                .time_axis_missing = layer.time_axis_missing or pre_start,
                 .uploaded = layer.uploaded_step != null,
                 .confirmed_gpu_key = ctx.loader.gpu_keys.get(layer.id),
                 .stats = layer.stats,
             };
             // Time axis changes can keep the GPU geometry identical (`already_on_gpu`),
-            // so always refresh time fields on `item.stats` (`013` FR-032).
+            // so always refresh time fields on `item.stats` (`013` FR-032, `018` FR-001).
             item.stats.step_time = item.step_time;
             item.stats.step_time_float32 = item.time_float32;
             item.stats.step_time_missing = item.time_axis_missing;
 
-            if (layer.visible) {
+            if (layer.visible and !pre_start) {
                 const flat_key = WorkerGpuKey{
                     .seq_gen = layer.seq_gen,
                     .local_step = local_step,
@@ -994,7 +1000,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
             aborted = true;
             break;
         }
-        if (!item.visible or item.already_on_gpu or item.failed) continue;
+        if (!item.visible or item.pre_start_hidden or item.already_on_gpu or item.failed) continue;
 
         if (item.shared == null) {
             const inp = if (item.input) |*h| h else {
@@ -1054,7 +1060,11 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
                 aborted = true;
                 break;
             }
-            if (item.visible and !item.failed and item.shared != null) {
+            if (item.visible and item.pre_start_hidden) {
+                layer.pre_start_hidden = true;
+                layer.stats = item.stats;
+            } else if (item.visible and !item.failed and item.shared != null) {
+                layer.pre_start_hidden = false;
                 const shared = item.shared.?;
                 if (item.freshly_parsed) {
                     const cache_key = step_lru_cache.StepCacheKey{
@@ -1069,6 +1079,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
                 layer.raw_bbox = shared.raw_bbox;
                 layer.stats = item.stats;
             } else if (item.visible and !item.failed and item.already_on_gpu) {
+                layer.pre_start_hidden = false;
                 layer.stats = item.stats;
             }
             item.offset = layer.appearance.offset;
@@ -1120,7 +1131,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
 
     for (work_list.items, 0..) |*item, i| {
         entries[i].layer_id = item.layer_id;
-        entries[i].visible = item.visible;
+        entries[i].visible = item.visible and !item.pre_start_hidden;
         entries[i].stats = item.stats;
         entries[i].local_step = item.local_step;
 
@@ -1128,7 +1139,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
             aborted = true;
             break;
         }
-        if (!item.visible) continue;
+        if (!item.visible or item.pre_start_hidden) continue;
         if (item.already_on_gpu) {
             entries[i].key = item.confirmed_gpu_key.?;
             entries[i].already_on_gpu = true;
@@ -1247,11 +1258,11 @@ fn studioWorkerMaybePrefetch(ctx: *const StudioWorkerCtx, base_req: StudioCtrl.V
         parse_threads = ctx.loader.perf.effectiveParseThreads();
         budget = ctx.loader.perf.lru_budget_bytes;
         const lru = ctx.loader.lruCacheLocked();
-        for (ctx.loader.layers.layers.items) |*layer| {
+        for (ctx.loader.layers.layers.items, 0..) |*layer, li| {
             if (!layer.visible) continue;
-            const cur_local = layer_manager.clampLocalStep(base_req.step, layer.seq.stepCount());
-            const next_local = layer_manager.clampLocalStep(next_step, layer.seq.stepCount());
-            if (next_local == cur_local) continue;
+            const cur_local = ctx.loader.layers.resolveLocalStep(li, base_req.step);
+            const next_local = ctx.loader.layers.resolveLocalStep(li, next_step) orelse continue;
+            if (cur_local != null and next_local == cur_local.?) continue;
             const cache_key = step_lru_cache.StepCacheKey{
                 .layer_id = layer.id,
                 .seq_gen = layer.seq_gen,
@@ -2187,7 +2198,7 @@ const StudioLayerRows = struct {
 };
 
 /// Toast for `dialog.Result.too_many` (Win32 `FNERR_BUFFERTOOSMALL`, `FR-009`).
-const too_many_files_toast = "選択ファイルが多すぎます。フォルダごと開いてください";
+const too_many_files_toast = "選択したファイルが多すぎます。フォルダごと開いてください";
 
 /// `dialog.show`, with out-of-memory treated as "no native dialog" (the in-app
 /// picker is used). Blocks until the user closes the dialog.
@@ -2278,11 +2289,11 @@ fn addLayerPaths(
 ) void {
     if (paths.len == 0) return;
     if (!loader.hasDataset()) {
-        _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読込失敗");
+        _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読み込みに失敗しました");
         return;
     }
     const index = loader.addLayerFromPaths(paths, ctrl) catch |err| {
-        text.toast("レイヤー追加失敗: {s}", .{@errorName(err)});
+        text.toast("レイヤーの追加に失敗しました: {s}", .{@errorName(err)});
         return;
     };
     // Slot index == layer index; `syncExtraLayers` uploads the new slot.
@@ -2296,7 +2307,7 @@ fn addLayerPaths(
         break :blk .{ .count = loader.layers.layerCount(), .id = l.id, .name_buf = nb, .name_len = nlen };
     };
     vk.ensureSlotCount(layer_info.count) catch |err| {
-        text.toast("GPU転送失敗: {s}", .{@errorName(err)});
+        text.toast("GPU への転送に失敗しました: {s}", .{@errorName(err)});
         return;
     };
     vk.setSlotVisible(index, true) catch {};
@@ -2586,7 +2597,7 @@ fn reloadFolderLayers(
             if (!layer.seq.opened_from_directory) continue;
             const count = layer.seq.stepCount();
             if (count == 0) continue;
-            const local = layer_manager.clampLocalStep(latest.step, count);
+            const local = lm.resolveLocalStep(i, latest.step) orelse 0;
             const path = try gpa.dupe(u8, layer.source_path);
             errdefer gpa.free(path);
             const shown = try gpa.dupe(u8, layer.seq.entries[local].label);
@@ -2684,7 +2695,7 @@ fn reloadFolderLayers(
             step_from_active = t.is_active;
         }
 
-        out.toast.add("再読み込みしました（{d} ステップ）", .{lm.layers.items[idx].seq.stepCount()});
+        out.toast.add("{s}: 再読み込みしました（{d} ステップ）", .{ lm.layers.items[idx].name, lm.layers.items[idx].seq.stepCount() });
         if (t.added > 0) out.toast.add("、{d} 個のファイルが増えました", .{t.added});
         if (t.missing > 0) out.toast.add("、{d} 個のファイルが見つからなくなりました", .{t.missing});
     }
@@ -2810,7 +2821,7 @@ fn handleStudioUiAction(
             switch (res) {
                 .selected => |paths| {
                     overlay.closeFilePicker();
-                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読込失敗");
+                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読み込みに失敗しました");
                 },
                 .cancelled => overlay.closeFilePicker(),
                 .too_many => {
@@ -2835,7 +2846,7 @@ fn handleStudioUiAction(
             switch (openFolderOutcome(res)) {
                 .load => |folder| {
                     overlay.closeFilePicker();
-                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{folder}, "読込失敗");
+                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{folder}, "読み込みに失敗しました");
                 },
                 .close_picker => overlay.closeFilePicker(),
                 // No native dialog: the in-app picker stays open for ［このフォルダを開く］.
@@ -2848,7 +2859,7 @@ fn handleStudioUiAction(
                 host.pending_layer_add = false;
                 addLayerPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path});
             } else {
-                _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path}, "読込失敗");
+                _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path}, "読み込みに失敗しました");
             }
         },
         .apply_preset => |preset| {
@@ -2961,7 +2972,7 @@ fn handleStudioUiAction(
                 _ = ctrl.setTimeAxis(ctrl.latestParams().time_axis_id);
                 text.toast("時間変数を検出中（全ステップを読み込みます）", .{});
             } else {
-                text.toast("データ未読込", .{});
+                text.toast("データが読み込まれていません", .{});
             }
         },
         .folder_selected => {
@@ -3134,7 +3145,7 @@ fn handleStudioUiAction(
             };
             // Slot index == layer index: the worker re-uploads every visible slot.
             vk.ensureSlotCount(restored.count) catch |err| {
-                text.toast("GPU転送失敗: {s}", .{@errorName(err)});
+                text.toast("GPU への転送に失敗しました: {s}", .{@errorName(err)});
                 return;
             };
             host.slot0_key = null;
@@ -3159,6 +3170,28 @@ fn handleStudioUiAction(
             defer loader.mutex.unlock(io);
             loader.layers.comparison.color_scale = mode;
             syncLiveSlotAppearances(vk, &loader.layers);
+        },
+        .set_time_sync => |mode| {
+            var next_step: u32 = 0;
+            var total_steps: u32 = 1;
+            var sc_cnt: usize = 0;
+            var ta_cnt: u32 = 1;
+            {
+                loader.mutex.lockUncancelable(io);
+                defer loader.mutex.unlock(io);
+                next_step = loader.layers.setTimeSyncMode(loader.gpa, mode) catch loader.layers.global_step;
+                total_steps = loader.layers.globalTotalSteps();
+                sc_cnt = loader.shape_scalar_count;
+                ta_cnt = loader.shape_time_count;
+                syncLiveSlotAppearances(vk, &loader.layers);
+            }
+            var params = ctrl.latestParams();
+            params.step = next_step;
+            _ = ctrl.resetDatasetShape(.{
+                .total_steps = total_steps,
+                .scalar_field_count = sc_cnt,
+                .time_axis_count = ta_cnt,
+            }, params);
         },
         .toggle_compare_hud => {
             loader.mutex.lockUncancelable(io);
@@ -3291,21 +3324,13 @@ fn handleStudioUiAction(
             syncLiveSlotAppearances(vk, lm);
         },
         .layer_nudge_offset_x => |req_nudge| {
-            const slice_on = ctrl.latestParams().slice.enabled;
-            {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                const lm = &loader.layers;
-                const index = lm.findIndexById(req_nudge.id) orelse return;
-                const bbox = lm.layers.items[index].raw_bbox;
-                const span = if (bbox.isValid()) @max(bbox.diagonal() * 0.25, 0.1) else 0.5;
-                const delta = @as(f32, @floatFromInt(req_nudge.dir)) * span;
-                lm.nudgeOffsetX(index, delta) catch {};
-                syncLiveSlotAppearances(vk, lm);
-            }
-            if (slice_on) {
-                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
-            }
+            nudgeLayerOffsetAxis(io, ctrl, loader, vk, req_nudge.id, 0, req_nudge.dir);
+        },
+        .layer_nudge_offset_y => |req_nudge| {
+            nudgeLayerOffsetAxis(io, ctrl, loader, vk, req_nudge.id, 1, req_nudge.dir);
+        },
+        .layer_nudge_offset_z => |req_nudge| {
+            nudgeLayerOffsetAxis(io, ctrl, loader, vk, req_nudge.id, 2, req_nudge.dir);
         },
     }
 }
@@ -3631,6 +3656,32 @@ fn activeLayerScalarRange(vk: *const VkContext, lm: *const layer_manager.LayerMa
 
 /// Applies live `LayerAppearance` and effective scalar ranges from `lm` to all GPU slots
 /// (`layer_sync.qnt` live-appearance & `unifiedColorScaleInv` rules).
+fn nudgeLayerOffsetAxis(
+    io: std.Io,
+    ctrl: *StudioCtrl,
+    loader: *StudioLoader,
+    vk: *VkContext,
+    layer_id: u32,
+    axis: u2,
+    dir: i8,
+) void {
+    const slice_on = ctrl.latestParams().slice.enabled;
+    {
+        loader.mutex.lockUncancelable(io);
+        defer loader.mutex.unlock(io);
+        const lm = &loader.layers;
+        const index = lm.findIndexById(layer_id) orelse return;
+        const bbox = lm.layers.items[index].raw_bbox;
+        const span = if (bbox.isValid()) @max(bbox.diagonal() * 0.25, 0.1) else 0.5;
+        const delta = @as(f32, @floatFromInt(dir)) * span;
+        lm.nudgeOffsetAxis(index, axis, delta) catch {};
+        syncLiveSlotAppearances(vk, lm);
+    }
+    if (slice_on) {
+        _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+    }
+}
+
 fn syncLiveSlotAppearances(vk: *VkContext, lm: *const layer_manager.LayerManager) void {
     const unified = if (lm.comparison.color_scale == .global_unified)
         lm.unifiedVisibleScalarRange()
@@ -8281,7 +8332,7 @@ test "012 T031 reload: added files keep the shown file by name; settings, order,
     try test012WriteStep(io, run_a, 0, 0.0, false);
     try test012WriteStep(io, run_a, 4, 0.0, false);
     const res = try env.reload();
-    try std.testing.expectEqualStrings("再読み込みしました（5 ステップ）、2 個のファイルが増えました / 再読み込みしました（3 ステップ）", res.toast.text());
+    try std.testing.expectEqualStrings("run_a: 再読み込みしました（5 ステップ）、2 個のファイルが増えました / run_b: 再読み込みしました（3 ステップ）", res.toast.text());
     try std.testing.expect(res.primary_replaced);
     try std.testing.expectEqual(@as(usize, 2), res.replaced);
 
@@ -8332,7 +8383,7 @@ test "012 T031 reload: lost files are counted, a lost shown file moves to the on
     // A file not shown is lost: one fewer step, the same file.
     try test012DeleteStep(io, run, 4);
     var res = try env.reload();
-    try std.testing.expectEqualStrings("再読み込みしました（3 ステップ）、1 個のファイルが見つからなくなりました", res.toast.text());
+    try std.testing.expectEqualStrings("run: 再読み込みしました（3 ステップ）、1 個のファイルが見つからなくなりました", res.toast.text());
     try std.testing.expectEqual(@as(u32, 3), env.ctrl.debugState().total_steps);
     try std.testing.expectEqualStrings("step_2.vtk", test012ShownLabel(&env.ctrl, &env.loader, 0));
     try test012Show(&env.ctrl, &env.loader);
@@ -8434,7 +8485,7 @@ test "012 T031 reload: new content under the same names is read again, playback 
     env.ctrl.setPlaying(true);
     const epoch = env.ctrl.debugState().latest_req.epoch;
     const res = try env.reload();
-    try std.testing.expectEqualStrings("再読み込みしました（2 ステップ）", res.toast.text());
+    try std.testing.expectEqualStrings("run: 再読み込みしました（2 ステップ）", res.toast.text());
     const st = env.ctrl.debugState();
     try std.testing.expect(st.latest_req.epoch > epoch);
     try std.testing.expect(st.is_playing);
@@ -9243,7 +9294,7 @@ test "012 T031 runFolderReload: the toast, slot 0 and the scalar list start over
     // One folder read again, the other gone: one sentence each.
     try env.tmp.dir.deleteTree(io, "run_b");
     runFolderReload(.closed, &env.ctrl, &env.loader, &host, text);
-    try std.testing.expectEqualStrings("再読み込みしました（3 ステップ）、1 個のファイルが増えました / フォルダを開けません: run_b", text.shown());
+    try std.testing.expectEqualStrings("run_a: 再読み込みしました（3 ステップ）、1 個のファイルが増えました / フォルダを開けません: run_b", text.shown());
     try std.testing.expectEqual(@as(i96, 3 * std.time.ns_per_s), toast_ns);
     try std.testing.expect(host.slot0_key == null);
     try std.testing.expect(host.catalog_dirty);
@@ -10472,7 +10523,7 @@ pub fn runStudioWindow(
     if (initial_list.len > 0) {
         // `loadPrimaryPaths` starts from the latest requested slice.
         _ = ctrl.updateSlice(init_slice);
-        if (loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, initial_list, "読込失敗")) {
+        if (loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, initial_list, "読み込みに失敗しました")) {
             // No load toast at startup (only failures are reported).
             text.clearToast();
 
@@ -10591,8 +10642,9 @@ pub fn runStudioWindow(
                 const info = slot_info orelse continue;
                 const idx = info.idx;
                 if (loadingLayerCommitted(host.loading_layer, entry.layer_id, entry)) host.loading_layer = null;
-                vk.setSlotVisible(idx, info.visible) catch {};
-                if (!info.visible) continue;
+                const draw_vis = info.visible and entry.visible;
+                vk.setSlotVisible(idx, draw_vis) catch {};
+                if (!draw_vis) continue;
 
                 if (entry.has_mesh) {
                     if (uploadStudioEntry(vk, gpa, idx, entry)) |_| {
@@ -10604,7 +10656,7 @@ pub fn runStudioWindow(
                         loader.mutex.unlock(io);
                     } else |err| {
                         loader.invalidateGpuKey(io, entry.layer_id);
-                        toast_len = formatToast(&toast_buf, "GPU転送失敗: {s}", .{@errorName(err)});
+                        toast_len = formatToast(&toast_buf, "GPU への転送に失敗しました: {s}", .{@errorName(err)});
                         toast_remaining_ns = 3 * std.time.ns_per_s;
                     }
                 } else if (entry.already_on_gpu) {
@@ -10623,7 +10675,7 @@ pub fn runStudioWindow(
                         @memcpy(nm_buf[0..nm_len], nm[0..nm_len]);
                     }
                     loader.mutex.unlock(io);
-                    toast_len = formatToast(&toast_buf, "レイヤー読込失敗: {s}", .{nm_buf[0..nm_len]});
+                    toast_len = formatToast(&toast_buf, "レイヤーの読み込みに失敗しました: {s}", .{nm_buf[0..nm_len]});
                     toast_remaining_ns = 3 * std.time.ns_per_s;
                 }
 
@@ -10781,15 +10833,16 @@ pub fn runStudioWindow(
                 .scalar_range = activeLayerScalarRange(vk, &loader.layers),
                 .active_scalar_idx = activeLayerScalarIdx(&loader.layers, snap_pb.active_scalar_idx),
                 .comparison = loader.layers.comparison,
+                .union_time = loader.layers.timelineTimeAt(snap_pb.current_step),
             };
         };
         const hud = activeLayerHudFields(layer_rows.view(), layer_rows.count, .{
             .dataset_label = dataset_label_buf[0..dataset_label_len],
             .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
             .cell_count = active_raw_cells,
-            .step_time = active_step_time,
-            .step_time_float32 = active_step_time_float32,
-            .step_time_missing = active_step_time_missing,
+            .step_time = ui_layer_snap.union_time orelse active_step_time,
+            .step_time_float32 = if (ui_layer_snap.union_time != null) false else active_step_time_float32,
+            .step_time_missing = if (ui_layer_snap.union_time != null) false else active_step_time_missing,
         });
         const activity = studioActivity(overlay.exportModalPhase() == .exporting_progress, snap_dbg.worker_state == .busy, layer_rows.count, host.loading_layer != null);
         if (drawn_activity != activity) needs_redraw = true;
@@ -10848,14 +10901,14 @@ pub fn runStudioWindow(
                 },
                 .file_drop => |drop| {
                     // `drop.path` is only valid until the next `pollEvent`; the loader copies it.
-                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{drop.path}, "D&D読込失敗");
+                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{drop.path}, "D&D での読み込みに失敗しました");
                     needs_redraw = true;
                 },
                 .file_drop_batch => |batch| {
                     // Several files in one drop: ONE sequential layer (`openPaths`),
                     // replacing the layers like a single drop. The paths are only valid
                     // until the next `pollEvent`; the loader copies what it keeps.
-                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, batch.paths, "D&D読込失敗");
+                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, batch.paths, "D&D での読み込みに失敗しました");
                     needs_redraw = true;
                 },
                 .pointer_move => |p| {
@@ -10984,15 +11037,16 @@ pub fn runStudioWindow(
                     .scalar_range = activeLayerScalarRange(vk, &loader.layers),
                     .active_scalar_idx = activeLayerScalarIdx(&loader.layers, pb_now.active_scalar_idx),
                     .comparison = loader.layers.comparison,
+                    .union_time = loader.layers.timelineTimeAt(pb_now.current_step),
                 };
             };
             const hud_now = activeLayerHudFields(layer_rows.view(), layer_rows.count, .{
                 .dataset_label = dataset_label_buf[0..dataset_label_len],
                 .vertex_count = if (active_raw_verts > 0) active_raw_verts else vk.primaryVertexCount(),
                 .cell_count = active_raw_cells,
-                .step_time = active_step_time,
-                .step_time_float32 = active_step_time_float32,
-                .step_time_missing = active_step_time_missing,
+                .step_time = draw_layer_snap.union_time orelse active_step_time,
+                .step_time_float32 = if (draw_layer_snap.union_time != null) false else active_step_time_float32,
+                .step_time_missing = if (draw_layer_snap.union_time != null) false else active_step_time_missing,
             });
             const draw_ui_state = studio_overlay.UiSnapshotState{
                 .width = sw.extent.width,
@@ -11341,4 +11395,68 @@ test "015 FR-008/FR-009: concurrent StudioLoader stress test (no races, no UAF, 
 
     // Drain and verify invariants.
     try ctrl.checkInvariants();
+}
+
+test "018 FR-001/FR-004 (Studio): time_value sync hides pre-start layer keeping eye ON, and Y/Z nudges move offsets" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "early");
+    try tmp.dir.createDirPath(io, "late");
+    for ([_]f64{ 0.0, 2.0 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float64", t);
+        defer gpa.free(xml);
+        var buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "early/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    for ([_]f64{ 1.0, 3.0 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float64", t);
+        defer gpa.free(xml);
+        var buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "late/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const early_path = try std.fmt.allocPrint(gpa, "{s}/early", .{root});
+    defer gpa.free(early_path);
+    const late_path = try std.fmt.allocPrint(gpa, "{s}/late", .{root});
+    defer gpa.free(late_path);
+
+    var env: GuiExportTestEnv = undefined;
+    try env.init(io, gpa, &.{early_path});
+    defer env.deinit();
+    var host: StudioHost = .{};
+    defer host.dropUndo(gpa);
+
+    var seq_late = try dataset_sequence.DatasetSequence.open(io, gpa, late_path);
+    if (seq_late.findTimeAxis("TimeValue")) |id| try seq_late.selectTimeAxis(id) else {
+        try seq_late.scanTimeSources(io);
+        try seq_late.selectTimeAxis(seq_late.findTimeAxis("TimeValue").?);
+    }
+    {
+        const seq_early = &env.loader.layers.layers.items[0].seq;
+        if (seq_early.findTimeAxis("TimeValue")) |id| try seq_early.selectTimeAxis(id) else {
+            try seq_early.scanTimeSources(io);
+            try seq_early.selectTimeAxis(seq_early.findTimeAxis("TimeValue").?);
+        }
+    }
+    const id1 = try env.loader.layers.addLayer(gpa, seq_late, "late", late_path);
+
+    try testT087Act(&env, &host, .{ .set_time_sync = .time_value });
+    try std.testing.expectEqual(layer_manager.TimeSyncMode.time_value, env.loader.layers.comparison.time_sync);
+    env.loader.layers.global_step = 0; // t = 0.0 < late's first time 1.0
+    env.loader.layers.refreshPreStartFlags();
+    try std.testing.expect(!env.loader.layers.layers.items[0].pre_start_hidden);
+    try std.testing.expect(env.loader.layers.layers.items[1].pre_start_hidden);
+    try std.testing.expect(env.loader.layers.layers.items[1].visible); // eye stays ON
+
+    // FR-004: Y and Z nudges move the active layer's offset along Y and Z.
+    const before = env.loader.layers.layers.items[1].appearance.offset;
+    try testT087Act(&env, &host, .{ .layer_nudge_offset_y = .{ .id = id1, .dir = 1 } });
+    try testT087Act(&env, &host, .{ .layer_nudge_offset_z = .{ .id = id1, .dir = -1 } });
+    const after = env.loader.layers.layers.items[1].appearance.offset;
+    try std.testing.expect(after[1] > before[1]);
+    try std.testing.expect(after[2] < before[2]);
 }
