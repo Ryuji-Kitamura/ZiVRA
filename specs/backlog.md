@@ -202,42 +202,52 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 箇条書きや改行を入れるには、吹き出しなどで文言の中の改行（`\n`）を扱う必要がある。今の折り返し（`wrapWith`）は改行の文字を特に扱っていない。
 - 重なり: 022（英語の画面）とは、訳す元の文が変わるので重なる。023 がマージされたあとに始める。
 
-## 複数レイヤー負荷プローブ & 仕様・Quint・テスト監査で見つかった候補（2026-12-20）
+## 複数レイヤーの先読みと、仕様・Quint・テストの点検で見つかった課題（2026-12-20）
 
-2026-12-20（PR #14 `018-time-and-layers` マージ後）に、小データ＋低予算での LRU／先読み挙動プローブと、全 10 個の `.qnt` モデル・`specs/current/spec.md`・`src/` テスト（891 件・固定ハッシュ 87 個）の読み取り専用監査で見つかった不足・矛盾・バグ候補。実装は未着手。
+PR #14（018）をマージしたあと、次の 2 つを調べました。コードは変更していません。
 
-### P0: 018 関連の潜在バグ候補
-- `zvr view --headless`（`src/cli/commands.zig:1361-1363`）が layer 0 に `selectTimeVariable` を呼ぶだけで、`selectTimeVariableForLayers` / `rebuildTimeTimeline` / `--time-sync` が未適用（FR-001/002 の抜け）。
-- `studioWorkerRun` Lock 2（`src/studio/studio_host.zig:1049-1122`）が `workerShouldAbort(req.epoch)` の確認前に `layer.pre_start_hidden` / `raw_bbox` / `stats` / `active_shared` を上書き。`time_sync` 切替直後などに旧 epoch の値が混入し得る。
-- `LayerManager.replaceSeq` / `removeAt`（`src/mesh/layer_manager.zig:859-900`）が `time_timeline` をクリアせず `pre_start_hidden` もリセットしないため、`reloadFolderLayers` で古いタイムライン長が `resetDatasetShape` へ渡り得る。
-- `zvr_set_time_variable`（`src/mcp/server.zig:859-874`）が `first_match == null` のときしか `scanTimeSources` を呼ばないため、layer 1 が既一致・layer 0 が未スキャンだと layer 0 を誤って `time_axis_missing = true` にする。
-- `McpServer.refreshLayerStats`（`src/mcp/server.zig:1924-1939`）の `i == 0` 分岐だけ `pre_start_hidden` と `step_time_missing = layer.time_axis_missing` が未反映。
-- 軽微な非整合: `src/mcp/server.zig:1614` の `time_sync` エラー文が `step|time` を省いている。`snapshotHudFields`（`src/mcp/server.zig:1903-1912`）と `renderSnapshotSvg`（`:2197-2201`）が `finiteF64` / `t = {d:.4}` のまま。`computeStackTimeline`（`src/mesh/layer_manager.zig:1125-1163`）は有限時刻総数 4096 超で黙って `step_index` へフォールバック。
+1. 大きなデータを複数並べたとき、キャッシュの上限（既定 2.0 GiB）の中で「次のステップの先読み」がどう動くかを、簡易シミュレーションで確認した。
+2. 現行仕様（`specs/current/spec.md`）・Quint のモデル（10 個）・テスト（891 件）に、食い違いや抜けがないか点検した。
 
-### P1: 複数レイヤー性能・テストの土台改善
-- **先読みガード改善（`studioWorkerMaybePrefetch`）**:
-  - 挙動プローブ（予算 `2.0 GiB`、4 ステップ × 2 ループ）で、`2×0.8G` は現行の単層 `budget/2` ガードで `hit=14` / 無駄先読み `0` だが、`3×0.8G`（`2.4G > 2.0G`）では先読みした layer 0 が投入前に追い出され、解析回数が `24 → 34`（+42%・無駄先読み 8 件・概算ピーク `4.00 GiB`）に悪化することを確認。
-  - `cur + pf <= budget` は `2×0.8G` で `hit` が `14 → 0` に落ちて厳しすぎる一方、**`sum(次ステップで変化する層の先読み見積もり) <= budget`（`pf_only`）** なら `3×0.8G` でも `hit=14` を維持して `parse=26`・無駄先読み `0`・ピーク `3.20 GiB` に抑えられる。
-  - `time_value` 交互タイムライン（1 ステップで 1 層のみ変化）は現行でも無駄先読み `0`。
-  - 実 GPU の VRAM 上限・PCIe 転送・フレーム時間は別途実機計測が必要。
-- **欠落テストの補強**:
-  - 小データ＋低予算でのマルチレイヤー先読みスラッシングテスト（0 件）。
-  - `src/studio/studio_host.zig:11210`: テスト名に `"and ignores stale seek"` があるが検証コードなし。
-  - `time_value` 同期 × `reload`、`video_exporter` 複数フレーム出力、Side-by-Side 開始前空ペインの実ピクセル描画、GUI Y/Z ナッジ × 断面再スライス / Studio 経由の 3 軸リセット。
-  - `Float32` / `Float64` 和集合タイムラインの境界（負値・極端値・非単調・重複・4096 超）。
-  - `build.zig` に `QA-002` の `fuzz`（16 箇所 / 各 5,000 回以上）実行ステップと `exe_tests` への `-Dtest-filter`、`bench_exe` への TSan 配線を検討。
+### すぐ直したいもの（018 の不具合候補）
+- **`zvr view --headless` で、複数レイヤーの時刻設定が効いていない**: `src/cli/commands.zig:1361-1363` が最初のレイヤーにしか時刻の軸を当てておらず、`--time-sync` も反映されていない。
+- **読み込みが終わったとき、古い設定のままレイヤー情報を上書きすることがある**: `src/studio/studio_host.zig:1049-1122` で、「時刻の同期」などを切り替えて古くなった結果を捨てる判定より前に、レイヤーの表示フラグ・範囲・統計を書き換えている。
+- **フォルダの再読み込みやレイヤー削除で、時刻の一覧が古いまま残る**: `LayerManager.replaceSeq` / `removeAt`（`src/mesh/layer_manager.zig:859-900`）が時刻の一覧と開始前非表示フラグを消さないため、再読み込み直後に古いステップ数を画面側へ渡すことがある。
+- **MCP の `zvr_set_time_variable` で、レイヤー 0 の時刻を見つけ落とすことがある**: `src/mcp/server.zig:859-874` は「どのレイヤーでも見つからなかったとき」だけ各レイヤーを走査している。そのため、レイヤー 1 が先に一致してレイヤー 0 がまだ未走査だと、レイヤー 0 を「その時刻の軸を持っていない」と誤って扱う。
+- **MCP の `refreshLayerStats` で、レイヤー 0 だけ扱いが抜けている**: `src/mcp/server.zig:1924-1939` のレイヤー 0 の分岐だけ、`pre_start_hidden`（開始前非表示）と `step_time_missing`（時刻の軸が無い印）を更新していない。
+- **細かい食い違い**:
+  - `src/mcp/server.zig:1614` のエラー文が `step_index|time_value` しか挙げておらず、実際には使える `step|time` が書かれていない。
+  - `snapshotHudFields`（`src/mcp/server.zig:1903-1912`）と `renderSnapshotSvg`（`:2197-2201`）が、NaN や無限大の時刻をまだ `0` に潰している（SVG の方は既知で、形式も `t = {d:.4}` のまま）。
+  - `computeStackTimeline`（`src/mesh/layer_manager.zig:1125-1163`）は、時刻の数が 4,096 件を超えると、通知なくステップ番号でそろえる動きに戻る。
 
-### P2: 仕様・Quint・ハッシュ固定テストの整理
-- **`specs/current/spec.md` の矛盾・陳腐化解消**:
-  - L1524 の `zvr info` 残存（正: `zvr inspect`）。
-  - `DATA-004` の自己矛盾（L93 の `018/FR-002` 全層適用 vs L101 の「CLI/MCP は今のまま」）。
-  - 対象ヘッダ（L13）と末尾変化記録節（`015`〜`020` 欠落、`013` 節の `step_time` / CLI/MCP 旧記述残存）。
-  - `QA-002`（L1049）の Quint モデル一覧更新（5 本 → 10 本）。
-  - `UI-024` / `UI-027` / インターフェース一覧表への `Y±・Z±` ナッジ・`time_sync` 切替 UI・`--time-sync` 反映。
-- **Quint モデルの機能横断統合**:
-  - 個別 `.qnt` が分断されており、次の横断不変条件が未検証: `015×005×018×012`（マルチレイヤー 2 段ロック・`seq_gen`・`time_sync`・`pre_start_hidden`・`reload`）、`013×008×012`（`confirm_fallback` 承認・Esc・書き出し中 F5 抑止）。
-  - `008/export_progress.qnt`（自動 fallback 前提）と `012/reload.qnt`（全体ロック前提）は現行実装と前提が乖離。`015/fast_playback.qnt` の `prefetchStart`（`not(pending.valid)`）・件数上限 vs バイト上限も乖離。
-  - `001`/`002`/`003`/`011` は現行基準モデルへの案内注記を追記する候補。
-- **ハッシュ固定テスト（Wyhash 87 定数）と古いコメントの整理**:
-  - `sc011_3NormalizeAlloc`（`src/cli/commands.zig:4022`）と `sc011_3ToolsListHash`（`src/mcp/server.zig:5374`）の往復健全性チェックが `011` 分のみで、`012`/`018` の削除・`description` 固定上書きが無検証。段階的に構造・意味アサートへ移行する候補。
-  - 陳腐化したテスト名・コメント（`src/mcp/server.zig:3868` の `zvr info` / `step_time 0`、`src/cli/commands.zig:4312`・`src/mcp/server.zig:5602` の `vk_context.zig` 参照、`"010 baseline"` / `"pre-011 bytes"` 等）。
+### 性能とテストの土台
+- **複数レイヤー再生時の「先読み」の上限チェックを見直す**:
+  - 今の先読み（`studioWorkerMaybePrefetch`）は、「1 レイヤーがキャッシュ上限の半分（1.0 GiB）以下か」だけを個別に見ている。
+  - 4 ステップ × 2 周・キャッシュ上限 2.0 GiB のシミュレーション結果:
+    - **0.8 GiB × 2 層**: 合計 1.6 GiB で上限 2.0 GiB に収まるので問題ない（先読みした分はすべて使われる）。
+    - **0.8 GiB × 3 層**: 合計 2.4 GiB で上限 2.0 GiB を超えるため、先読みしたレイヤー 0 が、レイヤー 2 を入れる前に押し出されて無駄になる。結果として読み込み回数が 24 回 → 34 回に増え、一時的なメモリ使用量の山も 4.0 GiB まで上がる。
+    - **対策案**: 個別に「半分以下か」を見るのではなく、「**次のステップで変わるレイヤーの先読み分の合計が、キャッシュ上限（2.0 GiB）以下に収まるか**」で判定する。シミュレーションでは、ヒット回数を保ったまま無駄な先読みが 0 件になり、読み込み回数が 34 回 → 26 回、メモリの山が 4.0 GiB → 3.2 GiB に下がった。
+    - （参考:「今表示中の分＋先読み分が上限以下か」だと、0.8 GiB × 2 層でも先読みが全部止まってしまい厳しすぎた。）
+    - 時刻値でそろえて、1 ステップにつき 1 層だけ変わるようなデータでは、今の仕組みでも無駄な先読みは起きない。
+    - ※ 実際の GPU メモリ消費や描画速度は、GPU のある実機で測る必要がある。
+- **足りないテストを足す**:
+  - 小さなデータと小さめのキャッシュ上限を組み合わせて、複数レイヤーの先読みが上限を超えたときに無駄な読み込みが起きないか確かめるテスト。
+  - `src/studio/studio_host.zig:11210` のテストは、名前に `"and ignores stale seek"`（古いシーク結果を無視する）とあるが、実際にそれを確かめるコードが入っていない。
+  - 時刻値でそろえる再生 × フォルダ再読み込み、動画書き出しでの複数フレーム出力、並べて比較したときの開始前レイヤーの空の枠（実際の描画結果）、Y/Z ずらし × 断面の切り直し、3 軸リセットのテスト。
+  - 32 ビット／64 ビットの時刻が混ざったときの境界値（負の値・とても小さい／大きい値・順番がばらばら・重複・4,096 件超）。
+  - `build.zig` に、ファジング試験（`std.testing.fuzz` が 10 ファイルに計 16 か所）をまとめて 5,000 回以上回す手順と、実行ファイル側テストへの `-Dtest-filter`、ベンチマーク実行ファイルへの ThreadSanitizer 設定を足すこと。
+
+### 仕様・Quint・古いテストの整理
+- **`specs/current/spec.md` の食い違いを直す**:
+  - 1524 行目に、もう存在しないコマンド名 `zvr info` が残っている（正しくは `zvr inspect`）。
+  - `DATA-004` の中で、93 行目（「CLI と MCP も全レイヤーに当てる」）と 101 行目（「CLI と MCP は今のまま」）が食い違っている。
+  - 13 行目の対象一覧と末尾の変更記録に、015〜020 の節が抜けており、013 の節に 018 で変わったはずの古い説明が残っている。
+  - `QA-002`（1049 行目）の Quint モデル一覧が 5 個のままで、011・012・013・015・018 の 5 個が書かれていない。
+  - `UI-024` / `UI-027` / インターフェース一覧表に、018 で足した Y・Z のずらし、時刻同期の切り替え UI、`--time-sync` が反映されていない。
+- **Quint のモデルを今の動きに合わせて見直す**:
+  - 今の 10 個の `.qnt` は feature ごとにバラバラで、機能をまたぐ組み合わせ（例: 複数レイヤー × 時刻値同期 × 再読み込み × ロック外の先読み、書き出しの連番PNG 切り替え確認画面 × Esc キー × 書き出し中の F5 抑止）が確かめられていない。
+  - 008（書き出し失敗時に自動で連番PNG へ切り替える前提）と 012（読み込み中ずっとロックを持つ前提）は、今の実装と前提が変わっている。015 も、先読みを始める条件や上限の数え方（件数かバイト数か）が実装と少しずれている。
+  - 古いモデル（001・002・003・011）には、今どれを基準にすべきかの案内を書き足す。
+- **ハッシュ値で出力を丸ごと固定しているテストと、古いコメントを見直す**:
+  - Wyhash の固定値が 87 個ある。そのうち `sc011_3NormalizeAlloc`（`src/cli/commands.zig:4022`）と `sc011_3ToolsListHash`（`src/mcp/server.zig:5374`）は、012・018 で増えた部分を文字のまま消したり書き換えたりしており、そこが壊れても気づきにくい。大事な項目（必要なキーや文言があるか、画像の中身が期待どおりか）を直接確かめるテストへ少しずつ替える候補。
+  - 古いままのテスト名・コメント（`src/mcp/server.zig:3868` の `zvr info` / `step_time 0`、`src/cli/commands.zig:4312` や `src/mcp/server.zig:5602` の `vk_context.zig` 参照、`"010 baseline"` / `"pre-011 bytes"` など）を実態に合わせる。
