@@ -269,8 +269,9 @@ pub fn exportMedia(
         var any_visible = false;
         for (lm.layers.items, 0..) |*layer, i| {
             if (!layer.visible) continue;
+            const local = lm.resolveLocalStep(i, init_step) orelse continue;
             const c = if (i == 0) &cache else &extra_caches[i - 1];
-            c.ensureStepLoaded(io, &layer.seq, lm.localStep(i, init_step)) catch |err| {
+            c.ensureStepLoaded(io, &layer.seq, local) catch |err| {
                 noteLayerLoadFailure(cfg, i);
                 return err;
             };

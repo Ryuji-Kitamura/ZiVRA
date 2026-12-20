@@ -511,7 +511,7 @@ pub const McpServer = struct {
             try jw.objectField("step");
             try jw.write(idx);
             try jw.objectField("time_value");
-            try jw.write(finiteF64(meta.time_value));
+            try writeJsonTime(&jw, meta.time_value, meta.time_float32);
             try jw.objectField("label");
             try jw.write(meta.label);
             try jw.objectField("points");
@@ -718,7 +718,7 @@ pub const McpServer = struct {
         try jw.objectField("total_steps");
         try jw.write(total);
         try jw.objectField("time_value");
-        try jw.write(finiteF64(meta.time_value));
+        try writeJsonTime(&jw, meta.time_value, meta.time_float32);
         try jw.objectField("label");
         try jw.write(meta.label);
         try jw.objectField("points");
@@ -851,39 +851,100 @@ pub const McpServer = struct {
         const spec = getRequiredString(args, "time_variable") catch {
             return writeToolError(out_w, id_val, "zvr_set_time_variable requires non-empty string 'time_variable'", .{});
         };
-        const seq = self.baseSeq() orelse {
+        if (self.layers.layerCount() == 0) {
             return writeToolError(out_w, id_val, "No dataset loaded; call zvr_load_dataset first", .{});
-        };
-        const axis_id = seq.findTimeAxis(spec) orelse {
+        }
+
+        // Apply by name across every layer (`018` FR-002): succeed if >= 1 layer matches.
+        var first_match: ?usize = null;
+        for (self.layers.layers.items, 0..) |*layer, i| {
+            if (layer.seq.findTimeAxis(spec) != null) {
+                if (first_match == null) first_match = i;
+            }
+        }
+        if (first_match == null) {
+            for (self.layers.layers.items, 0..) |*layer, i| {
+                layer.seq.scanTimeSources(self.io) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                };
+                if (layer.seq.findTimeAxis(spec) != null) {
+                    if (first_match == null) first_match = i;
+                }
+            }
+        }
+        const match_idx = first_match orelse {
             return writeToolError(out_w, id_val, "Unknown time variable '{s}'", .{spec});
         };
-        try seq.selectTimeAxis(axis_id);
+        if (self.layers.layerCount() == 1) {
+            const seq0 = &self.layers.layers.items[0].seq;
+            if (seq0.findTimeAxis(spec)) |aid| try seq0.selectTimeAxis(aid);
+            self.layers.layers.items[0].time_axis_missing = false;
+        } else {
+            self.layers.applyTimeAxisByName(spec);
+        }
+        try self.layers.rebuildTimeTimeline(self.gpa);
 
-        const range = seq.timeRange();
-        const meta = try seq.stepMeta(self.current_step);
+        const match_seq = &self.layers.layers.items[match_idx].seq;
+        var range_start: f64 = std.math.inf(f64);
+        var range_end: f64 = -std.math.inf(f64);
+        var range_start_f32 = false;
+        var range_end_f32 = false;
+        var has_range = false;
+        for (self.layers.layers.items) |*layer| {
+            if (layer.time_axis_missing) continue;
+            const r = layer.seq.timeRange();
+            if (!has_range) {
+                range_start = r.start;
+                range_end = r.end;
+                range_start_f32 = if (layer.seq.entries.len > 0) layer.seq.entries[0].time_float32 else false;
+                range_end_f32 = if (layer.seq.entries.len > 0) layer.seq.entries[layer.seq.entries.len - 1].time_float32 else false;
+                has_range = true;
+            } else {
+                if (r.start < range_start) {
+                    range_start = r.start;
+                    range_start_f32 = if (layer.seq.entries.len > 0) layer.seq.entries[0].time_float32 else false;
+                }
+                if (r.end > range_end) {
+                    range_end = r.end;
+                    range_end_f32 = if (layer.seq.entries.len > 0) layer.seq.entries[layer.seq.entries.len - 1].time_float32 else false;
+                }
+            }
+        }
+        if (!has_range) {
+            const r = match_seq.timeRange();
+            range_start = r.start;
+            range_end = r.end;
+        }
+
+        const total = self.layers.globalTotalSteps();
+        const cur_step = @min(self.layers.global_step, total - 1);
+        const meta_step = self.layers.localStep(match_idx, cur_step);
+        const meta = try match_seq.stepMeta(meta_step);
+        const disp_time = self.layers.timelineTimeAt(cur_step) orelse meta.time_value;
+        const disp_f32 = if (self.layers.timelineTimeAt(cur_step) != null) false else meta.time_float32;
 
         var payload: std.Io.Writer.Allocating = .init(req_alloc);
         var jw: std.json.Stringify = .{ .writer = &payload.writer };
         try jw.beginObject();
         try jw.objectField("active_time_variable");
-        try jw.write(seq.timeAxis().name);
+        try jw.write(match_seq.timeAxis().name);
         try jw.objectField("kind");
-        try jw.write(seq.timeAxis().kind.label());
+        try jw.write(match_seq.timeAxis().kind.label());
         try jw.objectField("total_steps");
-        try jw.write(seq.stepCount());
+        try jw.write(total);
         try jw.objectField("time_range");
         try jw.beginObject();
         try jw.objectField("start");
-        try jw.write(finiteF64(range.start));
+        try writeJsonTime(&jw, range_start, range_start_f32);
         try jw.objectField("end");
-        try jw.write(finiteF64(range.end));
+        try writeJsonTime(&jw, range_end, range_end_f32);
         try jw.endObject();
         try jw.objectField("current_step");
-        try jw.write(self.current_step);
+        try jw.write(cur_step);
         try jw.objectField("time_value");
-        try jw.write(finiteF64(meta.time_value));
+        try writeJsonTime(&jw, disp_time, disp_f32);
         try jw.objectField("time_variable");
-        try writeTimeVariableJson(&jw, seq);
+        try writeTimeVariableJson(&jw, match_seq);
         try jw.endObject();
 
         try writeToolTextResult(out_w, id_val, payload.written());
@@ -1547,6 +1608,11 @@ pub const McpServer = struct {
         const show_compare_hud = getOptionalBool(args, "show_compare_hud") catch {
             return writeToolError(out_w, id_val, "Invalid 'show_compare_hud' boolean", .{});
         };
+        const time_sync: ?layer_manager.TimeSyncMode = if (getOptionalString(args, "time_sync") catch {
+            return writeToolError(out_w, id_val, "Invalid 'time_sync' string", .{});
+        }) |text| parseTimeSync(text) orelse {
+            return writeToolError(out_w, id_val, "Invalid time_sync '{s}' (expected step_index|time_value)", .{text});
+        } else null;
         const auto_space_x = (getOptionalBool(args, "auto_space_x") catch {
             return writeToolError(out_w, id_val, "Invalid 'auto_space_x' boolean", .{});
         }) orelse false;
@@ -1562,6 +1628,10 @@ pub const McpServer = struct {
         if (layout) |mode| cmp.layout = mode;
         if (color_scale) |mode| cmp.color_scale = mode;
         if (show_compare_hud) |v| cmp.show_compare_hud = v;
+        if (time_sync) |mode| {
+            _ = try self.layers.setTimeSyncMode(self.gpa, mode);
+            self.current_step = self.layers.localStep(0, self.layers.global_step);
+        }
         if (reset_offsets) self.layers.resetLayerOffsets();
         if (auto_space_x) self.layers.autoSpaceLayersX();
 
@@ -1572,6 +1642,8 @@ pub const McpServer = struct {
         try jw.write(comparisonLayoutLabel(cmp.layout));
         try jw.objectField("color_scale");
         try jw.write(colorScaleLabel(cmp.color_scale));
+        try jw.objectField("time_sync");
+        try jw.write(timeSyncLabel(cmp.time_sync));
         try jw.objectField("show_compare_hud");
         try jw.write(cmp.show_compare_hud);
         try jw.objectField("unified_scalar_range");
@@ -1725,7 +1797,7 @@ pub const McpServer = struct {
             try jw.objectField("step_count");
             try jw.write(st.step_count);
             try jw.objectField("step_time");
-            try jw.write(finiteF64(st.step_time));
+            try writeJsonTime(jw, st.step_time, st.step_time_float32);
             try jw.objectField("vertex_count");
             try jw.write(st.vertex_count);
             try jw.objectField("cell_count");
@@ -1859,7 +1931,12 @@ pub const McpServer = struct {
                 continue;
             }
             if (!layer.visible) continue;
-            const local = self.layers.localStep(i, self.layers.global_step);
+            const local = self.layers.resolveLocalStep(i, self.layers.global_step) orelse {
+                layer.pre_start_hidden = true;
+                layer.stats.step_time_missing = true;
+                continue;
+            };
+            layer.pre_start_hidden = false;
             _ = layer.step_cache.ensureStepLoaded(self.io, self.gpa, &layer.seq, local, layer.active_scalar_idx) catch |err| {
                 self.layer_load_failure = LayerLoadFailure.init(layer.id, layer.name, err);
                 return err;
@@ -2373,8 +2450,8 @@ fn handleToolsList(out_w: *std.Io.Writer, id_val: std.json.Value) !void {
     );
 
     // 12. zvr_configure_comparison
-    try writeToolDef(&jw, "zvr_configure_comparison", "Configure multi-simulation comparison: overlay or synchronized side-by-side layout, unified or per-layer color scale, the comparison stats HUD, and automatic +X spacing or reset of layer offsets.",
-        \\{"type":"object","properties":{"layout":{"type":"string","enum":["overlay","side-by-side"]},"color_scale":{"type":"string","enum":["unified","per-layer"]},"show_compare_hud":{"type":"boolean"},"auto_space_x":{"type":"boolean"},"reset_offsets":{"type":"boolean"}}}
+    try writeToolDef(&jw, "zvr_configure_comparison", "Configure multi-simulation comparison: overlay or synchronized side-by-side layout, unified or per-layer color scale, timeline synchronization mode (step_index or time_value), the comparison stats HUD, and automatic +X spacing or reset of layer offsets.",
+        \\{"type":"object","properties":{"layout":{"type":"string","enum":["overlay","side-by-side"]},"color_scale":{"type":"string","enum":["unified","per-layer"]},"time_sync":{"type":"string","enum":["step_index","time_value","step","time"]},"show_compare_hud":{"type":"boolean"},"auto_space_x":{"type":"boolean"},"reset_offsets":{"type":"boolean"}}}
     );
 
     try jw.endArray();
@@ -2700,6 +2777,9 @@ const sliceWorldPosition = dataset_summary.sliceWorldPosition;
 const computeCentroid = dataset_summary.computeCentroid;
 const finiteF32 = dataset_summary.finiteF32;
 const finiteF64 = dataset_summary.finiteF64;
+const writeJsonTime = dataset_summary.writeJsonTime;
+const parseTimeSync = tool_options.parseTimeSync;
+const timeSyncLabel = tool_options.timeSyncLabel;
 const sanitizeBoundingBox = dataset_summary.sanitizeBoundingBox;
 
 fn runLineAlloc(server: *McpServer, gpa: std.mem.Allocator, line: []const u8) ![]u8 {
@@ -3820,11 +3900,11 @@ test "013 FR-025 (MCP): with a NaN VTU time the JSON of zvr_render_snapshot stay
         if (std.mem.eql(u8, item.object.get("type").?.string, "text")) text = item.object.get("text").?.string;
     }
     errdefer std.debug.print("snapshot JSON: {s}\nhash: 0x{x:0>16}\n", .{ text, std.hash.Wyhash.hash(0, text) });
-    try std.testing.expect(std.mem.indexOf(u8, text, "\"step_time\":0,") != null);
-    // 「"name":"nan"」 is the folder; no value is NaN.
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"step_time\":\"nan\",") != null);
+    // Non-finite values are JSON strings (`018` FR-003), never bare `:nan`.
     try std.testing.expect(std.mem.indexOf(u8, text, ":nan") == null);
-    // The JSON before 013 let a NaN time reach `LayerStats.step_time`.
-    try std.testing.expectEqual(@as(u64, 0x633cdb607b60ffb4), std.hash.Wyhash.hash(0, text));
+    // 018 FR-003 updated `LayerStats.step_time` from 0 to `"nan"`; before 018: 0x633cdb607b60ffb4.
+    try std.testing.expectEqual(@as(u64, 0xd5c5c95f99529dac), std.hash.Wyhash.hash(0, text));
 }
 
 /// Loads `vtk_path` into a new server, runs `tool` with `args` (skipped when
@@ -5300,6 +5380,12 @@ fn sc011_3ToolsListHash(arena: std.mem.Allocator, resp: []const u8) !u64 {
         const name = tool.object.get("name").?.string;
         var props = &tool.object.getPtr("inputSchema").?.object.getPtr("properties").?.object;
         if (std.mem.eql(u8, name, "zvr_export_media")) _ = props.orderedRemove("ffmpeg_fallback");
+        if (std.mem.eql(u8, name, "zvr_configure_comparison")) {
+            _ = props.orderedRemove("time_sync");
+            if (tool.object.getPtr("description")) |desc| {
+                desc.* = .{ .string = "Configure multi-simulation comparison: overlay or synchronized side-by-side layout, unified or per-layer color scale, the comparison stats HUD, and automatic +X spacing or reset of layer offsets." };
+            }
+        }
         if (!std.mem.eql(u8, name, "zvr_set_display")) continue;
         _ = props.orderedRemove("grid_floor");
         _ = props.orderedRemove("bounding_box");
@@ -6117,4 +6203,60 @@ test "pin (refactor step R3b): serveLines returns InputReadFailed when the reade
     defer aw.deinit();
     try std.testing.expectError(error.InputReadFailed, serveLines(&server, gpa, &reader, &aw.writer, max_line_bytes));
     try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+}
+
+test "018 FR-001/FR-002/FR-003 (MCP): unrounded/non-finite time JSON, multi-layer time_variable, and time_sync" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // FR-003: writeJsonTime formatting.
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        try jw.beginArray();
+        try writeJsonTime(&jw, @as(f64, @as(f32, 0.1)), true);
+        try writeJsonTime(&jw, std.math.nan(f64), false);
+        try writeJsonTime(&jw, std.math.inf(f64), false);
+        try writeJsonTime(&jw, -std.math.inf(f64), false);
+        try jw.endArray();
+        try std.testing.expectEqualStrings("[0.1,\"nan\",\"inf\",\"-inf\"]", aw.written());
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Layer 0 has no TimeValue; layer 1 has TimeValue.
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain.vtk", .data = sample_vtk_step1 });
+    try tmp.dir.createDirPath(io, "timed");
+    for ([_]f64{ 0.1, 0.2 }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", t);
+        defer gpa.free(xml);
+        var name_buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "timed/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var plain_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var timed_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plain_q = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, "plain.vtk", &plain_buf));
+    const timed_q = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, "timed", &timed_buf));
+
+    var server = McpServer.init(io, gpa, &.{}, true);
+    defer server.deinit();
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{plain_q}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_add_layer", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{timed_q}))));
+
+    // FR-002: succeeds because layer 1 has TimeValue; layer 0 gets time_axis_missing.
+    const set_tv = try callToolResult(&server, arena, 3, "zvr_set_time_variable", "{\"time_variable\":\"TimeValue\"}");
+    try std.testing.expect(!isToolError(set_tv));
+    try std.testing.expect(server.layers.layers.items[0].time_axis_missing);
+    try std.testing.expect(!server.layers.layers.items[1].time_axis_missing);
+
+    // FR-001: zvr_configure_comparison accepts time_sync.
+    const cmp = try callToolResult(&server, arena, 4, "zvr_configure_comparison", "{\"time_sync\":\"time_value\"}");
+    try std.testing.expect(!isToolError(cmp));
+    try std.testing.expectEqual(layer_manager.TimeSyncMode.time_value, server.layers.comparison.time_sync);
+    const cmp_text = try sc011_3Text(cmp);
+    try std.testing.expect(std.mem.indexOf(u8, cmp_text, "\"time_sync\":\"time_value\"") != null);
 }

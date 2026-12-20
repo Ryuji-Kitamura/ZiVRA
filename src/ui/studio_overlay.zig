@@ -383,6 +383,10 @@ const apply_common_scalar_label = overlay_texts.apply_common_scalar_label;
 const auto_space_label = overlay_texts.auto_space_label;
 const reset_offsets_label = overlay_texts.reset_offsets_label;
 const offset_nudge_labels = overlay_texts.offset_nudge_labels;
+const offset_nudge_y_labels = overlay_texts.offset_nudge_y_labels;
+const offset_nudge_z_labels = overlay_texts.offset_nudge_z_labels;
+const time_sync_title = overlay_texts.time_sync_title;
+const time_sync_labels = overlay_texts.time_sync_labels;
 const layer_stats_format = overlay_texts.layer_stats_format;
 const layer_stats_unread = overlay_texts.layer_stats_unread;
 const right_section_titles = overlay_texts.right_section_titles;
@@ -3212,6 +3216,9 @@ pub const StudioOverlay = struct {
             .compare_color_scale => return .{
                 .set_color_scale_mode = if (hit.index == 0) .global_unified else .per_layer,
             },
+            .compare_time_sync => return .{
+                .set_time_sync = if (hit.index == 0) .step_index else .time_value,
+            },
             .compare_common_scalar => return .apply_common_scalar,
             .compare_auto_space => return .layers_auto_space_x,
             .compare_reset_offset => return .layers_reset_offsets,
@@ -3240,6 +3247,18 @@ pub const StudioOverlay = struct {
                 const item = hit.index / 2;
                 const dir: i8 = if (hit.index % 2 == 0) -1 else 1;
                 if (layerIdAt(state, item)) |id| return .{ .layer_nudge_offset_x = .{ .id = id, .dir = dir } };
+                return .none;
+            },
+            .layer_offset_nudge_y => {
+                const item = hit.index / 2;
+                const dir: i8 = if (hit.index % 2 == 0) -1 else 1;
+                if (layerIdAt(state, item)) |id| return .{ .layer_nudge_offset_y = .{ .id = id, .dir = dir } };
+                return .none;
+            },
+            .layer_offset_nudge_z => {
+                const item = hit.index / 2;
+                const dir: i8 = if (hit.index % 2 == 0) -1 else 1;
+                if (layerIdAt(state, item)) |id| return .{ .layer_nudge_offset_z = .{ .id = id, .dir = dir } };
                 return .none;
             },
             .toast_undo => return .undo_layer_change,
@@ -4154,9 +4173,15 @@ pub const StudioOverlay = struct {
         reset_offset: Rect,
         nudge_head: Rect,
         nudge_row: Rect,
+        nudge_y_head: Rect,
+        nudge_y_row: Rect,
+        nudge_z_head: Rect,
+        nudge_z_row: Rect,
         compare_head: Rect,
         scale_head: Rect,
         scale_row: Rect,
+        time_sync_head: Rect,
+        time_sync_row: Rect,
         common_scalar: Rect,
         /// Top of the full-width lines between the sections (`013` FR-023):
         /// below 比較モード, above 位置調整, above 比較設定.
@@ -4207,11 +4232,17 @@ pub const StudioOverlay = struct {
         it.auto_space = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
         it.reset_offset = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
         it.nudge_head = c.take(left_sub_h * offset_h, 0.0);
-        it.nudge_row = c.take(left_ctrl_h * offset_h, 0.0);
+        it.nudge_row = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
+        it.nudge_y_head = c.take(left_sub_h * offset_h, 0.0);
+        it.nudge_y_row = c.take(left_ctrl_h * offset_h, left_gap * offset_h);
+        it.nudge_z_head = c.take(left_sub_h * offset_h, 0.0);
+        it.nudge_z_row = c.take(left_ctrl_h * offset_h, 0.0);
         it.rules[2] = c.rule();
         it.compare_head = c.take(left_section_header_h, 0.0);
         it.scale_head = c.take(left_sub_h * compare_h, 0.0);
         it.scale_row = c.take(left_ctrl_h * compare_h, left_gap * compare_h);
+        it.time_sync_head = c.take(left_sub_h * compare_h, 0.0);
+        it.time_sync_row = c.take(left_ctrl_h * compare_h, left_gap * compare_h);
         it.common_scalar = c.take(left_ctrl_h * compare_h, 0.0);
         it.bottom = c.y + left_body_pad_bottom;
         return it;
@@ -4328,10 +4359,19 @@ pub const StudioOverlay = struct {
             for (0..2) |k| {
                 if (v.visit(WidgetId.at(.layer_offset_nudge, a * 2 + k), slotRect(it.nudge_row, 2, k, 60.0), active == null)) |r| return r;
             }
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.layer_offset_nudge_y, a * 2 + k), slotRect(it.nudge_y_row, 2, k, 60.0), active == null)) |r| return r;
+            }
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.layer_offset_nudge_z, a * 2 + k), slotRect(it.nudge_z_row, 2, k, 60.0), active == null)) |r| return r;
+            }
         }
         if (!it.folded.get(.compare_settings)) {
             for (0..2) |k| {
                 if (v.visit(WidgetId.at(.compare_color_scale, k), slotRect(it.scale_row, 2, k, slot_no_cap), cmp_off)) |r| return r;
+            }
+            for (0..2) |k| {
+                if (v.visit(WidgetId.at(.compare_time_sync, k), slotRect(it.time_sync_row, 2, k, slot_no_cap), cmp_off)) |r| return r;
             }
             if (v.visit(.{ .kind = .compare_common_scalar }, it.common_scalar, cmp_off)) |r| return r;
         }
@@ -4513,9 +4553,19 @@ pub const StudioOverlay = struct {
             const active = activeLayerIndex(state);
             try self.emitTextVCenteredLeft(it.nudge_head, 0.0, "X のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
             const a = active orelse 0;
-            const shifted = if (active) |i| @abs(state.layers[i].offset[0]) > 1e-4 else false;
+            const shifted_x = if (active) |i| @abs(state.layers[i].offset[0]) > 1e-4 else false;
             for (offset_nudge_labels, 0..) |nl, k| {
-                try self.emitControl(slotRect(it.nudge_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge, a * 2 + k), .control, .{ .active = shifted, .disabled = active == null }, nl, null, 11);
+                try self.emitControl(slotRect(it.nudge_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge, a * 2 + k), .control, .{ .active = shifted_x, .disabled = active == null }, nl, null, 11);
+            }
+            try self.emitTextVCenteredLeft(it.nudge_y_head, 0.0, "Y のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
+            const shifted_y = if (active) |i| @abs(state.layers[i].offset[1]) > 1e-4 else false;
+            for (offset_nudge_y_labels, 0..) |nl, k| {
+                try self.emitControl(slotRect(it.nudge_y_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge_y, a * 2 + k), .control, .{ .active = shifted_y, .disabled = active == null }, nl, null, 11);
+            }
+            try self.emitTextVCenteredLeft(it.nudge_z_head, 0.0, "Z のずらし", 12, if (active == null) t.text_disabled else t.text_secondary, false);
+            const shifted_z = if (active) |i| @abs(state.layers[i].offset[2]) > 1e-4 else false;
+            for (offset_nudge_z_labels, 0..) |nl, k| {
+                try self.emitControl(slotRect(it.nudge_z_row, 2, k, 60.0), WidgetId.at(.layer_offset_nudge_z, a * 2 + k), .control, .{ .active = shifted_z, .disabled = active == null }, nl, null, 11);
             }
         }
 
@@ -4529,6 +4579,13 @@ pub const StudioOverlay = struct {
                 scale_seg[k] = .{ .rect = slotRect(it.scale_row, 2, k, slot_no_cap), .id = WidgetId.at(.compare_color_scale, k), .label = lbl, .selected = state.comparison.color_scale == scale_modes[k], .disabled = cmp_off };
             }
             try self.emitSegmented(&scale_seg, 11);
+            try self.emitTextVCenteredLeft(it.time_sync_head, 0.0, time_sync_title, 12, cmp_color, false);
+            const sync_modes = [_]layer_manager.TimeSyncMode{ .step_index, .time_value };
+            var sync_seg: [2]SegmentChoice = undefined;
+            for (time_sync_labels, 0..) |lbl, k| {
+                sync_seg[k] = .{ .rect = slotRect(it.time_sync_row, 2, k, slot_no_cap), .id = WidgetId.at(.compare_time_sync, k), .label = lbl, .selected = state.comparison.time_sync == sync_modes[k], .disabled = cmp_off };
+            }
+            try self.emitSegmented(&sync_seg, 11);
             try self.emitControl(it.common_scalar, .{ .kind = .compare_common_scalar }, .control, .{ .disabled = cmp_off }, apply_common_scalar_label, null, 12);
         }
 
@@ -12478,24 +12535,26 @@ test "StudioOverlay side-by-side pane badge moves clear of open cards" {
 /// phrase boundaries (「ここに|データの」, not 「ここにデー|タの」). Value before 023:
 /// 0xa3bceb45f08f5b44.
 const sc0085_hash_welcome: u64 = 0x34743f9ef36b1b6a;
-const sc0085_hash_main_variables: u64 = 0xacc1b6de2feee57e;
-const sc0085_hash_display_fps_banner: u64 = 0x621abc9a569f4b4b;
+// 018 (T011): left panel added time-sync segmented control and Y/Z offset
+// nudges; hashes updated intentionally where the left panel is drawn.
+const sc0085_hash_main_variables: u64 = 18188541168497166410;
+const sc0085_hash_display_fps_banner: u64 = 362796020561516724;
 /// 012 (T022・T026) changed this screen on purpose: the left panel button reads
 /// 「比較サマリ」, the summary heading has its fold triangle and each layer row
 /// its tint dot (the name 14 px right). Value before 012: 0xe6493daa8701b53b.
-const sc0085_hash_layers_side_by_side: u64 = 0x242cf2c0bcf30b45;
-const sc0085_hash_export_modal: u64 = 0x591cd3f950d4dc87;
+const sc0085_hash_layers_side_by_side: u64 = 0xbc2922c30b9e8b70;
+const sc0085_hash_export_modal: u64 = 0xac825d2fdf19ae5e;
 /// 023 (T021): the left panel note behind the picker changed as in
 /// `sc0085_hash_welcome`. Value before 023: 0x6d8861619a883f1a.
 const sc0085_hash_picker: u64 = 0xee526b93c75803b0;
-const sc0085_hash_exporting: u64 = 0x439eba557bf16fb5;
-const sc0085_hash_completed: u64 = 0xc591f9934cf2ce9d;
-const sc0085_hash_failed: u64 = 0x17386e0121f47431;
+const sc0085_hash_exporting: u64 = 0x33b38bec229b2943;
+const sc0085_hash_completed: u64 = 0x2bcb6169926a1f37;
+const sc0085_hash_failed: u64 = 0xd5d69241e1294834;
 /// 009 (T033 / T038): the completion modal with the vector SVG warning, a new
 /// screen (not one of the nine above). Taken by T038. 023 (T021) changed it on
 /// purpose: the warning breaks before 「書き出しました」, not inside it. Value
-/// before 023: 0x4aa3000a7a04d198.
-const sc0085_hash_completed_warning: u64 = 0xa9a1295009643a16;
+/// before 023 (with 018): 15166222353431497099.
+const sc0085_hash_completed_warning: u64 = 1961315819768675195;
 
 /// Folds the vertices field by field (no padding bytes) into a Wyhash.
 fn sc0085VertexHash(verts: []const UiVertex) u64 {
@@ -13790,6 +13849,7 @@ const Sc0111Op = union(enum) {
     compare_hud,
     compare_layout: layer_manager.ComparisonLayoutMode,
     compare_scale: layer_manager.ColorScaleMode,
+    compare_time_sync: layer_manager.TimeSyncMode,
     common_scalar,
     auto_space,
     reset_offsets,
@@ -13804,6 +13864,8 @@ const Sc0111Op = union(enum) {
     layer_tint: struct { pos: usize, palette: usize },
     layer_opacity: struct { pos: usize, k: usize },
     layer_nudge: struct { pos: usize, dir: i8 },
+    layer_nudge_y: struct { pos: usize, dir: i8 },
+    layer_nudge_z: struct { pos: usize, dir: i8 },
     toast_undo,
     banner_close,
     picker_open_folder,
@@ -13902,6 +13964,8 @@ const sc011_1_ops = [_]Sc0111Row{
     .{ .name = "比較 並べて比較", .op = .{ .compare_layout = .side_by_side }, .want = .{ .set_comparison_layout = .side_by_side } },
     .{ .name = "色の範囲 共通", .op = .{ .compare_scale = .global_unified }, .want = .{ .set_color_scale_mode = .global_unified } },
     .{ .name = "色の範囲 レイヤーごと", .op = .{ .compare_scale = .per_layer }, .want = .{ .set_color_scale_mode = .per_layer } },
+    .{ .name = "時刻の合わせ方 ステップ番号", .op = .{ .compare_time_sync = .step_index }, .want = .{ .set_time_sync = .step_index } },
+    .{ .name = "時刻の合わせ方 時刻値", .op = .{ .compare_time_sync = .time_value }, .want = .{ .set_time_sync = .time_value } },
     .{ .name = "同じ変数にそろえる", .op = .common_scalar, .want = .apply_common_scalar },
     .{ .name = "X 方向に並べる", .op = .auto_space, .want = .layers_auto_space_x },
     .{ .name = "ずらしを戻す", .op = .reset_offsets, .want = .layers_reset_offsets },
@@ -13928,6 +13992,10 @@ const sc011_1_ops = [_]Sc0111Row{
     .{ .name = "レイヤーの不透明度 25%", .op = .{ .layer_opacity = .{ .pos = 1, .k = 3 } }, .want = .{ .layer_set_opacity = .{ .id = 12, .opacity = 0.25 } } },
     .{ .name = "レイヤーを -X へずらす", .op = .{ .layer_nudge = .{ .pos = 1, .dir = -1 } }, .want = .{ .layer_nudge_offset_x = .{ .id = 12, .dir = -1 } } },
     .{ .name = "レイヤーを +X へずらす", .op = .{ .layer_nudge = .{ .pos = 1, .dir = 1 } }, .want = .{ .layer_nudge_offset_x = .{ .id = 12, .dir = 1 } } },
+    .{ .name = "レイヤーを -Y へずらす", .op = .{ .layer_nudge_y = .{ .pos = 1, .dir = -1 } }, .want = .{ .layer_nudge_offset_y = .{ .id = 12, .dir = -1 } } },
+    .{ .name = "レイヤーを +Y へずらす", .op = .{ .layer_nudge_y = .{ .pos = 1, .dir = 1 } }, .want = .{ .layer_nudge_offset_y = .{ .id = 12, .dir = 1 } } },
+    .{ .name = "レイヤーを -Z へずらす", .op = .{ .layer_nudge_z = .{ .pos = 1, .dir = -1 } }, .want = .{ .layer_nudge_offset_z = .{ .id = 12, .dir = -1 } } },
+    .{ .name = "レイヤーを +Z へずらす", .op = .{ .layer_nudge_z = .{ .pos = 1, .dir = 1 } }, .want = .{ .layer_nudge_offset_z = .{ .id = 12, .dir = 1 } } },
     // トースト・書き出しのバナー
     .{ .name = "削除のトースト［元に戻す］", .op = .toast_undo, .want = .undo_layer_change },
     .{ .name = "書き出しのバナーの［×］", .op = .banner_close, .want = .none, .after = .banner_closed },
@@ -13981,7 +14049,7 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         // 013 T025: 背景 and テーマ are the preferences' (the Display Settings card is gone).
         .background => overlay.openPreferences(.display),
         .theme => overlay.openPreferences(.general),
-        .compare_hud, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_row, .layer_eye, .layer_remove, .layer_repr, .layer_color_mode, .layer_tint, .layer_opacity, .layer_nudge => overlay.layer_panel_open = true,
+        .compare_hud, .compare_layout, .compare_scale, .compare_time_sync, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_row, .layer_eye, .layer_remove, .layer_repr, .layer_color_mode, .layer_tint, .layer_opacity, .layer_nudge, .layer_nudge_y, .layer_nudge_z => overlay.layer_panel_open = true,
         .fps_option => overlay.fps_popup_open = true,
         .banner_close => try overlay.showExportBanner("/data/exports/zvr_export_frames", .ffmpeg_not_found),
         .picker_open_folder, .picker_select_folder, .picker_file_row, .picker_close => {
@@ -14006,6 +14074,8 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
         .layer_tint => |r| r.pos,
         .layer_opacity => |r| r.pos,
         .layer_nudge => |r| r.pos,
+        .layer_nudge_y => |r| r.pos,
+        .layer_nudge_z => |r| r.pos,
         else => null,
     };
     if (detail_pos) |pos| {
@@ -14112,7 +14182,7 @@ fn sc0111Do(overlay: *StudioOverlay, base: UiSnapshotState, op: Sc0111Op) !UiAct
             const eye = StudioOverlay.layerEyeRect(left_rect.?);
             break :blk .{ eye.x + eye.w + 24.0, eye.y + eye.h * 0.5 };
         },
-        .scalar_row, .time_row, .scan, .compare_layout, .compare_scale, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_eye, .layer_remove, .layer_nudge => centerOf(left_rect.?),
+        .scalar_row, .time_row, .scan, .compare_layout, .compare_scale, .compare_time_sync, .common_scalar, .auto_space, .reset_offsets, .layer_add_files, .layer_add_folder, .layer_eye, .layer_remove, .layer_nudge, .layer_nudge_y, .layer_nudge_z => centerOf(left_rect.?),
         .toast_undo => centerOf(layout.toast_box),
         .banner_close => centerOf(StudioOverlay.bannerCloseRect(overlay.bannerBox(layout))),
         .picker_open_folder, .picker_select_folder => centerOf(StudioOverlay.pickerSelectFolderRect(layout.picker_card)),
@@ -14147,6 +14217,7 @@ fn sc0111LeftPart(op: Sc0111Op) ?WidgetId {
     return switch (op) {
         .compare_layout => |m| WidgetId.at(.compare_layout, @intFromBool(m == .side_by_side)),
         .compare_scale => |m| WidgetId.at(.compare_color_scale, @intFromBool(m == .per_layer)),
+        .compare_time_sync => |m| WidgetId.at(.compare_time_sync, @intFromBool(m == .time_value)),
         .common_scalar => .{ .kind = .compare_common_scalar },
         .auto_space => .{ .kind = .compare_auto_space },
         .reset_offsets => .{ .kind = .compare_reset_offset },
@@ -14156,6 +14227,8 @@ fn sc0111LeftPart(op: Sc0111Op) ?WidgetId {
         .layer_eye => |pos| WidgetId.at(.layer_eye, pos),
         .layer_remove => |pos| WidgetId.at(.layer_remove, pos),
         .layer_nudge => |r| WidgetId.at(.layer_offset_nudge, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
+        .layer_nudge_y => |r| WidgetId.at(.layer_offset_nudge_y, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
+        .layer_nudge_z => |r| WidgetId.at(.layer_offset_nudge_z, r.pos * 2 + @as(usize, @intFromBool(r.dir > 0))),
         else => null,
     };
 }

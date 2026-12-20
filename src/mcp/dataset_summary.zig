@@ -215,6 +215,46 @@ pub fn finiteF64(v: f64) f64 {
     return if (std.math.isFinite(v)) v else 0.0;
 }
 
+/// Writes a timestamp as unrounded text (`Float32`-sourced values use `f32` precision);
+/// non-finite values print as `nan`, `inf`, or `-inf` (`018` FR-003).
+pub fn writeTimeText(w: *std.Io.Writer, v: f64, is_f32: bool) !void {
+    if (std.math.isNan(v)) return w.writeAll("nan");
+    if (std.math.isInf(v)) return w.writeAll(if (v < 0) "-inf" else "inf");
+    if (is_f32) {
+        const v32: f32 = @floatCast(v);
+        return w.print("{d}", .{v32});
+    }
+    return w.print("{d}", .{v});
+}
+
+/// Writes a timestamp as JSON (`018` FR-003): finite values as unrounded JSON numbers
+/// (`Float32`-sourced values use `f32` precision); non-finite values as `"nan"`, `"inf"`, `"-inf"`.
+pub fn writeJsonTimeRaw(w: *std.Io.Writer, v: f64, is_f32: bool) !void {
+    if (std.math.isNan(v)) return w.writeAll("\"nan\"");
+    if (std.math.isInf(v)) return w.writeAll(if (v < 0) "\"-inf\"" else "\"inf\"");
+    if (is_f32) {
+        const v32: f32 = @floatCast(v);
+        return w.print("{d}", .{v32});
+    }
+    return w.print("{d}", .{v});
+}
+
+/// Writes a timestamp into a `std.json.Stringify` stream (`018` FR-003).
+pub fn writeJsonTime(jw: *std.json.Stringify, v: f64, is_f32: bool) !void {
+    if (std.math.isNan(v)) return jw.write("nan");
+    if (std.math.isInf(v)) return jw.write(if (v < 0) "-inf" else "inf");
+    if (is_f32) {
+        const v32: f32 = @floatCast(v);
+        var buf: [32]u8 = undefined;
+        const txt = std.fmt.bufPrint(&buf, "{d}", .{v32}) catch return jw.write(v);
+        try jw.beginWriteRaw();
+        try jw.writer.writeAll(txt);
+        jw.endWriteRaw();
+        return;
+    }
+    return jw.write(v);
+}
+
 pub fn sanitizeBoundingBox(bbox: soa.BoundingBox) soa.BoundingBox {
     if (!bbox.isValid()) {
         return .{ .min = .{ 0.0, 0.0, 0.0 }, .max = .{ 0.0, 0.0, 0.0 } };

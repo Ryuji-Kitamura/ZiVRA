@@ -52,7 +52,7 @@ pub fn printUsage(w: *std.Io.Writer) !void {
         \\           [--repr <auto|surface|wireframe|points>] [--scalar <name|point:name|cell:name>] [--time-var <TimeValue|timestep|col_name|index>]
         \\           [--theme <dark|light>] [--bg <theme|dark|light|black|white|#RRGGBB>] [--point-size <1..32>] [--line-width <1..8>]
         \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
-        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--compare-hud | --no-compare-hud] [--auto-space-x]
+        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--time-sync <step|time>] [--compare-hud | --no-compare-hud] [--auto-space-x]
         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
         \\  zvr export <path-or-zip> [--layer <overlay-path>...] -o <output-file-or-dir> [--format <png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv>]
         \\           [--mode <snapshot|timeseries|turntable|slice-sweep>] [--width <W>] [--height <H>] [--fps <F>] [--frames <N>]
@@ -63,7 +63,7 @@ pub fn printUsage(w: *std.Io.Writer) !void {
         \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
         \\           [--preset <isometric|front|top|side|fit>] [--yaw <deg>] [--pitch <deg>] [--zoom <factor>] [--slice-axis <x|y|z>] [--slice-pos <0..1>] [--step <N>]
         \\           [--no-hud] [--no-colorbar] [--no-gizmo] [--no-info] [--software]
-        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--compare-hud | --no-compare-hud] [--auto-space-x]
+        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--time-sync <step|time>] [--compare-hud | --no-compare-hud] [--auto-space-x]
         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
         \\  (several positional paths = one sequential layer; each --layer <path> = one more overlay layer)
         \\  (layer index <i>: 0 = the positional path(s), 1.. = each --layer in order)
@@ -245,6 +245,12 @@ fn parseLayoutMode(s: []const u8) ?layer_manager.ComparisonLayoutMode {
     return null;
 }
 
+fn parseTimeSyncMode(s: []const u8) ?layer_manager.TimeSyncMode {
+    if (std.ascii.eqlIgnoreCase(s, "step") or std.ascii.eqlIgnoreCase(s, "step-index") or std.ascii.eqlIgnoreCase(s, "step_index")) return .step_index;
+    if (std.ascii.eqlIgnoreCase(s, "time") or std.ascii.eqlIgnoreCase(s, "time-value") or std.ascii.eqlIgnoreCase(s, "time_value")) return .time_value;
+    return null;
+}
+
 fn parseColorScaleMode(s: []const u8) ?layer_manager.ColorScaleMode {
     if (std.ascii.eqlIgnoreCase(s, "unified")) return .global_unified;
     if (std.ascii.eqlIgnoreCase(s, "per-layer") or std.ascii.eqlIgnoreCase(s, "per_layer")) return .per_layer;
@@ -315,6 +321,7 @@ pub fn parseComparisonFlag(
     const valued = [_]struct { []const u8, []const u8 }{
         .{ "--layout", "overlay|side-by-side" },
         .{ "--color-scale", "unified|per-layer" },
+        .{ "--time-sync", "step|time" },
         .{ "--layer-opacity", "<index>:<0.05..1.0>" },
         .{ "--layer-color-mode", "<index>:<scalar|tint>" },
         .{ "--layer-tint", "<index>:#RRGGBB" },
@@ -337,6 +344,9 @@ pub fn parseComparisonFlag(
         return .consumed;
     } else if (std.mem.eql(u8, arg, "--color-scale")) {
         opts.config.color_scale = parseColorScaleMode(value) orelse return rejectFlagValue(stderr, arg, value, expected);
+        return .consumed;
+    } else if (std.mem.eql(u8, arg, "--time-sync")) {
+        opts.config.time_sync = parseTimeSyncMode(value) orelse return rejectFlagValue(stderr, arg, value, expected);
         return .consumed;
     }
 
@@ -485,6 +495,38 @@ pub fn selectTimeVariable(
         return false;
     };
     try seq.selectTimeAxis(axis_id);
+    return true;
+}
+
+/// Applies `--time-var <name>` to every layer in `lm` (`018` FR-002):
+/// scans any layer lacking `spec` in its base axes, succeeds iff at least one
+/// layer has a matching axis (others keep `sequence_index` and are marked missing),
+/// and fails with an error message when no layer matches.
+pub fn selectTimeVariableForLayers(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    lm: *layer_manager.LayerManager,
+    spec: []const u8,
+    stderr: *std.Io.Writer,
+) !bool {
+    var any_found = false;
+    for (lm.layers.items) |*layer| {
+        if (layer.seq.findTimeAxis(spec) != null) {
+            any_found = true;
+            continue;
+        }
+        try layer.seq.scanTimeSources(io);
+        if (layer.seq.findTimeAxis(spec) != null) {
+            any_found = true;
+        }
+    }
+    if (!any_found) {
+        try stderr.print("error: unknown time variable '{s}'\n", .{spec});
+        try stderr.flush();
+        return false;
+    }
+    lm.applyTimeAxisByName(spec);
+    try lm.rebuildTimeTimeline(gpa);
     return true;
 }
 

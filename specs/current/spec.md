@@ -54,7 +54,8 @@
   - 第 1 引数が存在せず、区切り文字（`/` `\`）も対応する拡張子も含まない語（例: `zvr inspct x.vtk`）: 標準エラーに `unknown subcommand: <word>` を出し、終了コード `2` で終わる。
   - 出典: 004/FR-003（第 1・第 2 項。005/FR-015 の条件を足して統合）、005/FR-015（CLI の変化点）。参考: 005/Edge Cases（非存在引数）、005/contracts §1.1・§3、分析 B5。
 - **CLI-002（`inspect`）**: `zvr inspect <path>` は、入力を `std.MultiArrayList`（SoA）に読み込み、頂点数・セル数・バウンディングボックスなどのメタデータと統計値を出力しなければならない（MUST）。`--json` を付けたときは、従来の項目に加えて `dataset_format`、`scalar_fields`（`name`・`domain`（`point`|`cell`）・`min`・`max`）、`active_scalar`、`time_variable`（`active`・`available`）、`topology_summary`（`triangles`・`lines`・`points`）を出力しなければならない（MUST）。`--step <N>` / `--all-steps`、`--time-var <name|index>` を受け付ける。
-  - 出典: 001/US1 本文。参考: 003/contracts §1 規則 3、004/contracts §1。
+  - 時刻フィールド（`time`）は丸めずに出力する（`Float32` 由来は `f32` 精度）。有限でない値は、JSON では文字列 `"nan"` / `"inf"` / `"-inf"`、テキストでは `nan` / `inf` / `-inf` とする（非時刻数値フィールドは維持。018/FR-003）。
+  - 出典: 001/US1 本文、018/FR-003。参考: 003/contracts §1 規則 3、004/contracts §1。
 - **CLI-003（`convert`）**: `zvr convert <path> -o <out.vtk|out.vtu|out.csv> [--step <N>]` は、指定したステップ（省略時は先頭）のメッシュを、`-o` の拡張子で決まる形式で書き出さなければならない（MUST）。書き出せる形式は Legacy `.vtk`・XML `.vtu`・数値 `.csv` の 3 つです。入力は、読み込める形式（DATA-001・DATA-002）のすべてです。
   - 出典: 憲章 IV（キーには含まれない）。参考: 002/contracts §1、003/contracts §1、004/contracts §1、分析 D5。
 
@@ -89,7 +90,7 @@
   - VTK `FieldData` の `TimeValue`（または `TIME`）、`.pvd` の `timestep`、CSV の時刻らしい列（`time`・`t`・`step` など。利用者が列を指定してもよい）、ファイルの連番（`sequence_index`）。
   - GUI で時間変数を選ぶ場所は、再生の帯の時間変数のドロップダウン（UI-027）。一覧の最後の行に「時間の候補を探す」（2 回目からは「時間の候補を探し直す」）を置く。ステップが 1 つのデータでも、時間変数のドロップダウンだけを置いた細い再生の帯を出す（013 で変更。013/FR-006・FR-016）。
   - 時刻の値は、データの値のまま出さなければならない（MUST）。桁を丸めて別の値に見せてはならない（MUST NOT）。対象は、再生の帯の「時間変数名=値」、比較サマリの `t=`、左のパネルのステップの行の `t=`、書き出した画像の比較サマリとキャプションの `t=`。連番（`sequence_index`）は整数で出る。時刻の配列が 32 ビット（VTU の Float32）のときは 32 ビットの値として最も短い形で、64 ビットのときは 64 ビットの値として最も短い形で出す（読み込みで元の型を覚える）。値が長くて表示の枠（40 バイト）に入らないときだけ、最も短い指数の形（例: `1e40`）で出す。有限でない値（NaN・±Inf）は `0` にせず、「nan」「inf」「-inf」と出す（013 で変更。013/FR-025。指数の形と有限でない値の扱いは、013 の tasks.md の記録（実装の担当とチームの相談））。
-  - GUI で時間変数を選んだら、すべてのレイヤーに、同じ名前（大文字と小文字を区別しない。CLI・MCP の `findTimeAxis` と同じ決め方）の時刻の軸を当てなければならない（MUST）。その名前の時刻の軸が無いレイヤーは連番のままにし、時刻の表示（比較サマリ・ステップの行・キャプション）は「t=—」と出す。選んでいるレイヤーがそうなら、再生の帯の「=値」も「=—」と出す（選んだ軸の名前の横に連番の値を出すと、データに無い時刻に見えるため）。ドロップダウンの候補は、見えているレイヤーの時刻の軸の名前を合わせたもの（同じ名前は 1 つ）にする。［時間の候補を探す］は、すべてのレイヤーで探す。再生は今までどおりステップの番号でそろえる。選んだ名前を持つレイヤーをすべて隠したときは、選んだ名前を覚えておき、その間は連番で出し、見せ直したら元に戻す。GUI の書き出しも画面と同じく、すべてのレイヤーに当てる。CLI（`--time-var`）と MCP（`time_variable`・`zvr_set_time_variable`）は、今のまま最初のレイヤーにだけ当てる（すべてのレイヤーに当てるのは後の feature。`specs/backlog.md`。MCP の JSON を変えないため）（013 で変更。013/FR-032。main では、GUI でも選んだ時刻の軸は最初のレイヤーにだけ当たっていた）。
+  - GUI で時間変数を選んだら、すべてのレイヤーに、同じ名前（大文字と小文字を区別しない。CLI・MCP の `findTimeAxis` と同じ決め方）の時刻の軸を当てなければならない（MUST）。その名前の時刻の軸が無いレイヤーは連番のままにし、時刻の表示（比較サマリ・ステップの行・キャプション）は「t=—」と出す。選んでいるレイヤーがそうなら、再生の帯の「=値」も「=—」と出す（選んだ軸の名前の横に連番の値を出すと、データに無い時刻に見えるため）。ドロップダウンの候補は、見えているレイヤーの時刻の軸の名前を合わせたもの（同じ名前は 1 つ）にする。［時間の候補を探す］は、すべてのレイヤーで探す。再生は既定でステップ番号（`step_index`）、切替で時刻値（`time_value`）の和集合タイムラインでそろえる（018/FR-001）。選んだ名前を持つレイヤーをすべて隠したときは、選んだ名前を覚えておき、その間は連番で出し、見せ直したら元に戻す。GUI の書き出しも画面と同じく、すべてのレイヤーに当てる。CLI（`--time-var`）と MCP（`zvr_set_time_variable`）も GUI と同じく、名前の同じ軸をすべてのレイヤーに当てる（1 層以上一致すれば成功し、持たない層は連番＋`time_axis_missing`。全層不一致は失敗。018/FR-002）。（013 で変更。013/FR-032。018 で CLI・MCP へ拡張。018/FR-001・FR-002。）
   - GUI でデータを開いたとき・レイヤーを足したとき・読み込み直したときは、各ステップのファイルの頭（メッシュより前の部分）だけを読んで時刻（`TimeValue`・`TIME`）を探さなければならない（MUST）。メッシュは解析しない（013 で追加。013/FR-034。main では［時間の候補を探す］を押すまでファイルの中の時刻を探さなかった）。
     - 見つかった時刻は、時刻の軸の候補に足し、既定の時刻の軸にする（上のとおり、名前の同じ軸をすべてのレイヤーに当てる）。
     - VTU の appended の形のように、頭に値の置き場所だけがある場合は、その置き場所の値だけを読む。ZIP の中のファイルは、頭の部分だけを展開する。
@@ -734,16 +735,17 @@
   - GUI の識別色の見本は 10 色（青・黒・橙・赤・紫・水色・灰・茶・白・緑）にする。自動の 6 色に、黒 `#111114`・灰 `#6B7280`・茶 `#A88868`・白 `#F9FAFB` を足したもの。自動で割り当てる色と順番は上の 6 色のまま（013 で変更。013/FR-026）。
   - 描く順序: 不透明なレイヤー（`opacity >= 0.999`）を深度書き込み ON で先に描き、半透明のレイヤー（`opacity < 0.999`）を深度テスト ON・深度書き込み OFF・アルファブレンド ON でレイヤー順に描く。
   - 出典: 005/FR-012、013/FR-026。参考: 005/data-model §1（色の値と順番。005/FR-012 は色を「等」付きの例で挙げる）、005/Edge Cases、013 の tasks.md の「Phase 6b（ui013）」の記録（見本の色の値。`src/mesh/layer_manager.zig` の `studio_swatch_palette`）。
-- **LAYER-011（位置のオフセット）**: 各レイヤーに 3D ワールド空間の位置オフセット `offset: [3]f32`（既定 `{0, 0, 0}`）を持たせ、レイヤーパネル（GUI は左のパネルの「位置調整」。013 で変更。013/FR-003）から、X/Y/Z の調整、X 方向に並べて自動で配置する操作（Auto-Space X）、オフセットを既定に戻す操作（オフセットリセット）ができなければならない（MUST）。オフセットは、結合 AABB・［全体表示］・断面・書き出しのすべてに同じように効かなければならない（MUST）。
-  - 出典: 005/FR-013、013/FR-003。参考: 005/quickstart。
+- **LAYER-011（位置のオフセット）**: 各レイヤーに 3D ワールド空間の位置オフセット `offset: [3]f32`（既定 `{0, 0, 0}`）を持たせ、レイヤーパネル（GUI は左のパネルの「位置調整」。013 で変更。013/FR-003）から、X/Y/Z の調整（018/FR-004 で Y±・Z± ナッジを追加）、X 方向に並べて自動で配置する操作（Auto-Space X）、オフセットを既定に戻す操作（オフセットリセット、3 軸すべてを 0 に戻す）ができなければならない（MUST）。オフセットは、結合 AABB・［全体表示］・断面・書き出しのすべてに同じように効かなければならない（MUST）。
+  - 出典: 005/FR-013、013/FR-003、018/FR-004。参考: 005/quickstart。
 - **LAYER-012（比較サマリ）**: 複数のレイヤーを読み込んだとき、可視レイヤーごとの統計 `LayerStats`（`min`・`max`・`mean`・`vertex_count`・`cell_count`・`local_step`・`step_count`・`step_time`）を計算し、折りたためる比較サマリとして表示できなければならない（MUST）。`ComparisonConfig.show_compare_hud` の既定は `true`。（012 で変更）
-  - 時刻: カードの各行の `t=` は、DATA-004 のとおりデータの値のまま出す（丸めない。有限でない値は「nan」などと出す。選んだ時刻の軸を持たないレイヤーは「t=—」。013/FR-032）。画面と書き出した画像の両方に当てる（013 で変更。013/FR-025）。MCP の応答の `step_time`（MCP-002）は数値のままで、この変更の対象の外。
+  - 時刻: カードの各行の `t=` は、DATA-004 のとおりデータの値のまま出す（丸めない。有限でない値は「nan」などと出す。選んだ時刻の軸を持たないレイヤーや、`time_value` 同期で開始前のレイヤーは「t=—」。013/FR-032・018/FR-001）。画面と書き出した画像の両方に当てる（013 で変更。013/FR-025）。MCP の応答の `step_time`（MCP-002）も、有限値は丸めない数値（`Float32` 由来は `f32` 精度）、非有限値は JSON 文字列 `"nan"` / `"inf"` / `"-inf"` とする（018/FR-003）。
   - 呼び名: 画面のどこでも「比較サマリ」にそろえる（右のパネル「解析・集計」のスイッチと「表示」メニュー（013 で変更）、ヘルプの見出しと説明、3D 表示と書き出した画像のカードの見出し、メニューやショートカットの一覧の文）。カードの見出しの「（共通レンジ）」「（個別レンジ）」は残す（012/FR-009）。
   - 折りたたみ: カードの見出しを押すと、カードを見出しだけに折りたたみ、もう一度押すと元に戻す。見出しの右端に三角（開いているとき ▼、折りたたんでいるとき ▶）を出す。折りたたんだ状態はアプリを閉じるまで保ち、書き出しの画像には効かない。折りたたんだままレイヤーが 1 つに減ったときは今と同じくカードを出さず、2 つ以上に戻ったら折りたたんだまま出す（012/FR-011、012/Edge Cases）。
   - 行とペインの札: カードの各行を押すと、その行のレイヤーをアクティブにし、アクティブな行の強調をカードと左のパネルの両方で押した行へ移す。並べて比較のペインの名前の札（LAYER-009）を押すと、そのペインのレイヤーをアクティブにする。どちらもカメラは動かさない（MUST NOT）（012/FR-010・FR-012・FR-013）。
   - 出典: 005/FR-014、012/FR-009〜FR-013・US3（利用者の報告「比較表って言いながら出てくるのは比較サマリ…クリックしても反応しない」、2026-12-17）。参考: 005/data-model §1・§2、005/contracts §1.2（`--compare-hud` の既定）、005/contracts §2.3（MCP の `layer_stats` の `min`・`max`・`mean`）。
-- **LAYER-013（CLI と MCP からの比較）**: CLI の `view` と `export` は、比較用の次のフラグを受け付けなければならない（MUST）: `--layout <overlay|side-by-side>`、`--color-scale <unified|per-layer>`、`--compare-hud` / `--no-compare-hud`、`--layer-opacity <i>:<0.05..1.0>`、`--layer-color-mode <i>:<scalar|tint>`、`--layer-tint <i>:#RRGGBB`、`--layer-offset <i>:<dx>,<dy>,<dz>`、`--auto-space-x`。MCP からも同じ設定ができ（MCP-005）、各レイヤーの統計とエラーの対象レイヤーを受け取れる（MCP-002・MCP-003）。
-  - 出典: 005/FR-015（第 1 項）、005/US4（AC なし）。参考: 005/contracts §1.2。
+- **LAYER-013（CLI と MCP からの比較）**: CLI の `view` と `export` は、比較用の次のフラグを受け付けなければならない（MUST）: `--layout <overlay|side-by-side>`、`--color-scale <unified|per-layer>`、`--time-sync <step|time>`（`step_index` / `time_value` も受理。018/FR-001）、`--compare-hud` / `--no-compare-hud`、`--layer-opacity <i>:<0.05..1.0>`、`--layer-color-mode <i>:<scalar|tint>`、`--layer-tint <i>:#RRGGBB`、`--layer-offset <i>:<dx>,<dy>,<dz>`、`--auto-space-x`。MCP からも同じ設定ができ（MCP-005）、各レイヤーの統計とエラーの対象レイヤーを受け取れる（MCP-002・MCP-003）。
+  - `time_value` 同期（既定は `step_index`）では、可視かつ非欠損レイヤーの有限時刻の和集合（`Float32` 由来は最短十進往復で正規化）を再生軸にし、各レイヤーは floor 一致（末尾以降は最終ステップ保持）。先頭時刻より前のレイヤーは 3D 非描画・`Layer.visible` は `true` 維持・並べて比較では空ペイン維持・比較サマリは `t=—`・共通カラースケールと結合 BBox から除外する。切替時はアクティブレイヤーの現在時刻／ステップに最も近い位置へ移る。再生バーは和集合タイムラインの時刻を表示する（018/FR-001）。
+  - 出典: 005/FR-015（第 1 項）、005/US4（AC なし）、018/FR-001。参考: 005/contracts §1.2。
 - **LAYER-014（誤操作からの復元）**: レイヤーパネルからの削除（`×`）や、ドラッグ＆ドロップでの置き換えの誤操作に備え、直前の構成に戻す（Undo トースト）か、複数レイヤーのときにドラッグ＆ドロップを「レイヤーとして追加」にする導線を、検討して備えるべきである（SHOULD）。
   - 出典: 005/FR-015（第 4 項）。参考: 005/data-model §5（`undo_layer_change`）。
 - **LAYER-015（空のシーン）**: すべてのレイヤーを非表示にしたとき、または全レイヤーを削除したときも、クラッシュやゼロ除算（空の BoundingBox）を起こさず、安全な空のシーン（初期カメラ）として描き、いつでも新しいファイルやレイヤーを足せなければならない（MUST）。
@@ -964,7 +966,7 @@
   - ツールは 12 個（「インターフェース一覧」）。ウィンドウなし（オフスクリーン）で動く（EXP-010）。
   - 出典: 002/FR-008（ツール数は 004・005 の追加を反映）。参考: 002/contracts §2、004/contracts §2、005/contracts §2。
 - **MCP-002（`zvr_render_snapshot` の応答）**: `zvr_render_snapshot` は、画像（`image/png`・`image/jpeg`・`image/svg+xml` のいずれかの Base64）と、JSON の要約テキストを返さなければならない（MUST）。要約には、表示の状態、保存したフルパス（`save_path` を指定したとき）、`show_hud` と HUD 3 要素の実効値、`current_step` と `total_steps`、`layout`、`color_scale`、`layer_stats` を含む。
-  - `layer_stats` の各要素: `layer_id`・`name`・`visible`・`local_step`・`step_count`・`step_time`・`vertex_count`・`cell_count`・`has_scalar`・`min`・`max`・`mean`。
+  - `layer_stats` の各要素: `layer_id`・`name`・`visible`・`local_step`・`step_count`・`step_time`（有限値は丸めない数値、非有限値は `"nan"` / `"inf"` / `"-inf"`。018/FR-003）・`vertex_count`・`cell_count`・`has_scalar`・`min`・`max`・`mean`。
   - `current_step` / `total_steps` は、共通タイムラインの値（`zvr_set_timestep` と同じ）を返す。レイヤー 0 の値ではない。レイヤーが 1 つのときは、どちらも同じ値になる。
   - 出典: 005/FR-015（第 2 項）。参考: 003/contracts §2-8、004/contracts §2、005/contracts §2.3・§3、分析 D6。
 - **MCP-003（レイヤーの読み込みエラー）**: `zvr_render_snapshot` または `zvr_export_media` の途中で、追加レイヤーの同期・読み込みに失敗したときは、ツールの結果ではなく JSON-RPC のエラー（code `-32603`）を返し、そのメッセージに `layer_id`・`name`・Zig のエラー名を含めなければならない（MUST。例: `"failed to load layer 2 (model_b.vtu): InvalidVtu"`）。
@@ -978,7 +980,7 @@
 - **MCP-005（レイヤーと比較のツール）**: 次のツールを備えなければならない（MUST）。
   - `zvr_add_layer`: 既存のレイヤーを残したまま、新しいデータを別のレイヤーとして足す。
   - `zvr_configure_layer`: 表示 ON/OFF、表現モード、スカラー、アクティブ化、削除（`action`: `update` / `remove` / `set_active`）と、`opacity`（`[0.05, 1.0]` に丸める）・`color_mode`（`scalar` / `tint`）・`tint_rgb`（`[r, g, b]`、各 `0.0..1.0`）・`offset`（`[dx, dy, dz]`）。
-  - `zvr_configure_comparison`: `layout`（`overlay` / `side-by-side`）、`color_scale`（`unified` / `per-layer`）、`show_compare_hud`、`auto_space_x`、`reset_offsets`。応答に `unified_scalar_range` と `layer_count` を含む。
+  - `zvr_configure_comparison`: `layout`（`overlay` / `side-by-side`）、`color_scale`（`unified` / `per-layer`）、`time_sync`（`step_index` / `time_value`。`step` / `time` も受理。018/FR-001）、`show_compare_hud`、`auto_space_x`、`reset_offsets`。応答に `time_sync`・`unified_scalar_range`・`layer_count` を含む。
   - 出典: 005/FR-015（第 2 項）。参考: 004/contracts §2、005/contracts §2.1・§2.2、分析 D2。
 
 ### 受け入れシナリオ
@@ -1195,8 +1197,8 @@
   - 入力: `layer_id`、`action`（`update` / `remove` / `set_active`）、`visible`、`representation`、`scalar`、`opacity`、`color_mode`、`tint_rgb`、`offset`
   - 出力: `global_total_steps`・`global_step`・`layers`
 - `zvr_configure_comparison`
-  - 入力: `layout`、`color_scale`、`show_compare_hud`、`auto_space_x`、`reset_offsets`
-  - 出力: `layout`・`color_scale`・`show_compare_hud`・`unified_scalar_range`（`min`・`max`）・`layer_count`
+  - 入力: `layout`、`color_scale`、`time_sync`（`step_index` / `time_value`。`step` / `time` も受理）、`show_compare_hud`、`auto_space_x`、`reset_offsets`
+  - 出力: `layout`・`color_scale`・`time_sync`・`show_compare_hud`・`unified_scalar_range`（`min`・`max`）・`layer_count`
 
 ### 主なエンティティ
 
