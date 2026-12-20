@@ -2549,7 +2549,8 @@ fn writeWriteFailure(
     failure: *const video_exporter.WriteFailure,
 ) !void {
     var sentence_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-    const sentence = video_exporter.formatWriteFailure(&sentence_buf, err, failure) orelse return err;
+    // The sentence is shared with the GUI: without its marks here (023 FR-015).
+    const sentence = video_exporter.formatWriteFailureText(&sentence_buf, err, failure) orelse return err;
     writeToolFailedSentence(out_w, id_val, tool, sentence) catch |e| switch (e) {
         error.MessageTooLong => return err,
         else => return e,
@@ -4757,6 +4758,8 @@ test "SC-009-6/SC-009-7 (MCP): zvr_render_snapshot and zvr_export_media create a
             try std.testing.expect(isToolError(result));
             const prefix = try std.fmt.allocPrint(arena, "{s}保存先のフォルダがありません: ", .{fail_prefix});
             try expectSentenceWithName(toolResultText(result), prefix, folder, &folder_error_names);
+            // 023 FR-015: no break or join mark of the GUI texts in the reply.
+            try std.testing.expect(!@import("ui").phrase_break.hasMark(toolResultText(result)));
         }
 
         // 3. No space left: `/dev/full` opens and fails every write.
@@ -5164,7 +5167,7 @@ test "SC-009-9..SC-009-12 (MCP): output_path decides the format, the mode, and t
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ d, out });
             const want = try std.fmt.allocPrint(arena, "zvr_export_media failed: 出力の拡張子から形式を決められません: {s}（UnknownOutputExtension）。format で形式を指定してください。{s}", .{
                 path,
-                if (hint) "フォルダに書くときは、末尾に / を付けてください。" else "",
+                if (hint) "フォルダに書くときは、出力の末尾に / を付けてください。" else "",
             });
             try std.testing.expectEqualStrings(want, toolResultText(result));
             try std.testing.expect(!testPathExists(io, path));

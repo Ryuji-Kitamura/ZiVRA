@@ -161,6 +161,14 @@ pub fn build(b: *std.Build) void {
     m_ui.addImport("mesh", m_mesh);
     m_ui.addImport("render", m_render);
     m_ui.addImport("export_config", m_export_config);
+    // 023 research R9: the BudouX model as sorted Zig tables, generated at build time.
+    const budoux_table_mod = b.createModule(.{ .root_source_file = b.path("tools/budoux_table.zig"), .target = b.graph.host, .optimize = .Debug });
+    const budoux_table_exe = b.addExecutable(.{ .name = "budoux_table", .root_module = budoux_table_mod });
+    const budoux_table_run = b.addRunArtifact(budoux_table_exe);
+    budoux_table_run.addFileArg(b.path("assets/budoux/ja.json"));
+    const budoux_ja_zig = budoux_table_run.addOutputFileArg("budoux_ja.zig");
+    m_ui.addImport("budoux_ja", b.createModule(.{ .root_source_file = budoux_ja_zig }));
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = budoux_table_mod, .filters = if (test_filter) |f| &.{f} else &.{} })).step);
     mod.addImport("ui", m_ui);
     addModuleTests(b, m_ui, shader_step, test_filter, test_step);
     const m_media = b.createModule(.{ .root_source_file = b.path("src/media/root.zig"), .target = target, .optimize = optimize, .link_libc = true, .sanitize_thread = tsan_opt });

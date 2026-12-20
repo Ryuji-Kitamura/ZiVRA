@@ -2198,7 +2198,7 @@ const StudioLayerRows = struct {
 };
 
 /// Toast for `dialog.Result.too_many` (Win32 `FNERR_BUFFERTOOSMALL`, `FR-009`).
-const too_many_files_toast = "選択ファイルが多すぎます。フォルダごと開いてください";
+const too_many_files_toast = "選択したファイルが多すぎます。フォルダごと開いてください";
 
 /// `dialog.show`, with out-of-memory treated as "no native dialog" (the in-app
 /// picker is used). Blocks until the user closes the dialog.
@@ -2289,11 +2289,11 @@ fn addLayerPaths(
 ) void {
     if (paths.len == 0) return;
     if (!loader.hasDataset()) {
-        _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読込失敗");
+        _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読み込みに失敗しました");
         return;
     }
     const index = loader.addLayerFromPaths(paths, ctrl) catch |err| {
-        text.toast("レイヤー追加失敗: {s}", .{@errorName(err)});
+        text.toast("レイヤーの追加に失敗しました: {s}", .{@errorName(err)});
         return;
     };
     // Slot index == layer index; `syncExtraLayers` uploads the new slot.
@@ -2307,7 +2307,7 @@ fn addLayerPaths(
         break :blk .{ .count = loader.layers.layerCount(), .id = l.id, .name_buf = nb, .name_len = nlen };
     };
     vk.ensureSlotCount(layer_info.count) catch |err| {
-        text.toast("GPU転送失敗: {s}", .{@errorName(err)});
+        text.toast("GPU への転送に失敗しました: {s}", .{@errorName(err)});
         return;
     };
     vk.setSlotVisible(index, true) catch {};
@@ -2821,7 +2821,7 @@ fn handleStudioUiAction(
             switch (res) {
                 .selected => |paths| {
                     overlay.closeFilePicker();
-                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読込失敗");
+                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, paths, "読み込みに失敗しました");
                 },
                 .cancelled => overlay.closeFilePicker(),
                 .too_many => {
@@ -2846,7 +2846,7 @@ fn handleStudioUiAction(
             switch (openFolderOutcome(res)) {
                 .load => |folder| {
                     overlay.closeFilePicker();
-                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{folder}, "読込失敗");
+                    _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{folder}, "読み込みに失敗しました");
                 },
                 .close_picker => overlay.closeFilePicker(),
                 // No native dialog: the in-app picker stays open for ［このフォルダを開く］.
@@ -2859,7 +2859,7 @@ fn handleStudioUiAction(
                 host.pending_layer_add = false;
                 addLayerPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path});
             } else {
-                _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path}, "読込失敗");
+                _ = loadPrimaryPaths(vk, loader, ctrl, host, text, has_dataset, has_fitted_cam, &.{path}, "読み込みに失敗しました");
             }
         },
         .apply_preset => |preset| {
@@ -2972,7 +2972,7 @@ fn handleStudioUiAction(
                 _ = ctrl.setTimeAxis(ctrl.latestParams().time_axis_id);
                 text.toast("時間変数を検出中（全ステップを読み込みます）", .{});
             } else {
-                text.toast("データ未読込", .{});
+                text.toast("データが読み込まれていません", .{});
             }
         },
         .folder_selected => {
@@ -3145,7 +3145,7 @@ fn handleStudioUiAction(
             };
             // Slot index == layer index: the worker re-uploads every visible slot.
             vk.ensureSlotCount(restored.count) catch |err| {
-                text.toast("GPU転送失敗: {s}", .{@errorName(err)});
+                text.toast("GPU への転送に失敗しました: {s}", .{@errorName(err)});
                 return;
             };
             host.slot0_key = null;
@@ -10523,7 +10523,7 @@ pub fn runStudioWindow(
     if (initial_list.len > 0) {
         // `loadPrimaryPaths` starts from the latest requested slice.
         _ = ctrl.updateSlice(init_slice);
-        if (loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, initial_list, "読込失敗")) {
+        if (loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, initial_list, "読み込みに失敗しました")) {
             // No load toast at startup (only failures are reported).
             text.clearToast();
 
@@ -10656,7 +10656,7 @@ pub fn runStudioWindow(
                         loader.mutex.unlock(io);
                     } else |err| {
                         loader.invalidateGpuKey(io, entry.layer_id);
-                        toast_len = formatToast(&toast_buf, "GPU転送失敗: {s}", .{@errorName(err)});
+                        toast_len = formatToast(&toast_buf, "GPU への転送に失敗しました: {s}", .{@errorName(err)});
                         toast_remaining_ns = 3 * std.time.ns_per_s;
                     }
                 } else if (entry.already_on_gpu) {
@@ -10675,7 +10675,7 @@ pub fn runStudioWindow(
                         @memcpy(nm_buf[0..nm_len], nm[0..nm_len]);
                     }
                     loader.mutex.unlock(io);
-                    toast_len = formatToast(&toast_buf, "レイヤー読込失敗: {s}", .{nm_buf[0..nm_len]});
+                    toast_len = formatToast(&toast_buf, "レイヤーの読み込みに失敗しました: {s}", .{nm_buf[0..nm_len]});
                     toast_remaining_ns = 3 * std.time.ns_per_s;
                 }
 
@@ -10901,14 +10901,14 @@ pub fn runStudioWindow(
                 },
                 .file_drop => |drop| {
                     // `drop.path` is only valid until the next `pollEvent`; the loader copies it.
-                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{drop.path}, "D&D読込失敗");
+                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, &.{drop.path}, "D&D での読み込みに失敗しました");
                     needs_redraw = true;
                 },
                 .file_drop_batch => |batch| {
                     // Several files in one drop: ONE sequential layer (`openPaths`),
                     // replacing the layers like a single drop. The paths are only valid
                     // until the next `pollEvent`; the loader copies what it keeps.
-                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, batch.paths, "D&D読込失敗");
+                    _ = loadPrimaryPaths(vk, &loader, &ctrl, &host, text, &has_dataset, &has_fitted_cam, batch.paths, "D&D での読み込みに失敗しました");
                     needs_redraw = true;
                 },
                 .pointer_move => |p| {

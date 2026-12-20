@@ -324,6 +324,11 @@ pub const FontFace = struct {
         const clamped_px = std.math.clamp(px_size, min_px_size, max_px_size);
         const gid = self.lookupGlyphId(codepoint);
 
+        // The break and join marks of GUI texts (023 FR-013): no width, nothing drawn.
+        if (codepoint == 0x200B or codepoint == 0x2060) {
+            return .{ .pixels = try gpa.alloc(u8, 0), .width = 0, .height = 0, .bearing_x = 0, .bearing_y = 0, .advance_px = 0.0 };
+        }
+
         if (isWhitespace(codepoint)) {
             const advance = self.whitespaceAdvancePx(codepoint, gid, clamped_px);
             return .{
@@ -1265,6 +1270,20 @@ test "FontFace synthetic simple, compound, wrap-around curve, tofu, and whitespa
     try std.testing.expectEqual(@as(u8, 255), g_tofu.pixels[0]);
     const center = g_tofu.pixels[(g_tofu.height / 2) * g_tofu.width + (g_tofu.width / 2)];
     try std.testing.expectEqual(@as(u8, 0), center);
+}
+
+test "023 FR-013: the break and join marks take no width and draw nothing" {
+    const gpa = std.testing.allocator;
+    const ttf = try TestFontBuilder.buildSyntheticTtf(gpa);
+    defer gpa.free(ttf);
+    const face = try FontFace.init(ttf);
+    for ([_]u21{ 0x200B, 0x2060 }) |cp| {
+        const g = try face.rasterizeCodepoint(gpa, cp, 20);
+        defer gpa.free(g.pixels);
+        try std.testing.expectEqual(@as(u16, 0), g.width);
+        try std.testing.expectEqual(@as(u16, 0), g.height);
+        try std.testing.expectEqual(@as(f32, 0.0), g.advance_px);
+    }
 }
 
 test "max_px_size is 96: a 72px glyph (18px x 4.0) is not clamped" {

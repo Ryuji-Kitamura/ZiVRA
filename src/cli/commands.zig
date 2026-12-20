@@ -1938,7 +1938,8 @@ fn runExport(
         // Before the write failure: `FfmpegFailed` records the removed video too.
         if (try writeFfmpegFailure(gpa, stderr, err, cfg, resolved_format, output_path)) return 1;
         var msg_buf: [video_exporter.write_failure_buf_len]u8 = undefined;
-        const msg = video_exporter.formatWriteFailure(&msg_buf, err, &write_failure) orelse @errorName(err);
+        // The sentence is shared with the GUI: without its marks here (023 FR-015).
+        const msg = video_exporter.formatWriteFailureText(&msg_buf, err, &write_failure) orelse @errorName(err);
         try stderr.print("error: export failed: {s}\n", .{msg});
         try stderr.flush();
         return 1;
@@ -3382,6 +3383,8 @@ test "SC-009-6/SC-009-7 (CLI): export creates a missing parent folder and prints
         const argv = [_][]const u8{ "zvr", "export", vtk_path, "-o", out } ++ size;
         try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, &argv, &out_aw.writer, &err_aw.writer));
         try expectSentenceWithName(err_aw.written(), "error: export failed: 保存先のフォルダがありません: ", folder, &folder_error_names, "）\n");
+        // 023 FR-015: no break or join mark of the GUI texts on stderr.
+        try std.testing.expect(!@import("ui").phrase_break.hasMark(err_aw.written()));
         out_aw.clearRetainingCapacity();
         err_aw.clearRetainingCapacity();
     }
@@ -3862,7 +3865,7 @@ test "SC-009-9..SC-009-11 (CLI): -o decides the format, the mode, and the folder
             try std.testing.expectEqual(@as(u8, 1), try run(io, gpa, argv.items, &out_aw.writer, &err_aw.writer));
             const want = try std.fmt.allocPrint(gpa, "error: export failed: 出力の拡張子から形式を決められません: {s}（UnknownOutputExtension）。--format で形式を指定してください。{s}\n", .{
                 out,
-                if (case.hint) "フォルダに書くときは、末尾に / を付けてください。" else "",
+                if (case.hint) "フォルダに書くときは、出力の末尾に / を付けてください。" else "",
             });
             defer gpa.free(want);
             try std.testing.expectEqualStrings(want, err_aw.written());

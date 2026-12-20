@@ -3856,26 +3856,18 @@ pub const StudioOverlay = struct {
         try self.emitIconAA(.help_circle, r.x + r.w * 0.5, r.y + r.h * 0.5, 14.0, style.content);
     }
 
-    /// `text` broken into lines no wider than `max_w`, by the glyph advances.
-    fn wrapByAdvance(self: *StudioOverlay, text: []const u8, px: u16, max_w: f32, out: [][]const u8) !usize {
-        var count: usize = 0;
-        var line_start: usize = 0;
-        var w: f32 = 0.0;
-        var idx: usize = 0;
-        while (idx < text.len) {
-            const cp_start = idx;
-            _ = nextUtf8Codepoint(text, &idx);
-            const cw = (try self.measureText(text[cp_start..idx], px, false)).width;
-            if (w + cw > max_w and cp_start > line_start and count + 1 < out.len) {
-                out[count] = text[line_start..cp_start];
-                count += 1;
-                line_start = cp_start;
-                w = 0.0;
-            }
-            w += cw;
+    const AdvanceWidth = struct {
+        overlay: *StudioOverlay,
+        px: u16,
+        pub fn width(self: @This(), bytes: []const u8) !f32 {
+            return (try self.overlay.measureText(bytes, self.px, false)).width;
         }
-        out[count] = text[line_start..];
-        return count + 1;
+    };
+
+    /// `text` broken into lines no wider than `max_w`, by the glyph advances
+    /// and the line-break rules of `overlay_logic.wrapWith`.
+    fn wrapByAdvance(self: *StudioOverlay, text: []const u8, px: u16, max_w: f32, out: [][]const u8) !usize {
+        return overlay_logic.wrapWith(text, max_w, out, AdvanceWidth{ .overlay = self, .px = px });
     }
 
     /// A `w` x `h` tip by `q` (`data-model.md` 5.2): below right, turned to
@@ -7110,7 +7102,7 @@ pub const StudioOverlay = struct {
         const anim_row = exportAnimRowRect(c);
         try self.emitExportRowLabelHelp(c, anim_row, "動き", .export_motion);
         if (s.format.kind() == .still) {
-            try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画は、今のステップを 1 枚書き出します", 12, t.text_secondary, false);
+            try self.emitTextVCenteredLeft(anim_row, 0.0, "静止画では今のステップを 1 枚書き出します", 12, t.text_secondary, false);
         } else {
             const shown = effectiveAnimMode(s.anim_choice, state.total_steps);
             var anim_seg: [gui_anim_labels.len]SegmentChoice = undefined;
@@ -9646,7 +9638,7 @@ fn t079CheckRows(o: *StudioOverlay, verts: []const UiVertex, state: UiSnapshotSt
     // 「動き」: three choices of 120, or the note for still images.
     fails += try t079ExpectText(o, verts, tag, g.label(f.motion), scale, "動き", 12);
     if (s.format.kind() == .still) {
-        fails += try t079ExpectText(o, verts, tag, g.row(f.motion), scale, "静止画は、今のステップを 1 枚書き出します", 12);
+        fails += try t079ExpectText(o, verts, tag, g.row(f.motion), scale, "静止画では今のステップを 1 枚書き出します", 12);
     } else {
         fails += t079ExpectChoices(o, tag, .export_anim_mode, gui_anim_labels.len, g.row(f.motion), t079_motion_w, t079_motion_w);
     }
@@ -10166,7 +10158,7 @@ test "export modal motion row: three choices for moving formats, one selected; a
                 const verts = try overlay.buildVertices(state);
                 const row = StudioOverlay.exportAnimRowRect(card);
                 if (format.kind() == .still) {
-                    // No choices; 「静止画は、今のステップを 1 枚書き出します」 in their place.
+                    // No choices; 「静止画では今のステップを 1 枚書き出します」 in their place.
                     for (0..3) |k| {
                         const r = StudioOverlay.exportAnimRect(card, k);
                         try std.testing.expect(!hasFillColor(verts, r, active) and !hasFillColor(verts, r, idle));
@@ -10891,6 +10883,76 @@ test "confirm_fallback modal: texts of the 3 reasons, its two buttons, fits at l
     try std.testing.expect(scrim.action == .none and scrim.visual_changed);
     try std.testing.expectEqual(ExportModalPhase.configuring, overlay.exportModalPhase());
     try t063Invariants(&overlay);
+}
+
+test "023 FR-013: with the real font the marks take no width and add no vertices" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.frame_scale = 1.0;
+    const plain = "切り替え";
+    const marked = [_][]const u8{ "切り\u{2060}替え", "切り\u{200B}替え" };
+    const plain_w = (try overlay.measureText(plain, 12, false)).width;
+    const box = Rect{ .x = 10.0, .y = 10.0, .w = 200.0, .h = 20.0 };
+    overlay.vertices.clearRetainingCapacity();
+    try overlay.emitTextVCenteredLeft(box, 0.0, plain, 12, .{ 1, 1, 1, 1 }, false);
+    const plain_v = overlay.vertices.items.len;
+    try std.testing.expect(plain_v > 0);
+    for (marked) |m| {
+        try std.testing.expectEqual(plain_w, (try overlay.measureText(m, 12, false)).width);
+        overlay.vertices.clearRetainingCapacity();
+        try overlay.emitTextVCenteredLeft(box, 0.0, m, 12, .{ 1, 1, 1, 1 }, false);
+        try std.testing.expectEqual(plain_v, overlay.vertices.items.len);
+    }
+}
+
+test "023 SC-006: the wrapped GUI texts stay within the line limits of their places" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    var overlay = try loadTestOverlay(gpa, mf.data);
+    defer overlay.deinit();
+    overlay.frame_scale = 1.0;
+    var lines: [32][]const u8 = undefined;
+
+    // Help tips: title and body together in 12 lines of the widest tip.
+    const tip_inner = tip_max_w - tip_pad * 2.0;
+    for (std.enums.values(help_texts.HelpTopic)) |topic| {
+        const nt = try overlay.wrapByAdvance(help_texts.title(topic), tip_title_px, tip_inner, &lines);
+        const nb = try overlay.wrapByAdvance(help_texts.body(topic), tip_body_px, tip_inner, &lines);
+        if (nt + nb > tip_max_lines) std.debug.print("023 SC-006: tip {s}: {d} lines\n", .{ @tagName(topic), nt + nb });
+        try std.testing.expect(nt + nb <= tip_max_lines);
+    }
+
+    // Welcome: heading and note in 4 lines each at the narrowest card
+    // (`welcome_min_w` 240 minus `welcome_pad` 20 on each side).
+    try std.testing.expect(wrapLineCount(overlay_texts.welcome_heading_text, welcome_heading_px, 200.0) <= welcome_max_lines);
+    try std.testing.expect(wrapLineCount(overlay_texts.welcome_note_text, welcome_note_px, 200.0) <= welcome_max_lines);
+
+    const state = testState(true, false, 10);
+    const layout = overlay.computeLayout(state);
+    // The text width of the result card (`text_box` in the result modals).
+    const result_w = layout.export_result_card.w - 40.0;
+
+    // Result and failure texts: 4 lines (`banner_max_lines`).
+    const results = [_][]const u8{
+        "保存しました: /home/user/simulation/results/run01_frames/",
+        "出力の拡張子から形式を決められません: C:\\data\\out.xyz（UnknownOutputExtension）。--format で形式を指定してください。",
+    };
+    for (results) |text| try std.testing.expect(wrapByEstimate(text, banner_path_px, result_w, &lines) <= banner_max_lines);
+
+    // The completion warning: 3 lines without 「…」 for numbers of 9 digits.
+    const warning = "ベクター SVG の要素が上限を超えました（123,456,789 > 25,000）。ベクターのまま書き出しましたが、開くのに時間がかかることがあります。";
+    try std.testing.expect(wrapByEstimate(warning, 12, result_w, &lines) <= 3);
+
+    // The codec warnings of the export modal: the 2 lines of `emitWarningLines`.
+    const warn_w = StudioOverlay.exportWarningRect(layout.export_card).w;
+    try std.testing.expect(wrapByEstimate(export_config.codecWarning(.mp4, .h264).?, 12, warn_w, &lines) <= 2);
+    try std.testing.expect(wrapByEstimate("WebM では VP9・AV1 だけを選べます", 12, warn_w, &lines) <= 2);
 }
 
 test "export completion modal shows the vector SVG warning in 3 lines on a 248 card; none keeps the 008 modal (T033)" {
@@ -12469,7 +12531,10 @@ test "StudioOverlay side-by-side pane badge moves clear of open cards" {
 //   export_modal         0xa59544e591db3d14
 //   completed            0x5686a6661a452920
 //   completed_warning    0x6002073e75b8ea1c
-const sc0085_hash_welcome: u64 = 0xa3bceb45f08f5b44;
+/// 023 (T021) changed this screen on purpose: the left panel note breaks at
+/// phrase boundaries (「ここに|データの」, not 「ここにデー|タの」). Value before 023:
+/// 0xa3bceb45f08f5b44.
+const sc0085_hash_welcome: u64 = 0x34743f9ef36b1b6a;
 // 018 (T011): left panel added time-sync segmented control and Y/Z offset
 // nudges; hashes updated intentionally where the left panel is drawn.
 const sc0085_hash_main_variables: u64 = 18188541168497166410;
@@ -12479,13 +12544,17 @@ const sc0085_hash_display_fps_banner: u64 = 362796020561516724;
 /// its tint dot (the name 14 px right). Value before 012: 0xe6493daa8701b53b.
 const sc0085_hash_layers_side_by_side: u64 = 0xbc2922c30b9e8b70;
 const sc0085_hash_export_modal: u64 = 0xac825d2fdf19ae5e;
-const sc0085_hash_picker: u64 = 0x6d8861619a883f1a;
+/// 023 (T021): the left panel note behind the picker changed as in
+/// `sc0085_hash_welcome`. Value before 023: 0x6d8861619a883f1a.
+const sc0085_hash_picker: u64 = 0xee526b93c75803b0;
 const sc0085_hash_exporting: u64 = 0x33b38bec229b2943;
 const sc0085_hash_completed: u64 = 0x2bcb6169926a1f37;
 const sc0085_hash_failed: u64 = 0xd5d69241e1294834;
 /// 009 (T033 / T038): the completion modal with the vector SVG warning, a new
-/// screen (not one of the nine above). Taken by T038.
-const sc0085_hash_completed_warning: u64 = 15166222353431497099;
+/// screen (not one of the nine above). Taken by T038. 023 (T021) changed it on
+/// purpose: the warning breaks before 「書き出しました」, not inside it. Value
+/// before 023 (with 018): 15166222353431497099.
+const sc0085_hash_completed_warning: u64 = 1961315819768675195;
 
 /// Folds the vertices field by field (no padding bytes) into a Wyhash.
 fn sc0085VertexHash(verts: []const UiVertex) u64 {
