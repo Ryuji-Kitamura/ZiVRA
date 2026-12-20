@@ -24,6 +24,7 @@ const ffmpeg_locator = @import("export").ffmpeg_locator;
 const png_writer = @import("export").png_writer;
 const svg_writer = @import("export").svg_writer;
 const mcp_server = @import("mcp").server;
+const dataset_summary = @import("mcp").dataset_summary;
 const tool_options = @import("mcp").tool_options;
 const mesh_io = @import("mesh_io.zig");
 const cli_flags = @import("flags.zig");
@@ -83,6 +84,7 @@ const parseComparisonFlag = cli_flags.parseComparisonFlag;
 const autoSpaceLayersAtStep = cli_flags.autoSpaceLayersAtStep;
 const parseDisplayFlag = cli_flags.parseDisplayFlag;
 const selectTimeVariable = cli_flags.selectTimeVariable;
+const selectTimeVariableForLayers = cli_flags.selectTimeVariableForLayers;
 const applyScalarSpec = cli_flags.applyScalarSpec;
 
 /// Writes the 003 `inspect --json` fields (each preceded by a comma).
@@ -561,10 +563,9 @@ fn runInspect(
             const dataset_format = mcp_server.stepDatasetFormat(io, gpa, &seq, idx);
             if (json) {
                 if (idx > 0) try stdout.writeByte(',');
-                try stdout.print(
-                    "{{\"step\":{d},\"time\":{d:.6},\"label\":",
-                    .{ idx, meta.time_value },
-                );
+                try stdout.print("{{\"step\":{d},\"time\":", .{idx});
+                try dataset_summary.writeJsonTimeRaw(stdout, meta.time_value, meta.time_float32);
+                try stdout.writeAll(",\"label\":");
                 try writeJsonEscaped(stdout, meta.label);
                 try stdout.print(
                     ",\"format\":\"{s}\",\"bytes\":{d},\"vertices\":{d},\"cells\":{d},\"bbox_min\":[{d:.6},{d:.6},{d:.6}],\"bbox_max\":[{d:.6},{d:.6},{d:.6}],\"scalar_range\":[{d:.6},{d:.6}]",
@@ -586,11 +587,11 @@ fn runInspect(
                 try writeInspectJsonExtras(gpa, stdout, &mesh, dataset_format, null);
                 try stdout.writeByte('}');
             } else {
+                try stdout.print("  [{d}] t=", .{idx});
+                try dataset_summary.writeTimeText(stdout, meta.time_value, meta.time_float32);
                 try stdout.print(
-                    "  [{d}] t={d:.6} label={s} format={s} vertices={d} cells={d} scalar=[{d:.4}, {d:.4}] dataset={s} scalar_fields={d}\n",
+                    " label={s} format={s} vertices={d} cells={d} scalar=[{d:.4}, {d:.4}] dataset={s} scalar_fields={d}\n",
                     .{
-                        idx,
-                        meta.time_value,
                         meta.label,
                         formatFromMeshFormat(meta.format).label(),
                         mesh.vertexCount(),
@@ -659,7 +660,8 @@ fn runInspect(
                 parse_ms,
             },
         );
-        try stdout.print(",\"time\":{d:.6}", .{loaded.step_time});
+        try stdout.writeAll(",\"time\":");
+        try dataset_summary.writeJsonTimeRaw(stdout, loaded.step_time, loaded.step_time_float32);
         try writeInspectJsonExtras(gpa, stdout, &loaded.mesh, loaded.dataset_format, &seq);
         try stdout.writeAll("}\n");
     } else {
@@ -1824,7 +1826,19 @@ fn runExport(
     }
     // Taken after every layer is added: `addFromPaths` may move the layer list.
     const seq: *dataset_sequence.DatasetSequence = if (layered) &lm.layers.items[0].seq else &single_seq.?;
-    // The shared timeline of all layers (`max(1, max_i stepCount_i)`).
+
+    // Time labels and `time_value` sync timelines follow the active time variable (`018` FR-001/FR-002).
+    if (disp.time_var) |tv| {
+        if (layered) {
+            if (!try selectTimeVariableForLayers(io, gpa, &lm, tv, stderr)) return 2;
+        } else {
+            if (!try selectTimeVariable(io, seq, tv, stderr)) return 2;
+        }
+    } else if (layered) {
+        try lm.rebuildTimeTimeline(gpa);
+    }
+
+    // The shared timeline of all layers (`globalTotalSteps` handles both `step_index` and `time_value`).
     const total_steps: u32 = if (layered) lm.globalTotalSteps() else seq.stepCount();
 
     // Format, mode, and the folder of a PNG sequence from `--format`, `--mode`, and
@@ -1849,11 +1863,6 @@ fn runExport(
     plan.applyTo(&cfg);
 
     cfg.frame_count = video_exporter.resolveFrameCount(if (frames_explicit) cfg.frame_count else null, cfg.mode, total_steps);
-
-    // Time labels in the HUD follow the active time variable.
-    if (disp.time_var) |tv| {
-        if (!try selectTimeVariable(io, seq, tv, stderr)) return 2;
-    }
 
     if (disp.scalar) |spec| {
         if (seq.stepCount() == 0) {
@@ -2661,7 +2670,8 @@ test "cli 003 inspect/slice extensions and rejection of invalid option values" {
         try std.testing.expect(std.mem.indexOf(u8, s, "\"dataset_format\":\"vtk_unstructured_grid\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, s, "\"id\":\"cell:pressure\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, s, "\"active\":\"TimeValue\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, s, "\"time\":0.500000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s, "\"time\":0.5") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s, "\"time\":0.500000") == null);
         out_aw.clearRetainingCapacity();
         err_aw.clearRetainingCapacity();
     }
@@ -3997,6 +4007,9 @@ const sc011_3_usage_line = "           [--grid-floor|--no-grid-floor] [--boundin
 /// `sc011_3NormalizeAlloc` drops it as well, so the 010 constants still hold.
 const sc012_usage_ffmpeg_fallback = " [--ffmpeg-fallback <fail|png-seq>]";
 
+/// The flag 018 adds to `view` and `export` usage (`018` FR-001).
+const sc018_usage_time_sync = " [--time-sync <step|time>]";
+
 /// The `--preset` choice 012 adds to the `export` usage (`contracts/cli-and-mcp.md`
 /// 2); `sc011_3NormalizeAlloc` writes the 010 form back.
 const sc012_usage_preset_fit = "[--preset <isometric|front|top|side|fit>]";
@@ -4008,7 +4021,8 @@ const sc010_usage_preset = "[--preset <isometric|front|top|side>]";
 /// their order are still compared).
 fn sc011_3NormalizeAlloc(arena: std.mem.Allocator, text: []const u8, tmp_dir: []const u8) ![]u8 {
     const no_fit = try std.mem.replaceOwned(u8, arena, text, sc012_usage_preset_fit, sc010_usage_preset);
-    const no_012 = try std.mem.replaceOwned(u8, arena, no_fit, sc012_usage_ffmpeg_fallback, "");
+    const no_018 = try std.mem.replaceOwned(u8, arena, no_fit, sc018_usage_time_sync, "");
+    const no_012 = try std.mem.replaceOwned(u8, arena, no_018, sc012_usage_ffmpeg_fallback, "");
     const no_usage = try std.mem.replaceOwned(u8, arena, no_012, sc011_3_usage_line, "");
     const no_tmp = try std.mem.replaceOwned(u8, arena, no_usage, tmp_dir, "<tmp>");
     var out: std.ArrayList(u8) = .empty;
@@ -4688,4 +4702,64 @@ test "014 FR-002: --version prints the zvr name, and the usage names the zvr com
     try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "  zvr inspect ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "ZVR_FFMPEG") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "p3") == null);
+}
+
+test "018 FR-001/FR-002/FR-003 (CLI): inspect unrounded Float32/non-finite time and export --time-var/--time-sync" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "f32");
+    for ([_]f64{ 0.1, std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }, 0..) |t, k| {
+        const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", t);
+        defer gpa.free(xml);
+        var name_buf: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "f32/s_{d}.vtu", .{k + 1}), .data = xml });
+    }
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const f32_dir = try std.fmt.allocPrint(arena, "{s}/f32", .{tmp_dir});
+
+    var out_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer out_aw.deinit();
+    var err_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer err_aw.deinit();
+
+    // FR-003: inspect --json prints 0.1 (Float32) and "nan"/"inf"/"-inf".
+    const rc = try run(io, gpa, &.{ "zvr", "inspect", f32_dir, "--all-steps", "--time-var", "TimeValue", "--json" }, &out_aw.writer, &err_aw.writer);
+    try std.testing.expectEqual(@as(u8, 0), rc);
+    const json_out = out_aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, json_out, "\"time\":0.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_out, "\"time\":\"nan\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_out, "\"time\":\"inf\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_out, "\"time\":\"-inf\"") != null);
+
+    // FR-002 + FR-001: export applies --time-var across layers (plain layer 0 + timed layer 1) with --time-sync time.
+    const plain_vtk =
+        \\# vtk DataFile Version 4.2
+        \\plain
+        \\ASCII
+        \\DATASET UNSTRUCTURED_GRID
+        \\POINTS 4 float
+        \\0 0 0
+        \\1 0 0
+        \\0 1 0
+        \\0 0 1
+        \\CELLS 1 5
+        \\4 0 1 2 3
+        \\CELL_TYPES 1
+        \\10
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain.vtk", .data = plain_vtk });
+    const plain_path = try std.fmt.allocPrint(arena, "{s}/plain.vtk", .{tmp_dir});
+    const out_png = try std.fmt.allocPrint(arena, "{s}/out.png", .{tmp_dir});
+    out_aw.clearRetainingCapacity();
+    err_aw.clearRetainingCapacity();
+    const exp_rc = try run(io, gpa, &.{ "zvr", "export", plain_path, "--layer", f32_dir, "--time-var", "TimeValue", "--time-sync", "time", "-o", out_png, "--software", "--width", "64", "--height", "64" }, &out_aw.writer, &err_aw.writer);
+    try std.testing.expectEqual(@as(u8, 0), exp_rc);
 }

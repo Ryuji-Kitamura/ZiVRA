@@ -920,6 +920,9 @@ pub const WidgetKind = enum {
     colormap_area,
     /// Layer X-offset nudge: index = position * 2 + (0 for -X, 1 for +X).
     layer_offset_nudge,
+    layer_offset_nudge_y,
+    layer_offset_nudge_z,
+    compare_time_sync,
     /// Layer-removal toast while `UiSnapshotState.toast_undo` (`FR-015`).
     toast_undo,
     /// Name on the menu bar: index into `menu_model.all_menus`.

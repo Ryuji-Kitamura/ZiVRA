@@ -452,7 +452,13 @@ pub fn syncLayerSlots(fr: *const FrameRenderer, cfg: ExportConfig, st: FrameStat
     for (lm.layers.items, 0..) |*layer, i| {
         if (!layer.visible) continue;
         const c = fr.layerCache(i);
-        const local = lm.localStep(i, st.step_idx);
+        const local = lm.resolveLocalStep(i, st.step_idx) orelse {
+            layer.pre_start_hidden = true;
+            c.step_time_missing = true;
+            layer.stats.step_time_missing = true;
+            continue;
+        };
+        layer.pre_start_hidden = false;
         c.ensureStepLoaded(fr.io, &layer.seq, local) catch |err| {
             noteLayerLoadFailure(cfg, i);
             return err;
