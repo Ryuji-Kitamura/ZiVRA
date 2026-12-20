@@ -174,6 +174,7 @@ improve-code（観点は 1 章 時間計算量・2 章 空間計算量・13 章 
 - 場所: `src/platform/window.zig:185-196` の `vulkan_library_candidates`。macOS では `libvulkan.1.dylib`・`libvulkan.dylib`・`libMoltenVK.dylib` を、フォルダを含まない名前で `dlopen` している（絶対パスの候補もあるが、名前だけの候補が先）。
 - `dlopen(3)`（dyld のソースにある man page。https://keith.github.io/xcode-man-pages/dlopen.3.html）によると、フォルダを含まない名前は、`DYLD_LIBRARY_PATH` → 呼び出したファイルや実行ファイルの `LC_RPATH` → 作業フォルダ（制限の無いプロセスのときだけ）→ 古い実行ファイル向けの予備の場所、の順に探す。今の ZiVRA は set-uid でも entitlements 付きの署名でもないので、作業フォルダも探される見込み。配布のときに署名の設定（hardened runtime など）を変えると、制限のあるプロセスになって作業フォルダを探さなくなるかは未確認（文書に書かれておらず、macOS の実機が要るため）。
 - 直し方の案: 名前だけの候補をやめ、`@rpath/` を付けた名前（アプリの中の `Contents/Frameworks`）と、決まった絶対パスだけを候補にする。
+- 2026-12-19: 直した（ブランチ `macos-vulkan-loader`）。アプリのバンドルは無く、実行ファイルに LC_RPATH も無いので、`@rpath/` の候補は今は当たらない。読めなくなる環境と確かめた範囲は、現行仕様の末尾の「macOS の Vulkan のローダーの、main からの変化」に書いた。
 
 
 ## 画面の日本語と折り返しを直す（023、2026-12-19）
