@@ -35,7 +35,18 @@ while [ "$#" -gt 0 ]; do
 done
 case "$steps" in ''|*[!0-9]*) [ -z "$steps" ] || { echo "--steps needs a number" >&2; exit 2; } ;; esac
 if [ "${#models[@]}" -eq 0 ]; then
-  mapfile -t models < <(cd "$root" && git ls-files 'specs/*.qnt')
+  # A failure inside < <(...) is not seen by set -e, so take the list first.
+  # In a worktree mounted without its main repository, git ls-files fails.
+  if ! list="$(cd "$root" && git ls-files 'specs/*.qnt')"; then
+    echo "quint-check: could not list the models with git ls-files; pass the model files as arguments" >&2
+    exit 2
+  fi
+  [ -z "$list" ] || mapfile -t models <<<"$list"
+fi
+# Never report "all passed" without checking a model.
+if [ "${#models[@]}" -eq 0 ]; then
+  echo "quint-check: no models to check" >&2
+  exit 2
 fi
 
 # run_args / verify_steps / witness_args per model, from the feature records.
