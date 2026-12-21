@@ -104,12 +104,53 @@ jobs:
     needs: [build-cross, package-windows-installer]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$VER" '
+              index($0, "## [" ver "]") == 1 {
+                rest = substr($0, length("## [" ver "]") + 1)
+                if (rest == "" || substr(rest, 1, 1) == " ") { in_section = 1; next }
+              }
+              in_section && ($0 ~ /^## \[/ || $0 ~ /^\[[^\]]+\]: /) { exit }
+              in_section { print }
+            ' CHANGELOG.md > release-notes.md
+          fi
+          if [ -s release-notes.md ]; then
+            PREV_TAG=$(git tag --sort=-v:refname | grep -v -F -x "$TAG" | head -n 1 || true)
+            if [ -n "$PREV_TAG" ]; then
+              printf "\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" "${{ github.repository }}" "$PREV_TAG" "$TAG" >> release-notes.md
+            fi
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release (from CHANGELOG.md)
+        if: steps.notes.outputs.found == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/ZiVRA-Setup-*-win64.exe
+            artifacts/ZiVRA-linux-x86_64.tar.gz
+            artifacts/ZiVRA-macos-arm64.tar.gz
+            artifacts/ZiVRA-macos-x86_64.tar.gz
+          body_path: release-notes.md
+
+      - name: Publish GitHub Release (fallback auto-generated notes)
+        if: steps.notes.outputs.found != 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: |
