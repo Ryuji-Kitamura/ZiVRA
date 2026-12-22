@@ -20,6 +20,7 @@ const vk_context = @import("render").vk_context;
 const studio_host = @import("studio").studio_host;
 const studio_overlay = @import("ui").studio_overlay;
 const video_exporter = @import("media").video_exporter;
+const staged_output = @import("media").staged_output;
 const ffmpeg_locator = @import("export").ffmpeg_locator;
 const png_writer = @import("export").png_writer;
 const svg_writer = @import("export").svg_writer;
@@ -1480,7 +1481,15 @@ fn runView(
 
     if (out_ppm) |ppm_path| {
         if (rendered_rgba) |rgba| {
-            try vk_context.VkContext.writePpm(io, ppm_path, rgba, off_w, off_h);
+            // 026: written under a temporary name and renamed on success, so a
+            // failed write leaves no partial file and keeps one of the same name.
+            var stage = try staged_output.Staged.begin(io, gpa, ppm_path, .file, null);
+            defer stage.deinit();
+            vk_context.VkContext.writePpm(io, stage.path(), rgba, off_w, off_h) catch |err| {
+                stage.discard();
+                return err;
+            };
+            try stage.commit(null);
         }
     }
 
@@ -2266,6 +2275,40 @@ test "cli inspect slice convert and headless view e2e" {
         try std.testing.expect(std.mem.indexOf(u8, out_aw.written(), "slice_points:      3") != null);
         out_aw.clearRetainingCapacity();
         err_aw.clearRetainingCapacity();
+    }
+
+    // 026: `--out` is written under a temporary name and renamed; a write that
+    // fails keeps a file of the same name. Permissions only bind a regular user.
+    {
+        const ppm = try std.Io.Dir.cwd().readFileAlloc(io, out_ppm, gpa, .limited(64 * 1024 * 1024));
+        defer gpa.free(ppm);
+        try std.testing.expect(std.mem.startsWith(u8, ppm, "P6"));
+        const temp = try staged_output.tempPathAlloc(gpa, out_ppm);
+        defer gpa.free(temp);
+        try std.testing.expect(!testPathExists(io, temp));
+        if (builtin.os.tag == .linux and std.os.linux.geteuid() != 0) {
+            const keep_dir = try std.fmt.allocPrint(gpa, "{s}/ro_keep", .{tmp_dir_path});
+            defer gpa.free(keep_dir);
+            try std.Io.Dir.cwd().createDirPath(io, keep_dir);
+            const keep = try std.fmt.allocPrint(gpa, "{s}/a.ppm", .{keep_dir});
+            defer gpa.free(keep);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keep, .data = "keep me" });
+            const keep_dir_z = try gpa.dupeSentinel(u8, keep_dir, 0);
+            defer gpa.free(keep_dir_z);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(keep_dir_z, 0o555));
+            defer _ = std.c.chmod(keep_dir_z, 0o755);
+            const argv = [_][]const u8{ "zvr", "view", vtk_path, "--headless", "--software", "--frames", "1", "--out", keep };
+            if (run(io, gpa, &argv, &out_aw.writer, &err_aw.writer)) |rc| {
+                try std.testing.expect(rc != 0);
+            } else |_| {}
+            const kept = try std.Io.Dir.cwd().readFileAlloc(io, keep, gpa, .limited(64));
+            defer gpa.free(kept);
+            try std.testing.expectEqualStrings("keep me", kept);
+            out_aw.clearRetainingCapacity();
+            err_aw.clearRetainingCapacity();
+        } else {
+            std.debug.print("026 view --out permission: 未確認（root では chmod が効かない）\n", .{});
+        }
     }
 
     // 5. Missing file exits safely with status 1

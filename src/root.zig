@@ -61,6 +61,7 @@ pub const svg_frames = @import("media").svg_frames;
 pub const frame_sink = @import("media").frame_sink;
 pub const frame_render = @import("media").frame_render;
 pub const ffmpeg_job = @import("media").ffmpeg_job;
+pub const staged_output = @import("media").staged_output;
 pub const export_config = @import("export_config");
 pub const ffmpeg_locator = @import("export").ffmpeg_locator;
 pub const mcp_server = @import("mcp").server;

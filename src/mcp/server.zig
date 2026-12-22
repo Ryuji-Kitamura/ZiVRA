@@ -24,6 +24,7 @@ const png_writer = @import("export").png_writer;
 const jpeg_writer = @import("export").jpeg_writer;
 const svg_writer = @import("export").svg_writer;
 const video_exporter = @import("media").video_exporter;
+const staged_output = @import("media").staged_output;
 const ffmpeg_locator = @import("export").ffmpeg_locator;
 const studio_overlay = @import("ui").studio_overlay;
 const design_tokens = @import("base").design_tokens;
@@ -1082,7 +1083,7 @@ pub const McpServer = struct {
         var saved_full_path: ?[]u8 = null;
         if (save_path) |sp| {
             var write_failure: video_exporter.WriteFailure = .{};
-            writeSnapshotFile(self.io, sp, image_bytes, &write_failure) catch |err| {
+            writeSnapshotFile(self.io, self.gpa, sp, image_bytes, &write_failure) catch |err| {
                 return writeWriteFailure(out_w, id_val, "zvr_render_snapshot", err, &write_failure);
             };
             saved_full_path = try video_exporter.absolutePathAlloc(self.io, req_alloc, sp);
@@ -2570,12 +2571,26 @@ fn writeToolFailedSentence(out_w: *std.Io.Writer, id_val: std.json.Value, tool: 
 /// Writes `bytes` to `path` for `zvr_render_snapshot`, creating the parent folder
 /// first (FR-010). The folder, the open, or the write that fails is recorded in
 /// `failure` (`data-model.md` 3.2).
-fn writeSnapshotFile(io: std.Io, path: []const u8, bytes: []const u8, failure: *video_exporter.WriteFailure) !void {
+/// 026: the image is written under a temporary name next to `path` and
+/// renamed on success; a failed write leaves no partial file, keeps a file of
+/// the same name, and names `path` in `failure`.
+fn writeSnapshotFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, bytes: []const u8, failure: *video_exporter.WriteFailure) !void {
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(path)) |parent| {
         cwd.createDirPath(io, parent) catch |err| return video_exporter.recordedWriteError(failure, parent, err);
     }
-    var file = cwd.createFile(io, path, .{ .truncate = true }) catch |err| return video_exporter.recordedWriteError(failure, path, err);
+    var stage = try staged_output.Staged.begin(io, gpa, path, .file, failure);
+    defer stage.deinit();
+    writeBytesFile(io, stage.path(), bytes, failure) catch |err| {
+        stage.discard();
+        stage.rewriteFailure(failure);
+        return err;
+    };
+    try stage.commit(failure);
+}
+
+fn writeBytesFile(io: std.Io, path: []const u8, bytes: []const u8, failure: *video_exporter.WriteFailure) !void {
+    var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch |err| return video_exporter.recordedWriteError(failure, path, err);
     defer file.close(io);
     file.writeStreamingAll(io, bytes) catch |err| return video_exporter.recordedWriteError(failure, path, err);
 }
@@ -4784,6 +4799,24 @@ test "SC-009-6/SC-009-7 (MCP): zvr_render_snapshot and zvr_export_media create a
             try std.testing.expect(isToolError(result));
             const prefix = try std.fmt.allocPrint(arena, "{s}保存先に書き込む権限がありません: ", .{fail_prefix});
             try expectSentenceWithName(toolResultText(result), prefix, out, &permission_error_names);
+
+            // 026: a file of the same name in a folder that cannot be written
+            // stays as it was; the sentence names it, not the temporary name.
+            const keep_dir = try std.fmt.allocPrint(arena, "{s}/ro_keep_{s}", .{ d, tool.name });
+            try std.Io.Dir.cwd().createDirPath(io, keep_dir);
+            const keep = try std.fmt.allocPrint(arena, "{s}/a.png", .{keep_dir});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keep, .data = "keep me" });
+            const keep_dir_z = try arena.dupeSentinel(u8, keep_dir, 0);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(keep_dir_z, 0o555));
+            // So that the test folder can be removed afterwards.
+            defer _ = std.c.chmod(keep_dir_z, 0o755);
+            const keep_args = try std.fmt.allocPrint(arena, "{{\"{s}\":{s},{s}}}", .{ tool.path_key, try jsonStringAlloc(arena, keep), tool.extra });
+            const keep_result = try callToolResult(&server, arena, id, tool.name, keep_args);
+            id += 1;
+            try std.testing.expect(isToolError(keep_result));
+            try expectSentenceWithName(toolResultText(keep_result), prefix, keep, &permission_error_names);
+            const kept = try std.Io.Dir.cwd().readFileAlloc(io, keep, arena, .limited(64));
+            try std.testing.expectEqualStrings("keep me", kept);
         } else {
             std.debug.print("SC-009-6 {s} permission: 未確認（root では chmod が効かない）\n", .{tool.name});
         }

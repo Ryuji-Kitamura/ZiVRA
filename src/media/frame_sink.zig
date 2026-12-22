@@ -351,8 +351,8 @@ pub const FrameSink = struct {
         return .{ .encoded = .{ .encoder = v.encoder, .ffmpeg = v.ffmpeg } };
     }
 
-    /// A frame failed to render: stops ffmpeg. Files already written stay as
-    /// they are.
+    /// A frame failed to render: stops ffmpeg. Files already written stay
+    /// here; `exportMedia` removes them (they are under the temporary name, 026).
     fn abort(self: *FrameSink) void {
         switch (self.state) {
             .video => |*v| if (v.child) |*child| {
@@ -419,16 +419,6 @@ fn writeFramesSync(fr: *const FrameRenderer, target: SinkTarget) !SinkOutcome {
         fr.reportHanded(frame_idx + 1);
     }
     return sink.finish();
-}
-
-/// Writes all frames into `resolveSequenceDirAlloc(output_path)` and makes
-/// that directory the result path.
-pub fn writeSequenceInto(fr: *const FrameRenderer, output_path: []const u8, out: *WriteOutcome) !void {
-    const seq_dir = try resolveSequenceDirAlloc(fr.gpa, output_path);
-    fr.gpa.free(out.path);
-    out.path = seq_dir;
-    out.format = .png_sequence;
-    out.bytes = (try writeFrames(fr, .{ .png_sequence = seq_dir })).bytes;
 }
 
 /// Errors any writing path can return (`writeFramesSync`).
