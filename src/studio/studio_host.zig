@@ -247,6 +247,9 @@ const StudioLoader = struct {
     /// A folder reload replaced the file lists and its first result has not
     /// been taken yet: a shape reset that result brings keeps playback (`012` T048).
     reload_shape_pending: bool = false,
+    /// A folder reload lost times only a whole scan finds: with time sync the
+    /// controller keeps its total until that scan is done (`027` FR-005).
+    total_after_scan: bool = false,
     /// `--auto-space-x`: the worker runs `autoSpaceLayersX` once after the first
     /// step has filled each layer's `raw_bbox`.
     pending_auto_space_x: bool = false,
@@ -384,6 +387,7 @@ const StudioLoader = struct {
         self.pending_time_var = null;
         self.scan_quiet = false;
         self.reload_shape_pending = false;
+        self.total_after_scan = false;
     }
 
     /// Keeps the name of time axis candidate `id` as the chosen one (`013`
@@ -522,7 +526,7 @@ const StudioLoader = struct {
             defer self.mutex.unlock(self.io);
             _ = try self.layers.addLayer(self.gpa, new_seq, layer_name, paths[0]);
             new_index = self.layers.layerCount() - 1;
-            self.syncTimelineShapeLocked(ctrl);
+            self.syncTimelineShapeLocked(ctrl, false);
         }
         // Wake worker even if `globalTotalSteps` did not change (e.g. adding a 1-step layer).
         _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
@@ -552,7 +556,7 @@ const StudioLoader = struct {
             try self.layers.removeAt(self.gpa, index);
         }
         if (index != 0) {
-            self.syncTimelineShapeLocked(ctrl);
+            self.syncTimelineShapeLocked(ctrl, self.layers.comparison.time_sync == .time_value);
             _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             return;
         }
@@ -578,7 +582,7 @@ const StudioLoader = struct {
         self.gpu_keys.clearRetainingCapacity();
         self.layers.invalidateAllUploads();
         if (pos != 0) {
-            self.syncTimelineShapeLocked(ctrl);
+            self.syncTimelineShapeLocked(ctrl, false);
             _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             return pos;
         }
@@ -593,6 +597,8 @@ const StudioLoader = struct {
         self.shape_scalar_count = 0;
         const latest = ctrl.latestParams();
         if (self.primarySeq() != null) {
+            // The request below starts at axis 0.
+            self.refreshTimelineLocked(0);
             self.shape_time_count = self.timeAxisCandidateCountLocked();
             _ = ctrl.resetDatasetShape(.{
                 .total_steps = self.layers.globalTotalSteps(),
@@ -612,13 +618,50 @@ const StudioLoader = struct {
     fn syncTimelineShape(self: *StudioLoader, ctrl: *StudioCtrl) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.syncTimelineShapeLocked(ctrl);
+        self.syncTimelineShapeLocked(ctrl, false);
     }
 
-    fn syncTimelineShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl) void {
+    /// Switches the timeline synchronization mode and gives the controller the
+    /// step and total of the new mode. The new epoch comes before the caller
+    /// releases `mutex`, so a worker result of the old mode is dropped at lock 2
+    /// (`027` FR-004). Caller holds `mutex`.
+    fn setTimeSyncLocked(self: *StudioLoader, ctrl: *StudioCtrl, mode: layer_manager.TimeSyncMode) void {
+        var params = ctrl.latestParams();
+        params.step = self.layers.setTimeSyncMode(self.gpa, mode) catch self.layers.global_step;
+        _ = ctrl.resetDatasetShape(.{
+            .total_steps = self.layers.globalTotalSteps(),
+            .scalar_field_count = self.shape_scalar_count,
+            .time_axis_count = self.shape_time_count,
+        }, params);
+    }
+
+    /// With time sync, counts the time timeline again after the layers changed:
+    /// reads the heads not read yet and selects the shown axis (`time_axis_id`
+    /// when none is shown) first, so the total is the one the worker will find
+    /// (`027` FR-005). Step sync counts files, nothing to do. Caller holds `mutex`.
+    fn refreshTimelineLocked(self: *StudioLoader, time_axis_id: u32) void {
+        if (self.layers.comparison.time_sync != .time_value) return;
+        self.scanLayerHeadsLocked();
+        self.applyTimeAxisLocked(time_axis_id);
+        self.layers.rebuildTimeTimeline(self.gpa) catch {};
+    }
+
+    /// The total is not known before the pending scan. Caller holds `mutex`.
+    fn totalWaitsForScanLocked(self: *const StudioLoader) bool {
+        return self.total_after_scan and self.layers.comparison.time_sync == .time_value;
+    }
+
+    /// Gives the controller the total of the layers when it changed, unless a
+    /// scan has to find it first (`totalWaitsForScanLocked`). A new total stops
+    /// playback, unless `keep_playing`. Caller holds `mutex`.
+    fn syncTimelineShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl, keep_playing: bool) void {
         if (self.layers.layerCount() == 0) return;
+        self.refreshTimelineLocked(ctrl.latestParams().time_axis_id);
+        if (self.totalWaitsForScanLocked()) return;
         const total = self.layers.globalTotalSteps();
-        if (ctrl.playbackSnapshot().total_steps == total) return;
+        const before = ctrl.playbackSnapshot();
+        if (before.total_steps == total) return;
+        defer if (keep_playing and before.is_playing) ctrl.setPlaying(true);
         _ = ctrl.resetDatasetShape(.{
             .total_steps = total,
             .scalar_field_count = self.shape_scalar_count,
@@ -759,9 +802,29 @@ fn applyStudioStartupRepresentation(vk: *VkContext, loader: *StudioLoader) void 
     _ = vk.setSlotRepresentation(0, mode) catch {};
 }
 
+/// Where `studioWorkerRun` calls a test's hook. The worker holds no lock there.
+const StudioWorkerStage = enum {
+    /// After the unlocked parse and its epoch check, before short lock 2.
+    parsed,
+    /// After short lock 2 and its epoch check, before the commit entries.
+    locked,
+};
+
+/// Lets a test act as the UI thread at a fixed point of a worker pass (`027`).
+const StudioWorkerTestHook = struct {
+    ptr: *anyopaque,
+    run: *const fn (*anyopaque, StudioWorkerStage) void,
+};
+
 const StudioWorkerCtx = struct {
     ctrl: *StudioCtrl,
     loader: *StudioLoader,
+    test_hook: if (builtin.is_test) ?StudioWorkerTestHook else void = if (builtin.is_test) null else {},
+
+    fn reached(self: *const StudioWorkerCtx, stage: StudioWorkerStage) void {
+        if (!builtin.is_test) return;
+        if (self.test_hook) |hook| hook.run(hook.ptr, stage);
+    }
 };
 
 fn studioWorkerMain(ctx: *const StudioWorkerCtx) void {
@@ -870,7 +933,7 @@ const LayerWorkItem = struct {
 };
 
 /// Loads and commits one claimed request `req` using the 2-lock unlocked pipeline
-/// (`015` FR-009..FR-012, `fast_playback.qnt`):
+/// (`015` FR-009..FR-012, `025` `playback_reload.qnt`):
 ///   1. Short lock 1: snapshot metadata, check LRU cache / GPU key, acquire `StepInputHandle`.
 ///   2. Unlocked: I/O, parallel parse, `SharedMesh` (static-cell reuse + normals), `ScalarProjection`.
 ///   3. Short lock 2: re-validate `layer_id` & `seq_gen`, insert into `StepLruCache`, compute `union_bbox`.
@@ -913,6 +976,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
             for (ctx.loader.layers.layers.items) |*layer| layer.seq.scanTimeSources(io) catch {};
             ctx.loader.time_scanned = true;
             ctx.loader.scan_done = true;
+            ctx.loader.total_after_scan = false;
         }
         ctx.loader.applyTimeAxisLocked(req.time_axis_id);
 
@@ -963,7 +1027,9 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
                     .local_plane = .{ 0, 0, 0, 0 },
                     .scalar_idx = layer.active_scalar_idx,
                 };
-                if (!req.slice.enabled and item.uploaded) {
+                // The statistics and the range may be of another step: a pass that
+                // passed lock 2 before the user stepped back wrote them (`027` FR-011).
+                if (!req.slice.enabled and item.uploaded and layer.stats.local_step == local_step) {
                     if (item.confirmed_gpu_key) |confirmed| {
                         if (WorkerGpuKey.eql(confirmed, flat_key)) {
                             item.already_on_gpu = true;
@@ -1042,6 +1108,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
         return;
     }
 
+    ctx.reached(.parsed);
     // ---- Short Lock 2: Validate `seq_gen`, update LRU cache & layer stats, compute `union_bbox` ----
     var union_bbox: soa.BoundingBox = .empty;
     var world_plane: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
@@ -1049,22 +1116,21 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
         ctx.loader.mutex.lockUncancelable(io);
         defer ctx.loader.mutex.unlock(io);
 
+        // Whether the result is dropped is decided before anything is written: a
+        // dropped one leaves the layers as they are (`027` FR-004, `025`
+        // `playback_reload.qnt` `lock2FreshInv`).
+        aborted = ctx.ctrl.workerShouldAbort(req.epoch) or for (work_list.items) |*item| {
+            const idx = ctx.loader.layers.findIndexById(item.layer_id) orelse break true;
+            if (ctx.loader.layers.layers.items[idx].seq_gen != item.seq_gen) break true;
+        } else false;
+
         const lru = ctx.loader.lruCacheLocked();
         for (work_list.items) |*item| {
-            const idx = ctx.loader.layers.findIndexById(item.layer_id) orelse {
-                aborted = true;
-                break;
-            };
+            const idx = ctx.loader.layers.findIndexById(item.layer_id) orelse break;
             const layer = &ctx.loader.layers.layers.items[idx];
-            if (layer.seq_gen != item.seq_gen) {
-                aborted = true;
-                break;
-            }
-            if (item.visible and item.pre_start_hidden) {
-                layer.pre_start_hidden = true;
-                layer.stats = item.stats;
-            } else if (item.visible and !item.failed and item.shared != null) {
-                layer.pre_start_hidden = false;
+            if (layer.seq_gen != item.seq_gen) break;
+            // The parsed meshes are valid for their key even when the result is dropped.
+            if (item.visible and !item.failed and item.shared != null) {
                 const shared = item.shared.?;
                 if (item.freshly_parsed) {
                     const cache_key = step_lru_cache.StepCacheKey{
@@ -1076,10 +1142,14 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
                     lru.parse_count += 1;
                 }
                 ctx.loader.setActiveSharedLocked(item.layer_id, shared);
-                layer.raw_bbox = shared.raw_bbox;
+            }
+            if (aborted) continue;
+            if (item.visible and item.pre_start_hidden) {
+                layer.pre_start_hidden = true;
                 layer.stats = item.stats;
-            } else if (item.visible and !item.failed and item.already_on_gpu) {
+            } else if (item.visible and !item.failed and (item.shared != null or item.already_on_gpu)) {
                 layer.pre_start_hidden = false;
+                if (item.shared) |shared| layer.raw_bbox = shared.raw_bbox;
                 layer.stats = item.stats;
             }
             item.offset = layer.appearance.offset;
@@ -1121,6 +1191,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
         return;
     }
 
+    ctx.reached(.locked);
     // ---- Unlocked Phase 2: Build commit entries + CPU slice outside lock ----
     const n_layers = work_list.items.len;
     const entries = gpa.alloc(LayerCommitEntry, n_layers) catch {
@@ -1140,16 +1211,9 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
             break;
         }
         if (!item.visible or item.pre_start_hidden) continue;
-        if (item.already_on_gpu) {
-            entries[i].key = item.confirmed_gpu_key.?;
-            entries[i].already_on_gpu = true;
-            continue;
-        }
-        if (item.failed or item.shared == null) {
-            entries[i].failed = true;
-            continue;
-        }
 
+        // What this result draws, also when it carries no mesh: the Studio loop
+        // compares it with what the GPU holds then (`receiveStudioResult`).
         const local_pl = layer_manager.localSlicePlane(world_plane, item.offset);
         const next_key = WorkerGpuKey{
             .seq_gen = item.seq_gen,
@@ -1159,6 +1223,14 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
             .scalar_idx = item.active_scalar_idx,
         };
         entries[i].key = next_key;
+        if (item.already_on_gpu) {
+            entries[i].already_on_gpu = true;
+            continue;
+        }
+        if (item.failed or item.shared == null) {
+            entries[i].failed = true;
+            continue;
+        }
 
         if (item.uploaded) {
             if (item.confirmed_gpu_key) |confirmed| {
@@ -1211,7 +1283,8 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
     studioWorkerCommit(ctx.ctrl, req, payload, aborted);
 }
 
-/// Optional 1-step ahead prefetch during playback (`015` FR-013, `fast_playback.qnt`).
+/// Optional 1-step ahead prefetch during playback (`015` FR-013,
+/// `025` `playback_reload.qnt`).
 /// Never touches `PlaybackController` pending/rendered state or `active_shared`.
 fn studioWorkerMaybePrefetch(ctx: *const StudioWorkerCtx, base_req: StudioCtrl.ViewportRequest) void {
     if (!ctx.loader.perf.enable_prefetch) return;
@@ -2339,6 +2412,7 @@ fn detachLayerInto(
     } else if (lm.active_layer_index >= len) {
         lm.active_layer_index = len - 1;
     }
+    lm.rebuildTimeTimeline(gpa) catch {};
     lm.setGlobalStep(lm.global_step);
     lm.resetPaneSplitIfCountChanged(visible_before);
 }
@@ -2365,6 +2439,7 @@ fn reinsertStashedLayer(
     } else if (pos <= lm.active_layer_index) {
         lm.active_layer_index += 1;
     }
+    lm.rebuildTimeTimeline(gpa) catch {};
     lm.setGlobalStep(lm.global_step);
     lm.resetPaneSplitIfCountChanged(visible_before);
     return pos;
@@ -2458,12 +2533,119 @@ fn interceptFolderPicker(io: std.Io, gpa: std.mem.Allocator, overlay: *studio_ov
     }
 }
 
+/// What `receiveStudioResult` did, for the tests.
+const StudioReceived = struct {
+    /// Layers uploaded to the GPU.
+    uploads: u32 = 0,
+    /// The latest request was issued again.
+    requested: bool = false,
+};
+
+/// The Studio loop's part of the worker result of request `epoch`: uploads each
+/// layer's mesh into its slot and records what the GPU holds (`uploaded_step`,
+/// `StudioLoader.gpu_keys`). A layer the worker found on the GPU may show
+/// something else by now (an older result, a failed upload, hidden and shown
+/// again): it is not recorded, and the request is issued again once, unless a
+/// newer one is already there (`027` FR-002, `025` `playback_reload.qnt`
+/// `convergenceInv`).
+fn receiveStudioResult(
+    vk: *VkContext,
+    gpa: std.mem.Allocator,
+    loader: *StudioLoader,
+    ctrl: *StudioCtrl,
+    host: *StudioHost,
+    text: StudioText,
+    payload: *StudioStepPayload,
+    epoch: u64,
+) StudioReceived {
+    const io = loader.io;
+    var out: StudioReceived = .{};
+    const n_layers = blk: {
+        loader.mutex.lockUncancelable(io);
+        defer loader.mutex.unlock(io);
+        break :blk loader.layers.layerCount();
+    };
+    trimStudioSlots(vk, n_layers);
+    vk.ensureSlotCount(n_layers) catch {};
+
+    var need_wireframe_retry = false;
+    var need_catch_up = false;
+    for (payload.entries) |*entry| {
+        const slot_info: ?struct { idx: usize, visible: bool, repr: layer_manager.RepresentationMode } = blk: {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
+            const idx = loader.layers.findIndexById(entry.layer_id) orelse break :blk null;
+            const layer = &loader.layers.layers.items[idx];
+            break :blk .{ .idx = idx, .visible = layer.visible, .repr = layer.representation };
+        };
+        const info = slot_info orelse continue;
+        const idx = info.idx;
+        if (loadingLayerCommitted(host.loading_layer, entry.layer_id, entry)) host.loading_layer = null;
+        const draw_vis = info.visible and entry.visible;
+        vk.setSlotVisible(idx, draw_vis) catch {};
+        if (!draw_vis) continue;
+
+        if (entry.has_mesh) {
+            if (uploadStudioEntry(vk, gpa, idx, entry)) |_| {
+                out.uploads += 1;
+                loader.mutex.lockUncancelable(io);
+                if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                    loader.layers.markUploaded(cur_idx, entry.local_step) catch {};
+                }
+                loader.gpu_keys.put(loader.gpa, entry.layer_id, entry.key) catch {};
+                loader.mutex.unlock(io);
+            } else |err| {
+                loader.invalidateGpuKey(io, entry.layer_id);
+                text.toast("GPU への転送に失敗しました: {s}", .{@errorName(err)});
+            }
+        } else if (entry.already_on_gpu) {
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
+            const on_gpu = if (loader.gpu_keys.get(entry.layer_id)) |held| held.eql(entry.key) else false;
+            if (!on_gpu) {
+                need_catch_up = true;
+            } else if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                loader.layers.markUploaded(cur_idx, entry.local_step) catch {};
+            }
+        } else if (entry.failed) {
+            var nm_buf: [256]u8 = undefined;
+            var nm_len: usize = 0;
+            loader.mutex.lockUncancelable(io);
+            if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                const nm = loader.layers.layers.items[cur_idx].name;
+                nm_len = @min(nm.len, nm_buf.len);
+                @memcpy(nm_buf[0..nm_len], nm[0..nm_len]);
+            }
+            loader.mutex.unlock(io);
+            text.toast("レイヤーの読み込みに失敗しました: {s}", .{nm_buf[0..nm_len]});
+        }
+
+        if (vk.setSlotRepresentation(idx, info.repr) catch false) {
+            loader.mutex.lockUncancelable(io);
+            if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
+                loader.layers.layers.items[cur_idx].uploaded_step = null;
+            }
+            _ = loader.gpu_keys.remove(entry.layer_id);
+            loader.mutex.unlock(io);
+            need_wireframe_retry = true;
+        }
+    }
+    if (need_wireframe_retry or (need_catch_up and ctrl.debugState().latest_req.epoch == epoch)) {
+        _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
+        out.requested = true;
+    }
+    return out;
+}
+
 /// A dataset shape change the Studio loop found after taking a result.
 const StudioShapeSync = struct {
     shape: ?StudioCtrl.DatasetShape = null,
     /// The change came with the first result of a folder reload: playback
     /// that was on goes on (`012` T048).
     keep_playing: bool = false,
+    /// With time sync, the total of the layers after the result (`027` FR-005):
+    /// a time axis choice or a scan changes it without changing `shape`.
+    total_steps: ?u32 = null,
 };
 
 /// The Studio loop's shape check after `catalog.refreshLocked`: layer 0's
@@ -2474,6 +2656,7 @@ fn studioShapeSyncLocked(loader: *StudioLoader, catalog: *const StudioCatalog) S
     // own choices) stop playback as before.
     var out: StudioShapeSync = .{ .keep_playing = loader.reload_shape_pending };
     loader.reload_shape_pending = false;
+    if (loader.primarySeq() != null and loader.layers.comparison.time_sync == .time_value) out.total_steps = catalog.total_steps;
     if (loader.primarySeq() != null and (loader.shape_scalar_count != catalog.primary_scalar_count or
         loader.shape_time_count != catalog.time_axis_count))
     {
@@ -2493,12 +2676,20 @@ fn studioShapeSyncLocked(loader: *StudioLoader, catalog: *const StudioCatalog) S
 
 /// Resets the controller to `sync.shape`, keeping step / slice /
 /// representation / selections. Playback stops, unless `sync.keep_playing`
-/// and it was on.
+/// and it was on. A new total alone (`sync.total_steps`) keeps playback.
 fn applyStudioShapeSync(ctrl: *StudioCtrl, sync: StudioShapeSync) void {
-    const shape = sync.shape orelse return;
-    const playing = ctrl.playbackSnapshot().is_playing;
+    const before = ctrl.playbackSnapshot();
+    const shape = sync.shape orelse shape: {
+        const total = sync.total_steps orelse return;
+        if (total == before.total_steps) return;
+        break :shape StudioCtrl.DatasetShape{
+            .total_steps = total,
+            .scalar_field_count = before.scalar_field_count,
+            .time_axis_count = before.time_axis_count,
+        };
+    };
     _ = ctrl.resetDatasetShape(shape, ctrl.latestParams());
-    if (sync.keep_playing and playing) ctrl.setPlaying(true);
+    if ((sync.keep_playing or sync.shape == null) and before.is_playing) ctrl.setPlaying(true);
 }
 
 /// Toast of a folder reload (`contracts/gui-behavior.md` 5): one sentence per
@@ -2546,6 +2737,9 @@ const FolderReloadTarget = struct {
     /// The layer showed `global step` itself, not its clamped last step.
     in_range: bool,
     is_active: bool,
+    /// The file list was swapped, and the old one had the shown time axis.
+    replaced: bool = false,
+    had_axis: bool = false,
     new_seq: ?dataset_sequence.DatasetSequence = null,
     failure: enum { none, no_data, cannot_open } = .none,
     /// Files lost and added (`reload.countMissing`), and the new local step
@@ -2567,8 +2761,9 @@ const FolderReloadTarget = struct {
 /// `loader.mutex`; the swap (`replaceSeq`, the layer's GPU key dropped) and
 /// `resetDatasetShape` (new total, the result of the old lists dropped by a new
 /// epoch) run inside it, so the worker never loads a step of the old list into
-/// the new one (`reload.qnt` `staleResultInv`, `cacheGenInv`). The step shown
-/// is kept by file name (`reload.findStepByName`, `reselectInv`); playback goes
+/// the new one (`025` `playback_reload.qnt` `noStaleGenPendingInv`,
+/// `noStaleGenCacheInv`). The step shown is kept by file name
+/// (`reload.findStepByName`, `012` `reload.qnt` `reselectInv`); playback goes
 /// on. Layers held by the Undo stash are not in `loader.layers` and are left
 /// alone. Does nothing while an export runs or asks about its fallback (FR-025).
 fn reloadFolderLayers(
@@ -2683,8 +2878,10 @@ fn reloadFolderLayers(
         // The scalar field count is known only after a step is parsed: layer 0
         // follows the controller's shape, the others draw the default scalar
         // when their index is out of range.
+        if (loader.shownTimeAxisName()) |name| t.had_axis = lm.layers.items[idx].seq.findTimeAxis(name) != null;
         lm.replaceSeq(gpa, idx, t.new_seq.?, null) catch unreachable;
         t.new_seq = null;
+        t.replaced = true;
         out.replaced += 1;
         if (idx == 0) out.primary_replaced = true;
 
@@ -2700,6 +2897,21 @@ fn reloadFolderLayers(
         if (t.missing > 0) out.toast.add("、{d} 個のファイルが見つからなくなりました", .{t.missing});
     }
     if (out.replaced == 0) return out;
+    loader.refreshTimelineLocked(latest.time_axis_id);
+
+    // With time sync, after a scan of every file: the shown axis may be one the
+    // heads do not give, and a new list has lost it until the next scan. The
+    // total is known only then: the old one stays (`027` FR-005).
+    var lost_axis = false;
+    if (loader.time_scanned and lm.comparison.time_sync == .time_value) if (loader.shownTimeAxisName()) |name| {
+        for (targets.items) |*t| {
+            if (!t.replaced or !t.had_axis) continue;
+            const layer = &lm.layers.items[lm.findIndexById(t.id) orelse continue];
+            if (layer.seq.findTimeAxis(name) != null) continue;
+            lost_axis = true;
+            if (layer.visible) loader.total_after_scan = true;
+        }
+    };
 
     var params = latest;
     params.step = step orelse latest.step;
@@ -2718,15 +2930,19 @@ fn reloadFolderLayers(
             params.time_axis_id = if (time_name) |name| loader.timeAxisSpecIndexLocked(name) orelse 0 else 0;
             loader.shape_time_count = loader.timeAxisCandidateCountLocked();
         }
+    } else if (lost_axis) {
+        // Layer 0 keeps its candidates and the axis chosen.
+        loader.scan_requested = true;
+        loader.scan_quiet = true;
     }
-    const was_playing = ctrl.playbackSnapshot().is_playing;
+    const before = ctrl.playbackSnapshot();
     // Always a new epoch, even with the same total (FR-026: same names, new content).
     _ = ctrl.resetDatasetShape(.{
-        .total_steps = lm.globalTotalSteps(),
+        .total_steps = if (loader.totalWaitsForScanLocked()) before.total_steps else lm.globalTotalSteps(),
         .scalar_field_count = loader.shape_scalar_count,
         .time_axis_count = loader.shape_time_count,
     }, params);
-    if (was_playing) ctrl.setPlaying(true);
+    if (before.is_playing) ctrl.setPlaying(true);
     loader.reload_shape_pending = true;
     return out;
 }
@@ -3076,6 +3292,8 @@ fn handleStudioUiAction(
                 if (!visible) _ = loader.gpu_keys.remove(id);
                 if (index < vk.slotCount()) vk.setSlotVisible(index, visible) catch {};
                 syncLiveSlotAppearances(vk, lm);
+                // Only the visible layers are on the time timeline (`027` FR-005).
+                if (lm.comparison.time_sync == .time_value) loader.syncTimelineShapeLocked(ctrl, true);
                 break :blk .{ .visible = visible, .time_axis_named = loader.shownTimeAxisName() != null };
             };
             const res = outcome orelse return;
@@ -3172,26 +3390,10 @@ fn handleStudioUiAction(
             syncLiveSlotAppearances(vk, &loader.layers);
         },
         .set_time_sync => |mode| {
-            var next_step: u32 = 0;
-            var total_steps: u32 = 1;
-            var sc_cnt: usize = 0;
-            var ta_cnt: u32 = 1;
-            {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                next_step = loader.layers.setTimeSyncMode(loader.gpa, mode) catch loader.layers.global_step;
-                total_steps = loader.layers.globalTotalSteps();
-                sc_cnt = loader.shape_scalar_count;
-                ta_cnt = loader.shape_time_count;
-                syncLiveSlotAppearances(vk, &loader.layers);
-            }
-            var params = ctrl.latestParams();
-            params.step = next_step;
-            _ = ctrl.resetDatasetShape(.{
-                .total_steps = total_steps,
-                .scalar_field_count = sc_cnt,
-                .time_axis_count = ta_cnt,
-            }, params);
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
+            loader.setTimeSyncLocked(ctrl, mode);
+            syncLiveSlotAppearances(vk, &loader.layers);
         },
         .toggle_compare_hud => {
             loader.mutex.lockUncancelable(io);
@@ -10625,76 +10827,7 @@ pub fn runStudioWindow(
             var payload = rendered.payload;
             defer payload.deinit();
 
-            const n_layers = blk: {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                break :blk loader.layers.layerCount();
-            };
-            trimStudioSlots(vk, n_layers);
-            vk.ensureSlotCount(n_layers) catch {};
-
-            var need_wireframe_retry = false;
-            for (payload.entries) |*entry| {
-                const slot_info: ?struct { idx: usize, visible: bool, repr: layer_manager.RepresentationMode } = blk: {
-                    loader.mutex.lockUncancelable(io);
-                    defer loader.mutex.unlock(io);
-                    const idx = loader.layers.findIndexById(entry.layer_id) orelse break :blk null;
-                    const layer = &loader.layers.layers.items[idx];
-                    break :blk .{ .idx = idx, .visible = layer.visible, .repr = layer.representation };
-                };
-                const info = slot_info orelse continue;
-                const idx = info.idx;
-                if (loadingLayerCommitted(host.loading_layer, entry.layer_id, entry)) host.loading_layer = null;
-                const draw_vis = info.visible and entry.visible;
-                vk.setSlotVisible(idx, draw_vis) catch {};
-                if (!draw_vis) continue;
-
-                if (entry.has_mesh) {
-                    if (uploadStudioEntry(vk, gpa, idx, entry)) |_| {
-                        loader.mutex.lockUncancelable(io);
-                        if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
-                            loader.layers.markUploaded(cur_idx, entry.local_step) catch {};
-                        }
-                        loader.gpu_keys.put(loader.gpa, entry.layer_id, entry.key) catch {};
-                        loader.mutex.unlock(io);
-                    } else |err| {
-                        loader.invalidateGpuKey(io, entry.layer_id);
-                        toast_len = formatToast(&toast_buf, "GPU への転送に失敗しました: {s}", .{@errorName(err)});
-                        toast_remaining_ns = 3 * std.time.ns_per_s;
-                    }
-                } else if (entry.already_on_gpu) {
-                    loader.mutex.lockUncancelable(io);
-                    if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
-                        loader.layers.markUploaded(cur_idx, entry.local_step) catch {};
-                    }
-                    loader.mutex.unlock(io);
-                } else if (entry.failed) {
-                    var nm_buf: [256]u8 = undefined;
-                    var nm_len: usize = 0;
-                    loader.mutex.lockUncancelable(io);
-                    if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
-                        const nm = loader.layers.layers.items[cur_idx].name;
-                        nm_len = @min(nm.len, nm_buf.len);
-                        @memcpy(nm_buf[0..nm_len], nm[0..nm_len]);
-                    }
-                    loader.mutex.unlock(io);
-                    toast_len = formatToast(&toast_buf, "レイヤーの読み込みに失敗しました: {s}", .{nm_buf[0..nm_len]});
-                    toast_remaining_ns = 3 * std.time.ns_per_s;
-                }
-
-                if (vk.setSlotRepresentation(idx, info.repr) catch false) {
-                    loader.mutex.lockUncancelable(io);
-                    if (loader.layers.findIndexById(entry.layer_id)) |cur_idx| {
-                        loader.layers.layers.items[cur_idx].uploaded_step = null;
-                    }
-                    _ = loader.gpu_keys.remove(entry.layer_id);
-                    loader.mutex.unlock(io);
-                    need_wireframe_retry = true;
-                }
-            }
-            if (need_wireframe_retry) {
-                _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
-            }
+            _ = receiveStudioResult(vk, gpa, &loader, &ctrl, &host, text, &payload, rendered.req.epoch);
 
             // Live-appearance rule (`layer_sync.qnt`): always apply live LayerAppearance
             // and unified/per-layer effective scalar ranges from `loader.layers`.
@@ -11462,4 +11595,867 @@ test "018 FR-001/FR-004 (Studio): time_value sync hides pre-start layer keeping 
     const after = env.loader.layers.layers.items[1].appearance.offset;
     try std.testing.expect(after[1] > before[1]);
     try std.testing.expect(after[2] < before[2]);
+}
+
+// ---- 027: the worker and the Studio loop, in an order the test decides ----
+
+const Test027Kind = enum {
+    plain,
+    /// `TimeValue` before the mesh: the head scan finds it.
+    timed,
+    /// `TimeValue` after the mesh: only the whole scan finds it.
+    late_time,
+    /// Point scalars 0, m / 2 and m with m = 100 (k + 1).
+    scalar,
+};
+
+const Test027Data = struct {
+    name: []const u8,
+    steps: []const u32,
+    kind: Test027Kind = .plain,
+    /// Opens the first file instead of the folder.
+    as_file: bool = false,
+};
+
+/// Writes `step_<k>.vtk` as `test012WriteStep` does (x = 10 k .. 10 k + 1, time
+/// `k / 10`), in the form `kind` asks for.
+fn test027WriteStep(io: std.Io, dir: std.Io.Dir, k: u32, kind: Test027Kind) !void {
+    if (kind == .plain or kind == .timed) return test012WriteStep(io, dir, k, 0.0, kind == .timed);
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "step_{d}.vtk", .{k});
+    const x0 = @as(f32, @floatFromInt(k)) * 10.0;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("# vtk DataFile Version 3.0\ntri\nASCII\nDATASET POLYDATA\n");
+    try w.print("POINTS 3 float\n{d} 0 0\n{d} 0 0\n{d} 1 0\nPOLYGONS 1 4\n3 0 1 2\n", .{ x0, x0 + 1.0, x0 + 0.5 });
+    if (kind == .late_time) {
+        try w.print("FIELD FieldData 1\nTimeValue 1 1 double\n{d}\n", .{@as(f64, @floatFromInt(k)) / 10.0});
+    } else {
+        const top = (k + 1) * 100;
+        try w.print("POINT_DATA 3\nSCALARS p float 1\nLOOKUP_TABLE default\n0 {d} {d}\n", .{ top / 2, top });
+    }
+    try dir.writeFile(io, .{ .sub_path = name, .data = w.buffered() });
+}
+
+/// The worker thread and the Studio loop on one thread. `work` is one worker
+/// pass, `receive` the loop's part of one result, and `workAct` runs an action
+/// of the UI thread in the middle of a pass (`StudioWorkerTestHook`).
+const Test027 = struct {
+    const Act = *const fn (*Test027) anyerror!void;
+    const LayerInfo = struct { stats: layer_manager.LayerStats, raw_bbox: soa.BoundingBox, pre_start_hidden: bool };
+    const Work = struct { epoch: u64, parses: u64, hits: u64, uploads: u64 };
+
+    tmp: std.testing.TmpDir,
+    env: GuiExportTestEnv = undefined,
+    host: StudioHost = .{},
+    catalog: StudioCatalog = .{},
+    uploads: u64 = 0,
+    /// Results whose receipt issued the request again.
+    requested: u32 = 0,
+    /// Every mesh, whole or cut, fails to upload while this is on.
+    fail_uploads: bool = false,
+    at: ?StudioWorkerStage = null,
+    act: Act = undefined,
+    act_error: ?anyerror = null,
+    /// The layer `act` works on.
+    target: usize = 0,
+    noted: [2]LayerInfo = undefined,
+    prng: std.Random.DefaultPrng = .init(27),
+
+    fn init(self: *Test027, data: []const Test027Data) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}) };
+        errdefer self.tmp.cleanup();
+        for (data) |d| for (d.steps) |k| try self.write(d.name, k, d.kind);
+        {
+            const path = try self.pathAlloc(data[0]);
+            defer std.testing.allocator.free(path);
+            try self.env.init(std.testing.io, std.testing.allocator, &.{path});
+        }
+        errdefer self.env.deinit();
+        for (data[1..]) |d| try self.addLayer(d);
+        try self.settle();
+    }
+
+    fn deinit(self: *Test027) void {
+        self.host.dropUndo(std.testing.allocator);
+        self.env.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn write(self: *Test027, folder: []const u8, k: u32, kind: Test027Kind) !void {
+        const io = std.testing.io;
+        try self.tmp.dir.createDirPath(io, folder);
+        var dir = try self.tmp.dir.openDir(io, folder, .{});
+        defer dir.close(io);
+        try test027WriteStep(io, dir, k, kind);
+    }
+
+    fn pathAlloc(self: *Test027, d: Test027Data) ![]u8 {
+        var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try self.tmp.dir.realPath(std.testing.io, &root_buf)];
+        if (!d.as_file) return std.fs.path.join(std.testing.allocator, &.{ root, d.name });
+        var file_buf: [32]u8 = undefined;
+        const file = try std.fmt.bufPrint(&file_buf, "step_{d}.vtk", .{d.steps[0]});
+        return std.fs.path.join(std.testing.allocator, &.{ root, d.name, file });
+    }
+
+    fn addLayer(self: *Test027, d: Test027Data) !void {
+        const path = try self.pathAlloc(d);
+        defer std.testing.allocator.free(path);
+        _ = try self.env.loader.addLayerFromPaths(&.{path}, &self.env.ctrl);
+    }
+
+    fn onStage(ptr: *anyopaque, stage: StudioWorkerStage) void {
+        const self: *Test027 = @ptrCast(@alignCast(ptr));
+        if (self.at != stage) return;
+        self.at = null;
+        self.act(self) catch |err| {
+            self.act_error = err;
+        };
+    }
+
+    /// One turn of `studioWorkerMain`. `false` when there is no request.
+    fn work(self: *Test027) !bool {
+        const req = self.env.ctrl.workerTryStart() orelse return false;
+        const ctx = StudioWorkerCtx{
+            .ctrl = &self.env.ctrl,
+            .loader = &self.env.loader,
+            .test_hook = .{ .ptr = self, .run = onStage },
+        };
+        studioWorkerRun(&ctx, req);
+        studioWorkerMaybePrefetch(&ctx, req);
+        if (self.act_error) |err| return err;
+        return true;
+    }
+
+    /// `work`, with `act` at `stage`.
+    fn workAct(self: *Test027, stage: StudioWorkerStage, act: Act) !void {
+        self.at = stage;
+        self.act = act;
+        try std.testing.expect(try self.work());
+        try std.testing.expectEqual(null, self.at);
+    }
+
+    /// The Studio loop's part of one result, up to the shape and time axis
+    /// changes. `false` when there is no result.
+    fn receive(self: *Test027) bool {
+        const env = &self.env;
+        var res = env.ctrl.takeRenderedResult() orelse return false;
+        defer res.payload.deinit();
+        var kept: [4]struct { kind: LayerPayloadKind = .none, shared: ?*shared_mesh.SharedMesh = null } = @splat(.{});
+        if (self.fail_uploads) for (res.payload.entries, 0..) |*entry, i| {
+            kept[i] = .{ .kind = entry.payload_kind, .shared = entry.shared };
+            entry.payload_kind = .shared_full;
+            entry.shared = null;
+        };
+        const got = receiveStudioResult(&env.ctx, env.gpa, &env.loader, &env.ctrl, &self.host, env.text(), &res.payload, res.req.epoch);
+        if (self.fail_uploads) for (res.payload.entries, 0..) |*entry, i| {
+            entry.payload_kind = kept[i].kind;
+            entry.shared = kept[i].shared;
+        };
+        self.uploads += got.uploads;
+        if (got.requested) self.requested += 1;
+
+        var shape_sync: StudioShapeSync = .{};
+        var axis: ?u32 = null;
+        {
+            env.loader.mutex.lockUncancelable(env.io);
+            defer env.loader.mutex.unlock(env.io);
+            self.catalog.refreshLocked(&env.loader, true);
+            shape_sync = studioShapeSyncLocked(&env.loader, &self.catalog);
+            const scanned = env.loader.scan_done;
+            env.loader.scan_done = false;
+            if (scanned) {
+                env.loader.scan_quiet = false;
+                if (env.loader.pending_time_var) |spec| {
+                    env.loader.pending_time_var = null;
+                    if (env.loader.timeAxisSpecIndexLocked(spec)) |id| {
+                        env.loader.chooseTimeAxisLocked(id);
+                        axis = id;
+                    }
+                }
+            }
+            if (axis == null) {
+                if (studioShownTimeAxisIdLocked(&env.loader)) |id| {
+                    if (id != env.ctrl.latestParams().time_axis_id) axis = id;
+                }
+            }
+        }
+        applyStudioShapeSync(&env.ctrl, shape_sync);
+        if (axis) |id| _ = env.ctrl.setTimeAxis(id);
+        return true;
+    }
+
+    fn receiveAct(self: *Test027) !void {
+        try std.testing.expect(self.receive());
+    }
+
+    /// Works and receives until nothing is left to do.
+    fn settle(self: *Test027) !void {
+        for (0..50) |_| {
+            const worked = try self.work();
+            const received = self.receive();
+            if (worked or received) continue;
+            return std.testing.expectEqual(@as(u32, 0), self.env.ctx.validationErrorCount());
+        }
+        return error.TestNeverSettles;
+    }
+
+    fn do(self: *Test027, act: studio_overlay.UiAction) !void {
+        try testT087Act(&self.env, &self.host, act);
+    }
+
+    /// Moves to `step` and waits.
+    fn show(self: *Test027, step: u32) !void {
+        _ = self.env.ctrl.setStep(step);
+        try self.settle();
+    }
+
+    fn reload(self: *Test027) !void {
+        const res = try reloadFolderLayers(&self.env.loader, &self.env.ctrl, .closed);
+        try std.testing.expect(res.?.replaced > 0);
+    }
+
+    fn layer(self: *Test027, index: usize) *layer_manager.Layer {
+        return &self.env.loader.layers.layers.items[index];
+    }
+
+    fn chooseTimeAxis(self: *Test027, name: []const u8) !void {
+        const id = blk: {
+            self.env.loader.mutex.lockUncancelable(self.env.io);
+            defer self.env.loader.mutex.unlock(self.env.io);
+            break :blk self.env.loader.timeAxisCandidateIndexLocked(name) orelse return error.TestNoSuchTimeAxis;
+        };
+        try self.do(.{ .set_time_axis = id });
+    }
+
+    fn info(self: *Test027, index: usize) LayerInfo {
+        const l = self.layer(index);
+        return .{ .stats = l.stats, .raw_bbox = l.raw_bbox, .pre_start_hidden = l.pre_start_hidden };
+    }
+
+    fn note(self: *Test027) void {
+        for (&self.noted, 0..) |*n, i| n.* = self.info(i);
+    }
+
+    fn expectAsNoted(self: *Test027) !void {
+        for (self.noted, 0..) |n, i| try std.testing.expectEqual(n, self.info(i));
+    }
+
+    fn workDone(self: *Test027) Work {
+        const lru = self.env.loader.lruCacheLocked();
+        return .{
+            .epoch = self.env.ctrl.debugState().latest_req.epoch,
+            .parses = lru.parse_count,
+            .hits = lru.hit_count,
+            .uploads = self.uploads,
+        };
+    }
+
+    /// The work since `before`.
+    fn workSince(self: *Test027, before: Work) Work {
+        const now = self.workDone();
+        return .{
+            .epoch = now.epoch - before.epoch,
+            .parses = now.parses - before.parses,
+            .hits = now.hits - before.hits,
+            .uploads = now.uploads - before.uploads,
+        };
+    }
+
+    /// The layer's slot is drawn, and both the GPU key and the upload record
+    /// name `local_step`.
+    fn expectDrawn(self: *Test027, index: usize, local_step: u32) !void {
+        const l = self.layer(index);
+        try std.testing.expect(self.env.ctx.layer_slots.items[index].visible);
+        const key = self.env.loader.gpu_keys.get(l.id) orelse return error.TestNoGpuKey;
+        try std.testing.expectEqual(local_step, key.local_step);
+        try std.testing.expectEqual(@as(?u32, local_step), l.uploaded_step);
+    }
+
+    fn expectNotDrawn(self: *Test027, index: usize) !void {
+        try std.testing.expect(!self.env.ctx.layer_slots.items[index].visible);
+        try std.testing.expectEqual(null, self.env.loader.gpu_keys.get(self.layer(index).id));
+    }
+
+    /// The total the controller (the time slider) has, and whether it plays.
+    fn expectTotal(self: *Test027, total: u32, playing: bool) !void {
+        const snap = self.env.ctrl.playbackSnapshot();
+        try std.testing.expectEqual(total, snap.total_steps);
+        try std.testing.expectEqual(playing, snap.is_playing);
+    }
+
+    /// `expectTotal` now and after settling: no wrong total in between.
+    fn expectTotalStays(self: *Test027, total: u32, playing: bool) !void {
+        try self.expectTotal(total, playing);
+        try self.settle();
+        try self.expectTotal(total, playing);
+    }
+
+    fn hideTarget(self: *Test027) !void {
+        try self.do(.{ .layer_toggle_visible = self.layer(self.target).id });
+    }
+
+    fn hideAndShowTarget(self: *Test027) !void {
+        try self.hideTarget();
+        try self.hideTarget();
+    }
+
+    /// A step button, the slider, a receipt, or nothing.
+    fn randomAct(self: *Test027) !void {
+        const rand = self.prng.random();
+        switch (rand.uintLessThan(u32, 6)) {
+            0 => try self.do(.{ .step_delta = 1 }),
+            1 => try self.do(.{ .step_delta = -1 }),
+            2 => try self.do(.{ .set_step = rand.uintLessThan(u32, 4) }),
+            3, 4 => _ = self.receive(),
+            else => {},
+        }
+    }
+};
+
+test "027 SC-006: steps played in order cost the same requests, parses, cache hits and uploads as before" {
+    const one = [_]Test027Data{.{ .name = "a", .steps = &.{ 0, 1, 2, 3 } }};
+    const two = one ++ [_]Test027Data{.{ .name = "b", .steps = &.{ 4, 5, 6 } }};
+    // Values measured before `027`. The first lap fills the cache, the second reads it.
+    const Case = struct { data: []const Test027Data, laps: [2]Test027.Work };
+    for ([_]Case{
+        .{ .data = &one, .laps = .{
+            .{ .epoch = 4, .parses = 3, .hits = 3, .uploads = 4 },
+            .{ .epoch = 4, .parses = 0, .hits = 4, .uploads = 4 },
+        } },
+        .{ .data = &two, .laps = .{
+            .{ .epoch = 4, .parses = 5, .hits = 5, .uploads = 7 },
+            .{ .epoch = 4, .parses = 0, .hits = 7, .uploads = 7 },
+        } },
+    }) |case| {
+        var t: Test027 = undefined;
+        try t.init(case.data);
+        defer t.deinit();
+        t.env.ctrl.setPlaying(true);
+        for (case.laps) |lap| {
+            const before = t.workDone();
+            for ([_]u32{ 1, 2, 3, 0 }) |step| {
+                try t.show(step);
+                try t.expectDrawn(0, step);
+            }
+            try std.testing.expectEqual(lap, t.workSince(before));
+        }
+    }
+}
+
+test "027 US1-1/US1-2/US1-3: a layer hidden while the worker loads is not drawn, and comes back" {
+    // Without a named time axis, hiding issues no request (US1-3).
+    for ([_]Test027Kind{ .timed, .plain }) |kind| {
+        for ([_]usize{ 1, 0 }) |target| {
+            var t: Test027 = undefined;
+            try t.init(&.{ .{ .name = "a", .steps = &.{ 1, 2, 3 }, .kind = kind }, .{ .name = "b", .steps = &.{ 4, 5, 6 }, .kind = kind } });
+            defer t.deinit();
+            try t.show(1);
+            t.target = target;
+            _ = t.env.ctrl.userUpdateViewportParams(t.env.ctrl.latestParams());
+            try t.workAct(.parsed, Test027.hideTarget);
+            try t.settle();
+            try t.expectNotDrawn(target);
+            try t.expectDrawn(1 - target, 1);
+
+            try t.hideTarget();
+            try t.settle();
+            try t.expectDrawn(0, 1);
+            try t.expectDrawn(1, 1);
+        }
+    }
+}
+
+test "027 US1: a layer hidden and shown again while the worker loads is drawn" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 1, 2, 3 } }, .{ .name = "b", .steps = &.{ 4, 5, 6 } } });
+    defer t.deinit();
+    try t.show(1);
+    t.target = 1;
+    _ = t.env.ctrl.userUpdateViewportParams(t.env.ctrl.latestParams());
+    try t.workAct(.parsed, Test027.hideAndShowTarget);
+    try t.settle();
+    try t.expectDrawn(0, 1);
+    try t.expectDrawn(1, 1);
+}
+
+test "027 US1-4: a failed upload while the worker loads neither crashes nor leaves another step" {
+    var t: Test027 = undefined;
+    try t.init(&.{.{ .name = "a", .steps = &.{ 1, 2, 3 } }});
+    defer t.deinit();
+    _ = t.env.ctrl.setStep(1);
+    try std.testing.expect(try t.work());
+    _ = t.env.ctrl.setStep(0);
+    t.fail_uploads = true;
+    try t.workAct(.parsed, Test027.receiveAct);
+    t.fail_uploads = false;
+    try std.testing.expect(t.env.toast_len > 0);
+    try t.settle();
+    try t.expectDrawn(0, 0);
+
+    // Uploads that keep failing do not issue requests over and over.
+    _ = t.env.ctrl.setStep(2);
+    const before = t.workDone();
+    t.fail_uploads = true;
+    try t.settle();
+    t.fail_uploads = false;
+    try std.testing.expectEqual(@as(u64, 0), t.workSince(before).epoch);
+}
+
+test "027 US2-1/US2-4: an old result received while the worker loads the step before it" {
+    var t: Test027 = undefined;
+    try t.init(&.{.{ .name = "a", .steps = &.{ 1, 2, 3 } }});
+    defer t.deinit();
+    _ = t.env.ctrl.setStep(1);
+    try std.testing.expect(try t.work());
+    _ = t.env.ctrl.setStep(0);
+    try t.workAct(.parsed, Test027.receiveAct);
+    const before = t.workDone();
+    try t.settle();
+    try t.expectDrawn(0, 0);
+    const extra = t.workSince(before);
+    try std.testing.expect(extra.epoch <= 1);
+    try std.testing.expect(extra.uploads <= 1);
+    try std.testing.expectEqual(@as(u64, 0), extra.parses);
+}
+
+/// Steps 0 -> 1 -> 0 with a slice, where the result of step 1 arrives after
+/// the pass for step 0 has found step 0 on the GPU. Leaves that pass's result.
+fn test027SliceBack(t: *Test027) !void {
+    try t.show(0);
+    _ = t.env.ctrl.updateSlice(.{ .enabled = true, .axis = .y, .normalized_pos = 0.5 });
+    try t.settle();
+    _ = t.env.ctrl.setStep(1);
+    try std.testing.expect(try t.work());
+    _ = t.env.ctrl.setStep(0);
+    try t.workAct(.locked, Test027.receiveAct);
+}
+
+test "027 US2-2/US2-4: with a slice, the layer that shows another step is requested again once" {
+    var t: Test027 = undefined;
+    // Layer 1 has one step, so it always shows the right one.
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 1, 2, 3 } }, .{ .name = "b", .steps = &.{4} } });
+    defer t.deinit();
+
+    try test027SliceBack(&t);
+    var before = t.workDone();
+    const requested = t.requested;
+    try t.settle();
+    try t.expectDrawn(0, 0);
+    try t.expectDrawn(1, 0);
+    const extra = t.workSince(before);
+    try std.testing.expectEqual(@as(u64, 1), extra.epoch);
+    try std.testing.expectEqual(@as(u64, 1), extra.uploads);
+    try std.testing.expectEqual(@as(u64, 0), extra.parses);
+    try std.testing.expectEqual(requested + 1, t.requested);
+
+    // A newer request already loads what it needs.
+    try test027SliceBack(&t);
+    _ = t.env.ctrl.setStep(2);
+    before = t.workDone();
+    try std.testing.expect(t.receive());
+    try std.testing.expectEqual(@as(u64, 0), t.workSince(before).epoch);
+    try t.settle();
+    try t.expectDrawn(0, 2);
+}
+
+test "027 US2-2/US1-4: with a slice, a layer whose old result failed to upload is requested again once" {
+    var t: Test027 = undefined;
+    try t.init(&.{.{ .name = "a", .steps = &.{ 1, 2, 3 } }});
+    defer t.deinit();
+    // `test027SliceBack`, but the result of step 1 fails to upload.
+    _ = t.env.ctrl.updateSlice(.{ .enabled = true, .axis = .y, .normalized_pos = 0.5 });
+    try t.settle();
+    _ = t.env.ctrl.setStep(1);
+    try std.testing.expect(try t.work());
+    _ = t.env.ctrl.setStep(0);
+    t.fail_uploads = true;
+    try t.workAct(.locked, Test027.receiveAct);
+    t.fail_uploads = false;
+    try std.testing.expectEqual(null, t.env.loader.gpu_keys.get(t.layer(0).id));
+    const requested = t.requested;
+    try t.settle();
+    try t.expectDrawn(0, 0);
+    try std.testing.expectEqual(requested + 1, t.requested);
+}
+
+test "027 US2-3: every visible layer shows the chosen step after going back and forth" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 1, 2, 3, 4 } }, .{ .name = "b", .steps = &.{ 5, 6 } } });
+    defer t.deinit();
+    t.env.ctrl.setPlaying(true);
+    for (0..60) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        _ = t.env.ctrl.updateSlice(.{ .enabled = round % 2 == 1, .axis = .y, .normalized_pos = 0.5 });
+        for (0..12) |_| {
+            try t.randomAct();
+            const rand = t.prng.random();
+            t.at = switch (rand.uintLessThan(u32, 3)) {
+                0 => .parsed,
+                1 => .locked,
+                else => null,
+            };
+            t.act = Test027.randomAct;
+            _ = try t.work();
+            t.at = null;
+        }
+        try t.settle();
+        const step = t.env.ctrl.latestParams().step;
+        try t.expectDrawn(0, step);
+        try t.expectDrawn(1, @min(step, 1));
+        for (0..2) |i| try std.testing.expectEqual(t.layer(i).uploaded_step.?, t.layer(i).stats.local_step);
+    }
+}
+
+test "027 US3-1: a pass whose request is old at lock 2 changes no layer information" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 1, 2, 3 } }, .{ .name = "b", .steps = &.{ 4, 5, 6 } } });
+    defer t.deinit();
+    t.env.loader.pending_auto_space_x = true;
+    _ = t.env.ctrl.setStep(1);
+    try t.workAct(.parsed, struct {
+        fn act(q: *Test027) !void {
+            _ = q.env.ctrl.setStep(2);
+            q.note();
+        }
+    }.act);
+    try std.testing.expect(!t.receive());
+    try t.expectAsNoted();
+    try std.testing.expect(t.env.loader.pending_auto_space_x);
+
+    // The meshes it had parsed are kept.
+    try t.settle();
+    const before = t.workDone();
+    try t.show(1);
+    try std.testing.expectEqual(@as(u64, 0), t.workSince(before).parses);
+}
+
+test "027 US3-2: a layer reloaded during the pass leaves the layers before it as they were" {
+    var t: Test027 = undefined;
+    // Only layer 1 was opened from a folder, so only its generation changes.
+    try t.init(&.{ .{ .name = "a", .steps = &.{1}, .kind = .scalar, .as_file = true }, .{ .name = "b", .steps = &.{ 4, 5, 6 } } });
+    defer t.deinit();
+    t.env.loader.pending_auto_space_x = true;
+    // Layer 0 has one step: loading it again gives the pass a range to write.
+    t.layer(0).raw_bbox = .empty;
+    _ = t.env.loader.gpu_keys.remove(t.layer(0).id);
+    _ = t.env.ctrl.setStep(1);
+    try t.workAct(.parsed, struct {
+        fn act(q: *Test027) !void {
+            try q.reload();
+            q.note();
+        }
+    }.act);
+    try std.testing.expect(!t.receive());
+    try t.expectAsNoted();
+    try std.testing.expect(t.env.loader.pending_auto_space_x);
+    try t.settle();
+    try std.testing.expect(t.layer(0).raw_bbox.isValid());
+}
+
+test "027 US3-3: a time sync switched during the pass leaves the layers as the new mode has them" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .timed }, .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .timed } });
+    defer t.deinit();
+    t.env.loader.pending_auto_space_x = true;
+    _ = t.env.ctrl.setStep(1);
+    try t.workAct(.parsed, struct {
+        fn act(q: *Test027) !void {
+            try q.do(.{ .set_time_sync = .time_value });
+            q.note();
+        }
+    }.act);
+    try std.testing.expect(!t.receive());
+    try t.expectAsNoted();
+    try std.testing.expect(t.env.loader.pending_auto_space_x);
+    // At the first time, `b` has not started yet.
+    try t.settle();
+    try t.show(0);
+    try std.testing.expect(!t.layer(0).pre_start_hidden);
+    try std.testing.expect(t.layer(1).pre_start_hidden);
+}
+
+test "027 US3-3: the time sync switch makes the running request old before it releases the lock" {
+    var t: Test027 = undefined;
+    try t.init(&.{test027_a});
+    defer t.deinit();
+    const running = t.env.ctrl.debugState().latest_req.epoch;
+    try std.testing.expect(!t.env.ctrl.workerShouldAbort(running));
+    t.env.loader.mutex.lockUncancelable(t.env.io);
+    defer t.env.loader.mutex.unlock(t.env.io);
+    t.env.loader.setTimeSyncLocked(&t.env.ctrl, .time_value);
+    try std.testing.expect(t.env.ctrl.workerShouldAbort(running));
+}
+
+test "027 US3-4: a pass that is not old writes the layer information" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .timed }, .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .timed } });
+    defer t.deinit();
+    try t.do(.{ .set_time_sync = .time_value });
+    try t.show(0);
+    try std.testing.expect(t.layer(1).pre_start_hidden);
+    try std.testing.expect(t.layer(1).stats.step_time_missing);
+
+    t.env.loader.pending_auto_space_x = true;
+    try t.show(3); // time 0.3: step 1 of both
+    try std.testing.expect(!t.layer(1).pre_start_hidden);
+    for ([_]f32{ 20.0, 30.0 }, 0..) |x, i| {
+        try std.testing.expectEqual(@as(u32, 1), t.layer(i).stats.local_step);
+        try std.testing.expectEqual(x, t.layer(i).raw_bbox.min[0]);
+    }
+    try std.testing.expect(!t.env.loader.pending_auto_space_x);
+    try std.testing.expect(t.layer(1).appearance.offset[0] != 0.0);
+}
+
+test "027 US3-5: statistics and ranges are those of the drawn step after a quick step back" {
+    var t: Test027 = undefined;
+    try t.init(&.{.{ .name = "a", .steps = &.{ 0, 1, 2 }, .kind = .scalar }});
+    defer t.deinit();
+    const before = t.workDone();
+    _ = t.env.ctrl.setStep(1);
+    try t.workAct(.locked, struct {
+        fn act(q: *Test027) !void {
+            _ = q.env.ctrl.setStep(0);
+        }
+    }.act);
+    try t.settle();
+    try t.expectDrawn(0, 0);
+    try std.testing.expectEqual(@as(u32, 0), t.layer(0).stats.local_step);
+    try std.testing.expectEqual(@as(f32, 100.0), t.layer(0).stats.scalar_max);
+    try std.testing.expectEqual(@as(f32, 50.0), t.layer(0).stats.scalar_mean);
+    try std.testing.expectEqual(@as(f32, 0.0), t.layer(0).raw_bbox.min[0]);
+    const shared = t.env.loader.layers.unifiedVisibleScalarRange().?;
+    try std.testing.expectEqual(@as(f32, 0.0), shared.min);
+    try std.testing.expectEqual(@as(f32, 100.0), shared.max);
+    // Two requests of the user and step 1 parsed: the GPU still holds step 0.
+    const extra = t.workSince(before);
+    try std.testing.expectEqual(@as(u64, 2), extra.epoch);
+    try std.testing.expectEqual(@as(u64, 1), extra.parses);
+    try std.testing.expectEqual(@as(u64, 0), extra.uploads);
+}
+
+const test027_a: Test027Data = .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .timed };
+const test027_b: Test027Data = .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .timed };
+
+test "027 US4-1/US4-2/US4-4: with time sync, the total follows the layers at once" {
+    var t: Test027 = undefined;
+    try t.init(&.{ test027_a, test027_b });
+    defer t.deinit();
+    try t.do(.{ .set_time_sync = .time_value });
+    try t.settle();
+    try t.expectTotal(7, false);
+
+    for ([_]usize{ 1, 0 }, [_]u32{ 3, 4 }) |target, without| {
+        errdefer std.debug.print("layer {d}\n", .{target});
+        t.target = target;
+        t.env.ctrl.setPlaying(true);
+        try t.hideTarget();
+        try t.expectTotalStays(without, true);
+        try t.hideTarget();
+        try t.expectTotalStays(7, true);
+        // Layer 0 is the primary dataset: removing it stops playback, and so
+        // does putting a layer back.
+        try t.do(.{ .layer_remove = t.layer(target).id });
+        try t.expectTotalStays(without, target != 0);
+        t.env.ctrl.setPlaying(true);
+        try t.do(.undo_layer_change);
+        try t.expectTotalStays(7, false);
+    }
+
+    // Removed for good (no memory for Undo).
+    try t.env.loader.removeLayerAt(1, &t.env.ctrl, .{}, null);
+    try t.expectTotalStays(3, false);
+}
+
+test "027 US4: with a time axis in one layer only, the total does not change after the operation" {
+    const plain_a: Test027Data = .{ .name = "a", .steps = &.{ 0, 2, 4 } };
+    const plain_b: Test027Data = .{ .name = "b", .steps = &.{ 1, 3, 5, 7 } };
+    for ([_][2]Test027Data{ .{ test027_a, plain_b }, .{ plain_a, test027_b } }) |data| {
+        var t: Test027 = undefined;
+        try t.init(&data);
+        defer t.deinit();
+        try t.do(.{ .set_time_sync = .time_value });
+        try t.settle();
+        for ([_]usize{ 1, 0 }) |target| {
+            t.target = target;
+            for (0..4) |op| {
+                errdefer std.debug.print("layer {d}, operation {d}\n", .{ target, op });
+                switch (op) {
+                    0, 1 => try t.hideTarget(),
+                    2 => try t.do(.{ .layer_remove = t.layer(target).id }),
+                    else => try t.do(.undo_layer_change),
+                }
+                const total = t.env.ctrl.playbackSnapshot().total_steps;
+                try t.settle();
+                try t.expectTotal(total, false);
+                try std.testing.expectEqual(t.env.loader.layers.globalTotalSteps(), total);
+            }
+        }
+    }
+}
+
+test "027 US4: hiding every layer and showing them again keeps the step and the total" {
+    var t: Test027 = undefined;
+    try t.init(&.{ test027_a, test027_b });
+    defer t.deinit();
+    try t.do(.{ .set_time_sync = .time_value });
+    try t.show(2);
+    for ([_]usize{ 0, 1, 0, 1 }) |target| {
+        t.target = target;
+        try t.hideTarget();
+        try t.settle();
+        try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+    }
+    try t.expectTotal(7, false);
+    try t.expectDrawn(0, 1); // time 0.2
+    try t.expectDrawn(1, 0); // time 0.1
+}
+
+test "027 US4-3: with time sync, a reload shows the total of the new files" {
+    // Times in the file heads: at once.
+    {
+        var t: Test027 = undefined;
+        try t.init(&.{ test027_a, test027_b });
+        defer t.deinit();
+        try t.do(.{ .set_time_sync = .time_value });
+        try t.settle();
+        t.env.ctrl.setPlaying(true);
+        try t.write("b", 9, .timed);
+        try t.reload();
+        try t.expectTotalStays(8, true);
+    }
+    // Times only the whole scan finds: the old total until it is done. Layer 0
+    // is reloaded too, or it is a file and only layer 1 is.
+    const Case = struct { a: Test027Data, total: u32 };
+    for ([_]Case{
+        .{ .a = .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .late_time }, .total = 7 },
+        .{ .a = .{ .name = "a", .steps = &.{0}, .kind = .late_time, .as_file = true }, .total = 5 },
+    }) |case| {
+        errdefer std.debug.print("total {d}\n", .{case.total});
+        var t: Test027 = undefined;
+        try t.init(&.{ case.a, .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .late_time } });
+        defer t.deinit();
+        for (0..2) |i| try std.testing.expectEqual(null, t.layer(i).seq.findTimeAxis("TimeValue"));
+        try t.do(.scan_time_sources);
+        try t.settle();
+        try t.chooseTimeAxis("TimeValue");
+        try t.settle();
+        try t.do(.{ .set_time_sync = .time_value });
+        try t.show(case.total - 1);
+        try t.expectTotal(case.total, false);
+        t.env.ctrl.setPlaying(true);
+        try t.write("b", 9, .late_time);
+        try t.reload();
+        try t.expectTotal(case.total, true);
+        try std.testing.expectEqual(case.total - 1, t.env.ctrl.latestParams().step);
+        try t.settle();
+        try t.expectTotal(case.total + 1, true);
+        try std.testing.expectEqual(case.total - 1, t.env.ctrl.latestParams().step);
+        for (0..2) |i| try std.testing.expect(!t.layer(i).time_axis_missing);
+    }
+}
+
+test "027 US4-3: an operation before the scan keeps the old total and the step" {
+    var t: Test027 = undefined;
+    try t.init(&.{
+        .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .late_time },
+        .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .late_time },
+    });
+    defer t.deinit();
+    try t.do(.scan_time_sources);
+    try t.settle();
+    try t.chooseTimeAxis("TimeValue");
+    try t.settle();
+    try t.do(.{ .set_time_sync = .time_value });
+    try t.show(6);
+    t.env.ctrl.setPlaying(true);
+    try t.write("b", 9, .late_time);
+    try t.reload();
+    for (0..2) |_| {
+        try t.hideTarget();
+        try t.expectTotal(7, true);
+        try std.testing.expectEqual(@as(u32, 6), t.env.ctrl.latestParams().step);
+    }
+    try t.settle();
+    try t.expectTotal(8, true);
+    try std.testing.expectEqual(@as(u32, 6), t.env.ctrl.latestParams().step);
+
+    // After the scan the operations count again.
+    try t.hideTarget();
+    try t.expectTotalStays(5, true);
+
+    // Step sync does not wait for the scan.
+    try t.reload();
+    try t.do(.{ .set_time_sync = .step_index });
+    try t.write("b", 11, .late_time);
+    try t.reload();
+    try t.expectTotalStays(6, false);
+}
+
+test "027 US4-6: with time sync, the total follows another time axis and an added layer" {
+    var t: Test027 = undefined;
+    try t.init(&.{ test027_a, test027_b });
+    defer t.deinit();
+    try t.do(.{ .set_time_sync = .time_value });
+    try t.settle();
+    t.env.ctrl.setPlaying(true);
+    for ([_][]const u8{ dataset_sequence.sequence_index_name, "TimeValue" }, [_]u32{ 4, 7 }) |name, total| {
+        try t.chooseTimeAxis(name);
+        try t.settle();
+        try t.expectTotal(total, true);
+    }
+    const added: Test027Data = .{ .name = "c", .steps = &.{ 8, 10 }, .kind = .timed };
+    for (added.steps) |k| try t.write(added.name, k, added.kind);
+    try t.addLayer(added);
+    try t.expectTotalStays(9, false);
+}
+
+test "027 US4-5: with step sync, the totals and playback are as before" {
+    var t: Test027 = undefined;
+    try t.init(&.{ test027_a, test027_b });
+    defer t.deinit();
+    const Op = enum { hide, show, remove, undo, reload };
+    // Values measured before `027`: the same right after the operation and settled.
+    const Row = struct { target: usize, op: Op, total: u32, playing: bool };
+    for ([_]Row{
+        .{ .target = 1, .op = .hide, .total = 4, .playing = true },
+        .{ .target = 1, .op = .show, .total = 4, .playing = true },
+        .{ .target = 1, .op = .remove, .total = 3, .playing = false },
+        .{ .target = 1, .op = .undo, .total = 4, .playing = false },
+        .{ .target = 0, .op = .hide, .total = 4, .playing = true },
+        .{ .target = 0, .op = .show, .total = 4, .playing = true },
+        .{ .target = 0, .op = .remove, .total = 4, .playing = false },
+        .{ .target = 0, .op = .undo, .total = 4, .playing = false },
+        .{ .target = 1, .op = .reload, .total = 5, .playing = true },
+    }) |row| {
+        errdefer std.debug.print("layer {d}, {s}\n", .{ row.target, @tagName(row.op) });
+        t.target = row.target;
+        t.env.ctrl.setPlaying(true);
+        switch (row.op) {
+            .hide, .show => try t.hideTarget(),
+            .remove => try t.do(.{ .layer_remove = t.layer(row.target).id }),
+            .undo => try t.do(.undo_layer_change),
+            .reload => {
+                try t.write("b", 9, .timed);
+                try t.reload();
+            },
+        }
+        try t.expectTotalStays(row.total, row.playing);
+    }
+}
+
+test "027 US4-5: with step sync, reloading only a later layer asks for no scan" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{0}, .kind = .timed, .as_file = true }, test027_b });
+    defer t.deinit();
+    try t.do(.scan_time_sources);
+    try t.settle();
+    try t.chooseTimeAxis("TimeValue");
+    try t.settle();
+    try t.write("b", 9, .timed);
+    try t.reload();
+    try std.testing.expect(!t.env.loader.scan_requested);
+    try t.expectTotalStays(5, false);
+    try std.testing.expect(!t.layer(1).time_axis_missing);
 }

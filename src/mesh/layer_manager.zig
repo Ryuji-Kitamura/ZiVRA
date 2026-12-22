@@ -667,13 +667,15 @@ pub const LayerManager = struct {
     }
 
     /// Rebuilds the cached sorted unique finite canonical timestamp union across all
-    /// visible layers that have the chosen time axis (`018` FR-001).
+    /// visible layers that have the chosen time axis (`018` FR-001). Without
+    /// memory it is left empty, and `globalTotalSteps` counts steps.
     pub fn rebuildTimeTimeline(self: *LayerManager, gpa: std.mem.Allocator) error{OutOfMemory}!void {
         self.time_timeline.clearRetainingCapacity();
         if (self.comparison.time_sync != .time_value) {
             for (self.layers.items) |*layer| layer.pre_start_hidden = false;
             return;
         }
+        errdefer self.time_timeline.clearRetainingCapacity();
         for (self.layers.items) |*layer| {
             if (!layer.visible or layer.time_axis_missing) continue;
             for (layer.seq.entries) |e| {
@@ -852,10 +854,12 @@ pub const LayerManager = struct {
     /// id, name, source path, appearance, representation, and visibility are
     /// kept. Every record keyed by a step index is dropped (`step_cache`,
     /// `uploaded_step`), since the same index may name another file now
-    /// (`reload.qnt` `cacheGenInv`). With a known `scalar_field_count`, a scalar
-    /// index outside it becomes 0 (`null` when there is no field); `null` keeps
-    /// the index (the count is known only after a step is parsed). The caller
-    /// drops its own per-layer GPU key and resets the timeline shape.
+    /// (`025` `playback_reload.qnt` `noStaleGenCacheInv`, `noStaleGenGpuInv`).
+    /// With a known `scalar_field_count`, a scalar index outside it becomes 0
+    /// (`null` when there is no field); `null` keeps the index (the count is
+    /// known only after a step is parsed). The time timeline is counted again
+    /// (`027` FR-005). The caller drops its own per-layer GPU key and resets the
+    /// timeline shape.
     pub fn replaceSeq(
         self: *LayerManager,
         gpa: std.mem.Allocator,
@@ -876,11 +880,13 @@ pub const LayerManager = struct {
                 if (idx >= count) layer.active_scalar_idx = if (count > 0) 0 else null;
             }
         }
+        self.rebuildTimeTimeline(gpa) catch {};
         self.clampGlobalStep();
     }
 
     /// Removes the layer at `index`, releasing its cache, sequence, and strings.
-    /// Fixes up `active_layer_index` and clamps `global_step` to the new total.
+    /// Fixes up `active_layer_index`, counts the time timeline again (`027`
+    /// FR-005), and clamps `global_step` to the new total.
     pub fn removeAt(self: *LayerManager, gpa: std.mem.Allocator, index: usize) IndexError!void {
         if (index >= self.layers.items.len) return error.IndexOutOfBounds;
         const visible_before = self.visibleLayerCount();
@@ -895,6 +901,7 @@ pub const LayerManager = struct {
         } else if (self.active_layer_index >= len) {
             self.active_layer_index = len - 1;
         }
+        self.rebuildTimeTimeline(gpa) catch {};
         self.clampGlobalStep();
         self.resetPaneSplitIfCountChanged(visible_before);
     }
@@ -2261,4 +2268,54 @@ test "018 FR-001/FR-004: time_value union timeline, Float32 canonical equality, 
     try std.testing.expectEqual([3]f32{ 1.0, -2.5, 3.25 }, mgr.layers.items[0].appearance.offset);
     mgr.resetLayerOffsets();
     try std.testing.expectEqual([3]f32{ 0.0, 0.0, 0.0 }, mgr.layers.items[0].appearance.offset);
+}
+
+/// `testSequence` with `times` as the time values of its steps.
+fn testTimedSequence(gpa: std.mem.Allocator, times: []const f64) !DatasetSequence {
+    const seq = try testSequence(gpa, @intCast(times.len));
+    for (seq.entries, times) |*entry, t| entry.time_value = t;
+    return seq;
+}
+
+test "027 US4-1/US4-3: replacing or removing a layer counts the time timeline again" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, &.{ 0.0, 2.0, 4.0 }), "a", "a");
+    _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, &.{ 1.0, 3.0, 5.0, 7.0 }), "b", "b");
+    _ = try mgr.setTimeSyncMode(gpa, .time_value);
+    try std.testing.expectEqual(@as(u32, 7), mgr.globalTotalSteps());
+
+    mgr.setGlobalStep(6);
+    try mgr.replaceSeq(gpa, 1, try testTimedSequence(gpa, &.{ 1.0, 3.0 }), null);
+    try std.testing.expectEqual(@as(u32, 5), mgr.globalTotalSteps());
+    try std.testing.expectEqual(@as(u32, 4), mgr.global_step);
+    try std.testing.expectEqual(@as(?f64, 4.0), mgr.timelineTimeAt(4));
+
+    try mgr.removeAt(gpa, 1);
+    try std.testing.expectEqual(@as(u32, 3), mgr.globalTotalSteps());
+    try std.testing.expectEqual(@as(u32, 2), mgr.global_step);
+
+    // Step sync has no time timeline.
+    _ = try mgr.setTimeSyncMode(gpa, .step_index);
+    try mgr.replaceSeq(gpa, 0, try testTimedSequence(gpa, &.{ 0.0, 0.0, 0.0, 0.0 }), null);
+    try std.testing.expectEqual(@as(u32, 4), mgr.globalTotalSteps());
+    try std.testing.expectEqual(@as(u32, 2), mgr.global_step);
+}
+
+test "027 US4: a time timeline that runs out of memory is empty, not cut short" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    var times: [100]f64 = undefined;
+    for (&times, 0..) |*t, i| t.* = @floatFromInt(i);
+    _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, &times), "a", "a");
+    _ = try mgr.setTimeSyncMode(gpa, .time_value);
+    mgr.time_timeline.clearAndFree(gpa);
+
+    // The first block of the list fits, the next one does not.
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 1, .resize_fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, mgr.rebuildTimeTimeline(failing.allocator()));
+    try std.testing.expectEqual(@as(usize, 0), mgr.time_timeline.items.len);
+    try std.testing.expectEqual(@as(u32, 100), mgr.globalTotalSteps());
 }

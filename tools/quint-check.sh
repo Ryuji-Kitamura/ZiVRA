@@ -10,7 +10,9 @@
 #   3. quint run --invariant=<witness...> (each)    -> [violation] expected
 #      (a witness says "this state is never reached"; a violation shows the
 #      model does reach it)
-#   4. with --verify: quint verify --invariant=allInvariants (Apalache, needs
+#   4. quint test, only for a model that has `run` definitions (fixed
+#      sequences of actions)                         -> every test passes
+#   5. with --verify: quint verify --invariant=allInvariants (Apalache, needs
 #      Java and a network on the first run; 011/013 take a few minutes).
 #      The steps are the ones recorded for repeated runs; after changing a
 #      model, pass the larger count its feature records (011: 10, 012: 20)
@@ -28,7 +30,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --verify) verify=1 ;;
     --steps) steps="${2:?--steps needs a number}"; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) models+=("$1") ;;
   esac
   shift
@@ -91,6 +93,15 @@ for m in "${models[@]}"; do
     quint run --invariant="$w" $witness_args "$q" >"$work/out" 2>&1 || true
     if grep -q '^\[violation\]' "$work/out"; then note "$rel witness $w" "ok (reached)"; else note "$rel witness $w" "FAIL (not reached)"; tail -5 "$work/out"; failed=1; fi
   done
+
+  if grep -qE '^[[:space:]]*run[[:space:]]' "$src"; then
+    if quint test --main="$(basename "$rel" .qnt)" "$q" >"$work/out" 2>&1; then
+      note "$rel test" "ok ($(grep -oE '[0-9]+ passing' "$work/out" | head -1))"
+    else
+      # The tail is the source of the failed run; the lines per test say which.
+      note "$rel test" FAIL; grep -E 'test\(s\)$' "$work/out" || tail -20 "$work/out"; failed=1
+    fi
+  fi
 
   if [ "$verify" -eq 1 ]; then
     (cd "$dir" && quint verify --invariant=allInvariants --max-steps="$verify_steps" "$q") >"$work/out" 2>&1 || true

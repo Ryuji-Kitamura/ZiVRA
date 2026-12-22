@@ -6293,3 +6293,64 @@ test "018 FR-001/FR-002/FR-003 (MCP): unrounded/non-finite time JSON, multi-laye
     const cmp_text = try sc011_3Text(cmp);
     try std.testing.expect(std.mem.indexOf(u8, cmp_text, "\"time_sync\":\"time_value\"") != null);
 }
+
+test "027 US4-1 (MCP): with time sync, total_steps and zvr_set_timestep follow a removed layer" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const folders = [_][]const u8{ "a", "b", "c" };
+    const times = [_][]const f64{ &.{ 0.0, 0.2, 0.4 }, &.{ 0.1, 0.3, 0.5, 0.7 }, &.{ 0.9, 1.1 } };
+    var quoted: [folders.len][]const u8 = undefined;
+    for (folders, times, &quoted) |folder, ts, *q| {
+        try tmp.dir.createDirPath(io, folder);
+        for (ts, 0..) |t, k| {
+            const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float64", t);
+            defer gpa.free(xml);
+            var name_buf: [32]u8 = undefined;
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "{s}/s_{d}.vtu", .{ folder, k }), .data = xml });
+        }
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        q.* = try jsonStringAlloc(arena, try tmpSubPath(io, tmp, folder, &path_buf));
+    }
+
+    var server = McpServer.init(io, gpa, &.{}, true);
+    defer server.deinit();
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 1, "zvr_load_dataset", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{quoted[0]}))));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 2, "zvr_add_layer", try std.fmt.allocPrint(arena, "{{\"path\":{s}}}", .{quoted[1]}))));
+    // `zvr_set_time_variable` scans the files only when no layer has the axis yet.
+    try std.testing.expect(server.layers.layers.items[0].seq.findTimeAxis("TimeValue") != null);
+    try std.testing.expectEqual(null, server.layers.layers.items[1].seq.findTimeAxis("TimeValue"));
+    try server.layers.layers.items[1].seq.scanTimeSources(io);
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 3, "zvr_set_time_variable", "{\"time_variable\":\"TimeValue\"}")));
+    try std.testing.expect(!isToolError(try callToolResult(&server, arena, 4, "zvr_configure_comparison", "{\"time_sync\":\"time_value\"}")));
+    {
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 5, "zvr_configure_layer", "{}"));
+        try std.testing.expectEqual(@as(i64, 7), info.get("global_total_steps").?.integer);
+        try std.testing.expect(!isToolError(try callToolResult(&server, arena, 6, "zvr_set_timestep", "{\"step\":6}")));
+    }
+
+    // A layer that is added and rolled back (unknown scalar) changes nothing.
+    {
+        const args = try std.fmt.allocPrint(arena, "{{\"path\":{s},\"scalar\":\"no_such_field\"}}", .{quoted[2]});
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 7, "zvr_add_layer", args)));
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 8, "zvr_configure_layer", "{}"));
+        try std.testing.expectEqual(@as(i64, 7), info.get("global_total_steps").?.integer);
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 9, "zvr_set_timestep", "{\"step\":7}")));
+    }
+
+    // After the removal only the steps of the layer left are accepted.
+    {
+        const info = try toolTextJson(arena, try callToolResult(&server, arena, 10, "zvr_configure_layer", "{\"layer_id\":1,\"action\":\"remove\"}"));
+        try std.testing.expectEqual(@as(i64, 3), info.get("global_total_steps").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), info.get("global_step").?.integer);
+        try std.testing.expect(isToolError(try callToolResult(&server, arena, 11, "zvr_set_timestep", "{\"step\":3}")));
+        const step = try toolTextJson(arena, try callToolResult(&server, arena, 12, "zvr_set_timestep", "{\"step\":2}"));
+        try std.testing.expectEqual(@as(i64, 3), step.get("total_steps").?.integer);
+        try std.testing.expectEqual(@as(f64, 0.4), step.get("time_value").?.float);
+    }
+}
