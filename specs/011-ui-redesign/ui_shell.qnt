@@ -64,6 +64,10 @@
 //   8. shapeInv: the folder picker is only over the export modal, text focus
 //      only in a picker / export modal, and at most one pinned tooltip
 //      (transient or child) exists (FR-021).
+//
+// Status (2026-12-21, added in 025): superseded by
+// `specs/013-panel-and-preferences/ui_shell.qnt` (a changed copy). The 011
+// tests in `src/ui/studio_overlay.zig` still name this file.
 module ui_shell {
   type Menu = NoMenu | MenuFile | MenuEdit | MenuView | MenuHelp
   type Modal = NoModal | Picker | ExportConfig | Exporting | ExportDone | ExportFailed

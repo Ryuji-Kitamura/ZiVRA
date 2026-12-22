@@ -56,6 +56,8 @@ args_for() {
     specs/011-*|specs/013-*) run_args="--max-samples=100000 --max-steps=40"; verify_steps=6; witness_args="--max-samples=20000 --max-steps=30" ;;
     specs/012-*) run_args="--max-samples=100000 --max-steps=30"; verify_steps=12; witness_args="--max-samples=20000 --max-steps=30" ;;
     specs/015-*) run_args="--max-samples=2000"; verify_steps=8; witness_args="--max-samples=20000 --max-steps=30" ;;
+    specs/025-*/playback_reload.qnt) run_args="--max-samples=20000 --max-steps=30"; verify_steps=5; witness_args="--max-samples=200000 --max-steps=30" ;;
+    specs/025-*/export_fallback.qnt) run_args="--max-samples=100000 --max-steps=40"; verify_steps=10; witness_args="--max-samples=1000000 --max-steps=40" ;;
     *) run_args="--max-samples=1000"; verify_steps=10; witness_args="--max-samples=20000 --max-steps=30" ;;
   esac
 }

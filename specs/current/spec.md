@@ -1047,12 +1047,16 @@
 - **QA-001（単一の実行ファイルと 0.2 秒）**: フォントの同梱や機能の追加の後も、外部ランタイムの要らない単一のバイナリであり続け、CLI の起動と基本の走査が `0.2 秒以内`（10 万点規模、コールドスタート）で終わらなければならない（MUST）。
   - 出典: 002/FR-010。参考: 001/US1 本文、憲章 IV、分析 A1。
 - **QA-002（憲章の品質ゲート）**: 次をすべて満たし続けなければならない（MUST）。
-  - Quint の形式検証が違反なしで通る（`specs/001-mvp/streaming.qnt`・`specs/002-viewer-studio/playback.qnt`・`specs/003-cross-platform/ui_viewport.qnt`・`specs/005-simulation-comparison/layer_sync.qnt`・`specs/008-export-progress-ui-scale/export_progress.qnt`・`specs/011-ui-redesign/ui_shell.qnt`・`specs/012-bugfix-and-reload/reload.qnt`・`specs/013-panel-and-preferences/ui_shell.qnt`・`specs/015-fast-playback/fast_playback.qnt`・`specs/018-time-and-layers/time_sync.qnt` の 10 個）。マルチレイヤーの同期と、モーダル・ポップアップの排他と再描画の一貫性をモデルに含む。
+  - Quint の形式検証が違反なしで通る（`tools/quint-check.sh` で、各モデルの `allInvariants` に違反が無く、すべての witness に届く）。対象は次の 12 個。マルチレイヤーの同期と、モーダル・ポップアップの排他と再描画の一貫性をモデルに含む。どのモデルも中身は作った feature の記録で、今の基準かどうかはモデルの冒頭のコメントに書く（025 で追記）。
+    - 今の基準: `specs/013-panel-and-preferences/ui_shell.qnt`（画面の部品の重なりと Esc の順）・`specs/018-time-and-layers/time_sync.qnt`（時間軸とそろえ方）・`specs/025-quint-model-review/playback_reload.qnt`（複数レイヤーの読み込み・再読み込み・先読み・キャッシュ）・`specs/025-quint-model-review/export_fallback.qnt`（書き出し、連番PNG への切り替えの確かめの画面、書き出し中の F5）。
+    - 一部が今の基準: `specs/001-mvp/streaming.qnt`（ジョブの列）・`specs/002-viewer-studio/playback.qnt`（再生のコントローラ）・`specs/003-cross-platform/ui_viewport.qnt`（ビューポートの要求）・`specs/005-simulation-comparison/layer_sync.qnt`（外観・書き出しの描き直し・ステップの頭打ち・複数レイヤーの同期の描画）・`specs/008-export-progress-ui-scale/export_progress.qnt`（書き込み側のスレッドの止め方）・`specs/012-bugfix-and-reload/reload.qnt`（再読み込みのあとの選び直し）。
+    - 今の基準でない（記録として残し、検証は続ける）: `specs/011-ui-redesign/ui_shell.qnt`（後継は 013 の `ui_shell.qnt`）・`specs/015-fast-playback/fast_playback.qnt`（後継は 025 の `playback_reload.qnt`）。
+    - 名前が `knownViolation` で始まるものは、今のコードで破れると分かっている性質で、この検証に含めない。コードが直ったら `allInvariants` に入れる（025）。
   - すべてのパーサ・デコーダ（`tar_source`・`gzip` を含む）に対し、`std.testing.fuzz` を各 5,000 回以上。
   - `spirv-val` を通る。`VK_LAYER_KHRONOS_validation` のエラーが `0` 件。
   - CLI の起動が `< 0.2s`（QA-001）。
   - 3 OS・5 ターゲットのクロスビルドが通る（PLAT-002）。
-  - 出典: 004/FR-012、003/FR-017（重複）、008・011・012・013・015・018（Quint のモデルの一覧）。参考: 憲章 III・VI、分析 A2。
+  - 出典: 004/FR-012、003/FR-017（重複）、008・011・012・013・015・018・025（Quint のモデルの一覧。どれが今の基準かは 025/FR-008）。参考: 憲章 III・VI、分析 A2。
 - **QA-003（グラフィックスの同期と検証エラー 0 件）**: ウィンドウ描画（XCB のスワップチェーン）とオフスクリーン描画の両方で、セマフォの再利用の競合を含むグラフィックスの検証エラーが `0` 件でなければならない（MUST）。
   - 出典: 002/FR-009
 - **QA-004（GUI イベントの自動統合テストとスクリーンショット）**: `zig build test` の中に、合成したポインタイベント（移動・押下・解放・モーダルを閉じる）から `needs_redraw` の発火とオフスクリーン描画のピクセル差分までを確かめる自動 GUI 統合テストを入れ、主な UI の状態のオフスクリーン PNG スクリーンショットを作って見て確かめられなければならない（MUST）。

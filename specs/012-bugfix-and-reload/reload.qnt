@@ -53,6 +53,14 @@
 // a copy to see an invariant fail):
 //   CLEAR_CACHES: reloadReplace clears step_cache / uploaded_step / gpu_keys.
 //   BUMP_EPOCH:   reloadReset bumps epoch and drops pending_result.
+//
+// Status (2026-12-21, added in 025): the reselection of the shown step by file
+// name (`findStep`, `reselectInv`) is still the reference (`src/mesh/reload.zig`).
+// The lock and cache assumptions below changed in 015: the worker now parses
+// outside `loader.mutex` between two short locks, `seq_gen` exists and is in
+// the GPU key and the cache key, and the cache is a byte-bounded LRU shared by
+// all layers. Reload against the current worker is modelled in
+// `specs/025-quint-model-review/playback_reload.qnt`.
 
 module reload {
   type WorkerState = Idle | Busy | Loaded

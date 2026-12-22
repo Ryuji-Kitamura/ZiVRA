@@ -5,6 +5,12 @@
 // Models a UI / Timeline / MCP controller updating a composite viewport request
 // (timestep_idx, slice_enabled, slice_pos) while a background worker loads/slices
 // the latest requested state without blocking the render thread or leaking stale frames.
+//
+// Status (2026-12-21, added in 025): still the reference for the playback
+// controller (`src/mesh/playback_controller.zig` says it conforms to this
+// model). The worker side (two-lock parsing, `seq_gen`, reload, layer removal,
+// prefetch, the byte-bounded LRU cache) is modelled in
+// `specs/025-quint-model-review/playback_reload.qnt`.
 
 module playback {
   type WorkerState = Idle | Busy

@@ -4,6 +4,13 @@
 // byte-bounded multi-step LRU cache (`StepLruCache`), and cancellable
 // 1-step prefetch while UI operations (`selectStep`, `reload`, `removeLayer`)
 // may interleave freely between worker lock sections.
+//
+// Status (2026-12-21, added in 025): superseded by
+// `specs/025-quint-model-review/playback_reload.qnt`. This model has one layer,
+// counts the cache limit in entries (2) and evicts any entry, while the code
+// counts bytes and evicts the least recently used entries until the total fits.
+// Its prefetch conditions and its handling of an epoch-stale parse also differ
+// from the code (see `specs/025-quint-model-review/spec.md`).
 
 module fast_playback {
   type Phase = Steady | Replaced
