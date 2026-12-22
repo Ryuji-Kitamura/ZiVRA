@@ -85,12 +85,12 @@
 ## Phase 6: Polish & Cross-Cutting Concerns
 
 - [X] T023 既存のモデルの差分がコメントだけであることを確かめる（quickstart.md 4-2）。`git diff master -- 'specs/0*/*.qnt'` の追加と削除の行が、どれも `//` で始まること。
-- [ ] T024 コミットしたあと、scratchpad に `git clone` した写しで、`tools/quint-check.sh` をモデルを渡さずに流す（quickstart.md 3）。12 個のモデルがすべて確かめられ、`FAIL` が 0 行で `all passed`。既存の 10 個の行の結果が T001 と同じであること。全体の時間を記録に書き、plan.md の目安（5 分以内）と比べる。コミットは利用者に聞いてから行う。
+- [X] T024 コミットしたあと、scratchpad に `git clone` した写しで、`tools/quint-check.sh` をモデルを渡さずに流す（quickstart.md 3）。12 個のモデルがすべて確かめられ、`FAIL` が 0 行で `all passed`。既存の 10 個の行の結果が T001 と同じであること。全体の時間を記録に書き、plan.md の目安（5 分以内）と比べる。コミットは利用者に聞いてから行う。
 - [X] T025 `quint verify` を、新しい 2 つのモデルで、手元で流せる歩数で流し、歩数と結果を記録に書く（research.md R7）。流せない・時間がかかりすぎるときは、その理由を「未確認（理由）」と書く。
 - [X] T026 spec の「調べたこと」の 008・012・015 の食い違いの各項目について、新しいモデルで直したか、直さない理由を、記録に 1 か所にまとめる（quickstart.md 4-3）。根拠: SC-004
 - [X] T027 範囲を確かめる: `git diff --stat master` に `src/` と試験のファイルが出ないこと（FR-009）。
-- [ ] T028 「issue の候補」を記録にまとめる（R9 の `already_on_gpu` の流れ、R9 の 2 つ目の結果、R5 の窓を閉じる件、R6 のコードのコメントが古いモデルを指している件、そのほか実装で見つかったもの）。issue を作るかは利用者に聞く。
-- [ ] T029 タスクに [X] を付け、末尾の「記録」に、T001・T002・T010〜T012・T017〜T019・T023〜T028 の結果を、比べた相手と実際の値つきで書く。
+- [X] T028 「issue の候補」を記録にまとめる（R9 の `already_on_gpu` の流れ、R9 の 2 つ目の結果、R5 の窓を閉じる件、R6 のコードのコメントが古いモデルを指している件、そのほか実装で見つかったもの）。issue を作るかは利用者に聞く。
+- [X] T029 タスクに [X] を付け、末尾の「記録」に、T001・T002・T010〜T012・T017〜T019・T023〜T028 の結果を、比べた相手と実際の値つきで書く。
 
 ---
 
@@ -154,3 +154,6 @@ T020（既存のモデルの冒頭）は、US1・US2 と並べて進められる
   4. 確かめの画面で窓を閉じると、設定の画面に戻らずにアプリが終わる（`studio_host.zig` 10895・11148〜11149 行目。012/FR-003 との違い。T019）。
   5. コードのコメントが、今の基準でないモデルを指している（`studio_host.zig` 873・1214 行目の 015 `fast_playback.qnt` など。research.md R6）。後継の `playback_reload.qnt` を指すように直す。
 - T025: `tools/quint-check.sh --verify` を新しい 2 つのモデルで流し、`playback_reload.qnt` の verify（5 歩）と `export_fallback.qnt` の verify（10 歩）が ok、`quint-check: all passed`、全体で 3 分 43 秒。より多い歩数は、`playback_reload.qnt` の 6・8・10 歩が 240 秒、`export_fallback.qnt` の 20 歩が 12 分で終わらなかったので、未確認（時間）。
+- T024: コミット `dcbb189` を scratchpad に clone した写しで、`tools/quint-check.sh` をモデルを渡さずに流した。12 個のモデルがすべて確かめられ、確かめの行 93 行がすべて ok（T001 の 66 行に、025 の 27 行が加わった）、`FAIL` は 0 行、`quint-check: all passed`、4 分 15 秒（plan.md の目安の 5 分以内。T001 の 2 分 14 秒より 2 分 1 秒長い）。既存の 10 個の行は、時間と枠の行を除いて T001 の出力と同じ。出力は scratchpad の `qc025-after.txt`。
+- T028 の続き: 利用者の了承を得て、5 つの候補を GitHub Issues に作った（2026-12-22）。#32（`knownViolationConvergence`）、#33（`knownViolationNullGpuKey`）、#34（`knownViolationNoPartialVideo`）、#35（確かめの画面で窓を閉じるとアプリが終わる）、#36（コードのコメントが古いモデルを指している）。
+- T029: すべてのタスクに [X] を付けた。
