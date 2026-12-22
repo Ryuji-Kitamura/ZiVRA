@@ -3,6 +3,11 @@
 //   1. No-Stale-Overwrite: 古い世代の計算結果が最新描画を上書きしない
 //   2. Bounded-Queue: 連続スライダー操作でも待機キューは最新 1 件に畳み込まれる
 //   3. Quiescence-Consistency: 処理が落ち着いたとき、描画結果は必ず最新スライダー位置と一致する
+//
+// 今の基準（2026-12-21、025 で追記）: ジョブの列は今もこのモデルに従う
+// （`src/sync/job_queue.zig`。`src/cli/commands.zig` で使う）。GUI の再生の
+// 要求の受け渡しは `specs/002-viewer-studio/playback.qnt`、読み込み・再読み込み・
+// 先読み・キャッシュは `specs/025-quint-model-review/playback_reload.qnt` を見ること。
 
 module streaming {
   pure val POSITIONS = 0.to(5)

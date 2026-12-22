@@ -13,6 +13,12 @@
 // 2. Async Viewport Epoch Convergence (epochOrderingInv & exactConvergenceInv):
 //    Rapid changes to timestep, plane slice, active scalar field, time variable,
 //    or representation mode coalesce monotonically and converge without stale commits.
+//
+// Status (2026-12-21, added in 025): the viewport request part is still the
+// reference (`src/mesh/playback_controller.zig` cites it). The UI layer part
+// (what opens over the window and the Esc order) is now
+// `specs/013-panel-and-preferences/ui_shell.qnt`; loading and caching is
+// `specs/025-quint-model-review/playback_reload.qnt`.
 
 module ui_viewport {
   type WorkerState = Idle | Busy

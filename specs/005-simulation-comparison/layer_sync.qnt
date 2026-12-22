@@ -41,6 +41,14 @@
 //    busy worker always works on an epoch newer than the rendered one.
 // 9. absentLayerInv (moved from the 004 model's `multiLayerStepSyncInv`):
 //    At EVERY frame (not only when quiescent), a removed layer 1 is not uploaded.
+//
+// Status (2026-12-21, added in 025): still the reference for what the code
+// cites it for: layer appearance, the export redraw (`exportProgressFlushInv`),
+// the per-layer step clamp (`clampLayerStep`, `computeTotalSteps`) and
+// `atomicMultiLayerSyncInv`. Its worker loads and commits in one atomic action
+// and has no reload, `seq_gen` or prefetch; since 015 the worker parses outside
+// the lock. Loading, reload, layer removal, prefetch and the cache are modelled
+// in `specs/025-quint-model-review/playback_reload.qnt`.
 
 module layer_sync {
   type WorkerState = Idle | Busy

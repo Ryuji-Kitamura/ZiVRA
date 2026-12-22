@@ -42,6 +42,14 @@
 //      written and the file was finished without a write error.
 //   7. helperJoinInv: the helper is joined only after it reported its exit,
 //      and no helper or queued frame is left once the export is over.
+//
+// Status (2026-12-21, added in 025): the automatic switch to a PNG sequence
+// after a write error (`joinAfterAbort`, `can_fallback`,
+// `witnessNoFallbackSuccess`) is gone since 012: the GUI checks ffmpeg before
+// drawing and asks in a `confirm_fallback` modal, and a PNG choice starts a new
+// export. The export flow is now modelled in
+// `specs/025-quint-model-review/export_fallback.qnt`. This model is still cited
+// for the helper thread's stop (`helperStop`, `src/media/frame_sink.zig`).
 module export_progress {
   type Phase = Idle | Frames | Finishing | Aborting | Done
   type Helper = Absent | Running | Exited
