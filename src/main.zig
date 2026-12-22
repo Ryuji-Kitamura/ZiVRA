@@ -1,5 +1,6 @@
 const std = @import("std");
 const zvr = @import("zvr");
+const builtin = @import("builtin");
 
 pub fn main(init: std.process.Init) !u8 {
     // Windows: no DLL from the working directory (021 FR-007), before any is loaded by name.
@@ -19,6 +20,13 @@ pub fn main(init: std.process.Init) !u8 {
 
     // `ZVR_FFMPEG` / `PATH` for locating ffmpeg (`EXP-014`).
     zvr.commands.setProcessEnviron(init.environ_map);
+    // 026: notes of exports whose process is gone name temporary outputs left
+    // by a kill; remove them, then let this process's exports leave notes.
+    const inputs = zvr.export_config.configInputsFromEnviron(init.environ_map);
+    if (zvr.staged_output.journalDirAlloc(arena, builtin.os.tag, inputs) catch null) |journal_dir| {
+        zvr.staged_output.cleanupJournal(io, gpa, journal_dir);
+        zvr.staged_output.setJournalDir(journal_dir);
+    }
     const code = try zvr.commands.run(io, gpa, args, stdout, stderr);
     return code;
 }

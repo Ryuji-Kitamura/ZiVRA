@@ -587,7 +587,8 @@ fn vectorOverLimit(mode: svg_writer.SvgMode, count: usize, limit: u32) ?SvgOverL
 /// budget are never projected). The colorbar range is taken from frame 0.
 ///
 /// The file is opened before frame 0 is prepared. On a failure part way, the
-/// file is closed without writing out the buffer, and what was written stays.
+/// file is closed without writing out the buffer; `exportMedia` then removes
+/// it (`path` is the temporary name, 026).
 pub fn writeAnimatedSvg(fr: *const FrameRenderer, path: []const u8) !SvgOutcome {
     const cfg = fr.cfg;
     const io = fr.io;

@@ -28,6 +28,7 @@ const ffmpeg_job = @import("ffmpeg_job.zig");
 const frame_render = @import("frame_render.zig");
 const frame_sink = @import("frame_sink.zig");
 const svg_frames = @import("svg_frames.zig");
+const staged_output = @import("staged_output.zig");
 
 pub const AnimationMode = export_config.AnimationMode;
 pub const ExportFormat = export_config.ExportFormat;
@@ -214,10 +215,26 @@ pub fn exportMedia(
             std.Io.Dir.cwd().createDirPath(io, parent) catch |err| return recordedWriteError(cfg.failure, parent, err);
         }
     }
+    // 026: everything is written under a temporary name next to the output
+    // and renamed to it only on success; a failure removes the temporary
+    // output, so the output and what was there before are left as they were
+    // (`specs/026-export-failure-fixes/data-model.md`).
+    const seq_dir: ?[]u8 = if (requested == .png_sequence and !cfg.sequence_in_place) try resolveSequenceDirAlloc(gpa, output_path) else null;
+    var seq_dir_owned = seq_dir != null;
+    defer if (seq_dir_owned) gpa.free(seq_dir.?);
+    const final_path = seq_dir orelse output_path;
+    var stage = try staged_output.Staged.begin(io, gpa, final_path, if (requested == .png_sequence) .dir else .file, cfg.failure);
+    defer stage.deinit();
+    var stage_done = false;
+    errdefer if (!stage_done) {
+        stage.discard();
+        stage.rewriteFailure(cfg.failure);
+    };
+
     // 012 FR-028: a video file that cannot be made fails here with its EXP-020
     // sentence, before ffmpeg starts and before any frame is drawn; it is not
     // a reason to write a PNG sequence instead.
-    if (requested.kind() == .video) try checkVideoOutputWritable(io, output_path, cfg.failure);
+    if (requested.kind() == .video) try checkVideoOutputWritable(io, stage.path(), cfg.failure);
 
     try vk.ensureOffscreenExtent(cfg.width, cfg.height);
 
@@ -309,19 +326,24 @@ pub fn exportMedia(
         .progress = &reporter,
     };
 
-    var out = WriteOutcome{ .format = requested, .path = try gpa.dupe(u8, output_path) };
+    var out = WriteOutcome{ .format = requested, .path = undefined };
+    if (seq_dir) |d| {
+        out.path = d;
+        seq_dir_owned = false;
+    } else out.path = try gpa.dupe(u8, output_path);
     errdefer gpa.free(out.path);
 
+    const write_path = stage.path();
     switch (requested) {
-        .png, .jpg, .ppm => out.bytes = (try writeFrames(&fr, .{ .still = .{ .format = requested, .path = output_path } })).bytes,
+        .png, .jpg, .ppm => out.bytes = (try writeFrames(&fr, .{ .still = .{ .format = requested, .path = write_path } })).bytes,
         .svg => {
-            const r = try writeSvgStill(&fr, output_path);
+            const r = try writeSvgStill(&fr, write_path);
             out.bytes = r.bytes;
             out.svg_used_mode = r.used_mode;
             out.svg_over_limit = r.over_limit;
         },
         .animated_svg => {
-            const r = try writeAnimatedSvg(&fr, output_path);
+            const r = try writeAnimatedSvg(&fr, write_path);
             out.bytes = r.bytes;
             out.svg_used_mode = r.used_mode;
             out.svg_over_limit = r.over_limit;
@@ -329,26 +351,25 @@ pub fn exportMedia(
         .apng => {
             // Before the writer thread starts and the file is opened (FR-011).
             try apng_writer.checkFrameCount(total_frames);
-            out.bytes = (try writeFrames(&fr, .{ .apng = output_path })).bytes;
+            out.bytes = (try writeFrames(&fr, .{ .apng = write_path })).bytes;
         },
-        .gif => out.bytes = (try writeFrames(&fr, .{ .gif = output_path })).bytes,
-        .png_sequence => if (cfg.sequence_in_place) {
-            // `-o <dir>/`: the frames go straight into the folder (FR-014).
-            out.bytes = (try writeFrames(&fr, .{ .png_sequence = output_path })).bytes;
-        } else try writeSequenceInto(&fr, output_path, &out),
+        .gif => out.bytes = (try writeFrames(&fr, .{ .gif = write_path })).bytes,
+        // `-o <dir>/` (FR-014) or `<name>_frames`: the frames go into the
+        // temporary folder, which `commit` makes the output folder.
+        .png_sequence => out.bytes = (try writeFrames(&fr, .{ .png_sequence = write_path })).bytes,
         .mp4, .webm, .mkv => {
             const codec = try resolveVideoCodec(requested, cfg.video_codec);
-            const video = (try writeFrames(&fr, .{ .video = .{ .container = requested, .codec = codec, .path = output_path } })).video;
+            const video = (try writeFrames(&fr, .{ .video = .{ .container = requested, .codec = codec, .path = write_path } })).video;
             switch (video) {
                 .encoded => |enc| {
                     out.codec = codec;
                     out.encoder = enc.encoder;
                     out.ffmpeg = enc.ffmpeg;
-                    out.bytes = fileSize(io, output_path);
                 },
                 .fallback => |fb| {
+                    // Whatever ffmpeg wrote stays under the temporary name.
+                    stage.discard();
                     if (fb.reason == .ffmpeg_failed) {
-                        std.Io.Dir.cwd().deleteFile(io, output_path) catch {};
                         // ffmpeg wrote the file itself; only its exit is known here.
                         recordWriteFailure(cfg.failure, output_path, error.FfmpegFailed);
                     }
@@ -357,10 +378,16 @@ pub fn exportMedia(
                     if (cfg.failure) |f| f.recorded = false;
                     out.fallback_reason = fb.reason;
                     out.ffmpeg = fb.ffmpeg;
-                    try writeSequenceInto(&fr, output_path, &out);
+                    stage_done = true;
+                    try writeSequenceStaged(&fr, output_path, &out);
                 },
             }
         },
+    }
+    if (!stage_done) {
+        stage_done = true;
+        try stage.commit(cfg.failure);
+        if (requested.kind() == .video) out.bytes = fileSize(io, output_path);
     }
 
     // The export itself succeeded; fall back to the path as written.
@@ -398,7 +425,29 @@ const fileSize = frame_render.fileSize;
 const SinkSettings = frame_sink.SinkSettings;
 const stream_write_buf_len = frame_sink.stream_write_buf_len;
 const FrameSink = frame_sink.FrameSink;
-const writeSequenceInto = frame_sink.writeSequenceInto;
+/// Writes all frames as a PNG sequence into `resolveSequenceDirAlloc(output_path)`
+/// (through a temporary folder, as `exportMedia`) and makes that folder the
+/// result path.
+fn writeSequenceStaged(fr: *const FrameRenderer, output_path: []const u8, out: *WriteOutcome) !void {
+    const gpa = fr.gpa;
+    const failure = fr.cfg.failure;
+    const seq_dir = try resolveSequenceDirAlloc(gpa, output_path);
+    var seq_dir_owned = true;
+    defer if (seq_dir_owned) gpa.free(seq_dir);
+    var stage = try staged_output.Staged.begin(fr.io, gpa, seq_dir, .dir, failure);
+    defer stage.deinit();
+    const bytes = (writeFrames(fr, .{ .png_sequence = stage.path() }) catch |err| {
+        stage.discard();
+        stage.rewriteFailure(failure);
+        return err;
+    }).bytes;
+    try stage.commit(failure);
+    gpa.free(out.path);
+    out.path = seq_dir;
+    seq_dir_owned = false;
+    out.format = .png_sequence;
+    out.bytes = bytes;
+}
 const writeFrames = frame_sink.writeFrames;
 
 const VideoOutcome = ffmpeg_job.VideoOutcome;
@@ -4218,7 +4267,9 @@ test "FR-010: exportMedia creates missing parent folders and records the write t
             } else |err| {
                 try std.testing.expectEqual(error.FileNotFound, err);
             }
-            try std.testing.expect(pathExists(io, tmp_dir ++ "/vid/retry_frames"));
+            // 026: the failed retry leaves no folder, under either name.
+            try std.testing.expect(!pathExists(io, tmp_dir ++ "/vid/retry_frames"));
+            try std.testing.expect(!pathExists(io, tmp_dir ++ "/vid/.retry_frames.zvr-tmp"));
             try std.testing.expect(!wf.recorded);
         }
     }
@@ -4869,7 +4920,7 @@ fn testOpenSeqMissingStep1(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, 
     return seq;
 }
 
-test "SC-010-6: APNG checks the frame count, opens the file first, and keeps what it wrote on llvmpipe" {
+test "SC-010-6: APNG checks the frame count, opens the file first, and (026) keeps the file of the same name on llvmpipe" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -4976,8 +5027,9 @@ test "SC-010-6: APNG checks the frame count, opens the file first, and keeps wha
         std.debug.print("SC-010-6 APNG no space: 未確認（/dev/full が無い）\n", .{});
     }
 
-    // A failure that is not a write (a step that cannot be loaded): the
-    // partly written file stays and the file of the same name is gone, as for GIF.
+    // A failure that is not a write (a step that cannot be loaded): 026 removes
+    // the partly written file (under the temporary name) and keeps the file of
+    // the same name, as for GIF.
     for ([_][]const u8{ "partial.apng", "partial.gif" }) |name| {
         errdefer std.debug.print("  ^ load failure: {s}\n", .{name});
         const seq_dir = try std.fmt.allocPrint(gpa, "{s}/{s}_seq", .{ tmp_dir, name });
@@ -4995,11 +5047,8 @@ test "SC-010-6: APNG checks the frame count, opens the file first, and keeps wha
         try std.testing.expect(!wf.recorded);
         const left = try cwd.readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
         defer gpa.free(left);
-        try std.testing.expect(!std.mem.eql(u8, left, "keep me"));
-        // Frame 0 of the APNG went past the buffer, so its start is on disk.
-        if (std.mem.endsWith(u8, name, ".apng")) {
-            try std.testing.expect(std.mem.startsWith(u8, left, &png_writer.png_signature));
-        }
+        try std.testing.expectEqualStrings("keep me", left);
+        try expectNoTemporaryOutput(io, tmp_dir);
     }
     try std.testing.expectEqual(@as(u32, 0), env.vk.validationErrorCount());
 }
@@ -5008,7 +5057,7 @@ test "SC-010-6: APNG checks the frame count, opens the file first, and keeps wha
 // 010 US2: Animated SVG is written to the file frame by frame (FR-007..FR-009)
 // ---------------------------------------------------------------------------
 
-test "SC-010-6: Animated SVG opens the file first and keeps what it wrote on llvmpipe" {
+test "SC-010-6: Animated SVG opens the file first and (026) keeps the file of the same name on llvmpipe" {
     // The bytes of the vector, hybrid, `auto` switch, and loop-2 exports are
     // checked against the pre-010 values by the SC-010-5 export test.
     const gpa = std.testing.allocator;
@@ -5067,8 +5116,8 @@ test "SC-010-6: Animated SVG opens the file first and keeps what it wrote on llv
         std.debug.print("SC-010-6 Animated SVG no space: 未確認（/dev/full が無い）\n", .{});
     }
 
-    // A failure that is not a write (a step that cannot be loaded): the
-    // partly written file stays and the file of the same name is gone.
+    // A failure that is not a write (a step that cannot be loaded): 026 removes
+    // the partly written file and keeps the file of the same name.
     {
         try cwd.createDirPath(io, tmp_dir ++ "/partial_seq");
         var seq = try testOpenSeqMissingStep1(io, gpa, tmp_dir ++ "/partial_seq", true);
@@ -5082,9 +5131,8 @@ test "SC-010-6: Animated SVG opens the file first and keeps what it wrote on llv
         try std.testing.expect(!wf.recorded);
         const left = try cwd.readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
         defer gpa.free(left);
-        try std.testing.expect(!std.mem.eql(u8, left, "keep me"));
-        // Frame 0 went past the buffer, so the start of the document is on disk.
-        try std.testing.expect(std.mem.startsWith(u8, left, "<?xml"));
+        try std.testing.expectEqualStrings("keep me", left);
+        try expectNoTemporaryOutput(io, tmp_dir);
     }
     try std.testing.expectEqual(@as(u32, 0), env.vk.validationErrorCount());
 }
@@ -5450,4 +5498,184 @@ test "pin (refactor step 6): configInputsFromEnviron reads a built Environ.Map" 
     try std.testing.expectEqual(@as(?[]const u8, null), unset.xdg_config_home);
     try std.testing.expectEqual(@as(?[]const u8, null), unset.home);
     try std.testing.expectEqual(@as(?[]const u8, null), unset.appdata);
+}
+
+// ---------------------------------------------------------------------------
+// 026: a failed export leaves no partial output (`specs/026-export-failure-fixes`)
+// ---------------------------------------------------------------------------
+
+/// Fails when `dir` holds anything whose name ends in `.zvr-tmp` (SC-001).
+fn expectNoTemporaryOutput(io: std.Io, dir: []const u8) !void {
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, staged_output.temp_suffix)) {
+            std.debug.print("left behind: {s}/{s}\n", .{ dir, entry.name });
+            return error.TestTemporaryOutputLeft;
+        }
+    }
+}
+
+fn expectFileText(io: std.Io, gpa: std.mem.Allocator, path: []const u8, want: []const u8) !void {
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
+    defer gpa.free(got);
+    if (!std.mem.eql(u8, want, got)) {
+        std.debug.print("{s}: want {d} bytes {s}, got {d} bytes\n", .{ path, want.len, want[0..@min(want.len, 32)], got.len });
+        return error.TestUnexpectedFileText;
+    }
+}
+
+test "026 US1: a render failure part way leaves the output and what was there before as they were" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    const tmp_dir = "/tmp/zvr-video-exporter-026-render-fail-test";
+    cwd.deleteTree(io, tmp_dir) catch {};
+    defer cwd.deleteTree(io, tmp_dir) catch {};
+    try cwd.createDirPath(io, tmp_dir);
+    // Step 0 loads; step 1 is not a VTK file, so frames 2.. fail to render.
+    try cwd.writeFile(io, .{ .sub_path = tmp_dir ++ "/step_0.vtk", .data = progress_cube_vtk });
+    try cwd.writeFile(io, .{ .sub_path = tmp_dir ++ "/step_1.vtk", .data = "not a vtk file\n" });
+    const fake_ffmpeg = tmp_dir ++ "/ffmpeg-pass";
+    try writeFakeFfmpeg(io, fake_ffmpeg, fake_ffmpeg_passthrough);
+
+    var env: ProgressTestEnv = undefined;
+    try env.init(io, gpa, &.{ tmp_dir ++ "/step_0.vtk", tmp_dir ++ "/step_1.vtk" });
+    defer env.deinit();
+
+    const out_dir = tmp_dir ++ "/out";
+    try cwd.createDirPath(io, out_dir);
+    const Case = struct { path: []const u8, format: ExportFormat };
+    const cases = [_]Case{
+        .{ .path = out_dir ++ "/broken.mp4", .format = .mp4 },
+        .{ .path = out_dir ++ "/broken.apng", .format = .apng },
+        .{ .path = out_dir ++ "/broken.gif", .format = .gif },
+        .{ .path = out_dir ++ "/broken.svg", .format = .animated_svg },
+        .{ .path = out_dir ++ "/broken", .format = .png_sequence },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |with_hook| {
+            errdefer std.debug.print("  ^ format {t}, with_hook = {}\n", .{ case.format, with_hook });
+            // What was there before: a file, or `<name>_frames` with an image.
+            const seq_dir = try resolveSequenceDirAlloc(gpa, case.path);
+            defer gpa.free(seq_dir);
+            const old_frame = try std.fs.path.join(gpa, &.{ seq_dir, "frame_0000.png" });
+            defer gpa.free(old_frame);
+            if (case.format == .png_sequence) {
+                try cwd.createDirPath(io, seq_dir);
+                try cwd.writeFile(io, .{ .sub_path = old_frame, .data = "old frame" });
+            } else try cwd.writeFile(io, .{ .sub_path = case.path, .data = "old file" });
+
+            var rec: ProgressRecorder = .{ .io = io, .gpa = gpa };
+            defer rec.deinit();
+            var wf: WriteFailure = .{};
+            var cfg: ExportConfig = .{
+                .width = 64,
+                .height = 64,
+                .fps = 10,
+                .frame_count = 4,
+                .mode = .timeseries,
+                .format = case.format,
+                .ffmpeg_candidates = &.{.{ .path = fake_ffmpeg, .source = .option }},
+                .failure = &wf,
+            };
+            if (with_hook) cfg.progress = rec.hook();
+            if (exportMedia(io, gpa, &env.seq, &env.vk, &env.overlay, case.path, cfg, null)) |r| {
+                var res = r;
+                res.deinit(gpa);
+                return error.TestExpectedRenderFailure;
+            } else |_| {}
+            try std.testing.expect(!wf.recorded);
+            if (case.format == .png_sequence) {
+                try expectFileText(io, gpa, old_frame, "old frame");
+                var d = try cwd.openDir(io, seq_dir, .{ .iterate = true });
+                defer d.close(io);
+                var it = d.iterate();
+                var n: u32 = 0;
+                while (try it.next(io)) |_| n += 1;
+                try std.testing.expectEqual(@as(u32, 1), n);
+            } else try expectFileText(io, gpa, case.path, "old file");
+            try expectNoTemporaryOutput(io, out_dir);
+        }
+    }
+
+    // A still image of the broken step fails before anything is written.
+    {
+        const path = out_dir ++ "/still.png";
+        try cwd.writeFile(io, .{ .sub_path = path, .data = "old still" });
+        const cfg: ExportConfig = .{ .width = 64, .height = 64, .mode = .snapshot, .step = 1, .format = .png };
+        exportMediaErr(io, gpa, &env, path, cfg) catch |err| try std.testing.expect(err != error.TestExpectedError);
+        try expectFileText(io, gpa, path, "old still");
+        try expectNoTemporaryOutput(io, out_dir);
+    }
+
+    // `-o <dir>/` into a folder that exists: its contents stay as they were.
+    {
+        const dir = out_dir ++ "/inplace";
+        try cwd.createDirPath(io, dir);
+        try cwd.writeFile(io, .{ .sub_path = dir ++ "/frame_0000.png", .data = "old frame" });
+        try cwd.writeFile(io, .{ .sub_path = dir ++ "/notes.txt", .data = "notes" });
+        const cfg: ExportConfig = .{
+            .width = 64,
+            .height = 64,
+            .fps = 10,
+            .frame_count = 4,
+            .mode = .timeseries,
+            .format = .png_sequence,
+            .sequence_in_place = true,
+        };
+        exportMediaErr(io, gpa, &env, dir ++ "/", cfg) catch |err| try std.testing.expect(err != error.TestExpectedError);
+        try expectFileText(io, gpa, dir ++ "/frame_0000.png", "old frame");
+        try expectFileText(io, gpa, dir ++ "/notes.txt", "notes");
+        try std.testing.expect(!pathExists(io, dir ++ "/frame_0001.png"));
+        try expectNoTemporaryOutput(io, out_dir);
+    }
+
+    // Success: the output replaces the file of the same name, a temporary
+    // output left by an earlier killed run is gone, and a folder that exists
+    // gets the new images next to what else it holds.
+    {
+        const path = out_dir ++ "/ok.gif";
+        try cwd.writeFile(io, .{ .sub_path = path, .data = "old file" });
+        try cwd.writeFile(io, .{ .sub_path = out_dir ++ "/.ok.gif.zvr-tmp", .data = "left by a killed run" });
+        const cfg: ExportConfig = .{ .width = 64, .height = 64, .fps = 10, .frame_count = 2, .mode = .turntable, .format = .gif };
+        var res = try exportMedia(io, gpa, &env.seq, &env.vk, &env.overlay, path, cfg, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings(path, res.output_path);
+        const bytes = try cwd.readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
+        defer gpa.free(bytes);
+        try std.testing.expect(std.mem.startsWith(u8, bytes, "GIF89a"));
+        try std.testing.expectEqual(@as(u64, bytes.len), res.bytes_written);
+    }
+    {
+        const dir = out_dir ++ "/inplace";
+        const cfg: ExportConfig = .{
+            .width = 64,
+            .height = 64,
+            .fps = 10,
+            .frame_count = 2,
+            .mode = .turntable,
+            .format = .png_sequence,
+            .sequence_in_place = true,
+        };
+        var res = try exportMedia(io, gpa, &env.seq, &env.vk, &env.overlay, dir ++ "/", cfg, null);
+        defer res.deinit(gpa);
+        const f0 = try cwd.readFileAlloc(io, dir ++ "/frame_0000.png", gpa, .limited(64 * 1024 * 1024));
+        defer gpa.free(f0);
+        try std.testing.expect(std.mem.startsWith(u8, f0, &png_writer.png_signature));
+        try std.testing.expect(pathExists(io, dir ++ "/frame_0001.png"));
+        try expectFileText(io, gpa, dir ++ "/notes.txt", "notes");
+    }
+    try expectNoTemporaryOutput(io, out_dir);
+    try std.testing.expectEqual(@as(u32, 0), env.vk.validationErrorCount());
+}
+
+/// Runs an export that must fail; a success is `error.TestExpectedError`.
+fn exportMediaErr(io: std.Io, gpa: std.mem.Allocator, env: *ProgressTestEnv, path: []const u8, cfg: ExportConfig) !void {
+    var res = try exportMedia(io, gpa, &env.seq, &env.vk, &env.overlay, path, cfg, null);
+    res.deinit(gpa);
+    return error.TestExpectedError;
 }

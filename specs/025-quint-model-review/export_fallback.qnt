@@ -3,7 +3,8 @@
 // check before rendering, the `confirm_fallback` modal and its ways out, the
 // partial video of a failed encode, and F5 (reload) while the export runs or
 // asks (FR-003, FR-004; 012 FR-001..FR-004, FR-025, FR-028; 021 FR-003,
-// FR-004).
+// FR-004). Changed in 026 (FR-010): nothing unfinished is left after a failed
+// export, whatever stopped it (026 FR-002).
 //
 // A copy of the 008 model `specs/008-export-progress-ui-scale/export_progress.qnt`,
 // which stays as it is (a record of 008). This model is its successor for the
@@ -11,7 +12,7 @@
 // inputs, the deferred close, the join order) are carried over unchanged.
 //
 // Code this model follows (lines of the working tree of 025, branched from
-// `993da9a`):
+// `993da9a`; the clean-up of 026 is named by its function, not by lines):
 //   - `src/studio/studio_host.zig`
 //       2993-3017   `.export_media` (output check, then the ffmpeg check,
 //                   then the export) and `.export_fallback_accept`
@@ -23,14 +24,21 @@
 //                   export runs; Esc / Space / arrows still pass
 //       2579        `reloadFolderLayers` does nothing while the export runs
 //                   or asks
-//       10895       a close request in the normal event loop quits
-//       11148-11149 after the export: a remembered close quits, also when
+//       10898       a close request in the normal event loop quits
+//       11151-11152 after the export: a remembered close quits, also when
 //                   the export ended in `confirm_fallback`
-//   - `src/media/video_exporter.zig` 350-354: the partial video is deleted
-//     when ffmpeg failed.
+//   - `src/media/video_exporter.zig` `exportMedia`: since 026 every export
+//     writes under a temporary name next to the output
+//     (`.<name>.zvr-tmp`; a folder for a PNG sequence) and puts it in place
+//     only after it succeeded. When writing fails, whatever the reason (a
+//     failed render, ffmpeg, a write error), the temporary file or folder is
+//     removed and the output is not touched (026 FR-001, FR-002; 026
+//     data-model.md 2 and 3). Before 026 only the video of a failed ffmpeg
+//     was deleted (350-354).
 //   - `src/media/frame_sink.zig` 224-259 (ffmpeg not found / no encoder is
 //     known when the video is opened, before any frame), 333-351 (ffmpeg
-//     failed), 353-364 (a failed render stops ffmpeg and leaves the file),
+//     failed), 353-364 (a failed render stops ffmpeg; `FrameSink.abort`
+//     itself deletes nothing, `exportMedia` does),
 //     459-498 and 533-582 (the writer thread and its join).
 //   - `src/ui/studio_overlay.zig` 1265-1270 (`showExportFallbackPrompt`),
 //     1278-1291 (`dismissExportResult`), 1684-1698 and 1713-1716
@@ -65,17 +73,27 @@
 //     frame is presented by the normal event loop first): `submit` is one step;
 //   - files of earlier exports: `video_partial` and `on_disk` are about the
 //     current request only and are reset by `submit`;
+//   - the temporary name and the step that puts it in place: while the
+//     export runs, `video_partial` and `on_disk` stand for what is written
+//     under the temporary name, and after a success for the output. That a
+//     file of the same name from before the export stays untouched is checked
+//     by the tests of 026, not here;
 //   - the menu itself (it cannot be opened under a modal: 013 `ui_shell.qnt`);
 //     F5 is the only way to ask for a reload here;
 //   - the reload itself: 025 `playback_reload.qnt`.
 //
-// Known difference between the code and a requirement (not fixed in 025):
-//   - A close request while `ConfirmFallback` is shown quits the app
-//     (`studio_host.zig` 10895, 11148). 012 FR-003 says closing the window is
-//     the same as ［やめる］ (back to the settings). The model follows the code
-//     and checks only that nothing is left on disk (`quitWritesNothingInv`).
-//   - A failed render of a video leaves the partial file (`frame_sink.zig`
-//     353-364): `knownViolationNoPartialVideo`.
+// The two differences between the code and a requirement that 025 recorded
+// were settled in 026:
+//   - #35: a close request while `ConfirmFallback` is shown quits the app
+//     (`studio_host.zig` 10898, 11151). 012 FR-003 said closing the window is
+//     the same as ［やめる］ (back to the settings). 026 took what the code
+//     does as right (026 FR-007; 012 FR-003 has a note): the `×` of the main
+//     window quits, and the model still follows the code and checks that
+//     nothing is left on disk (`quitWritesNothingInv`).
+//   - #34: a failed render of a video left the partial file. 026 changed the
+//     code (above), so `noPartialVideoInv` has no exception any more,
+//     `noPartialOutputInv` is new, and the invariant that 025 kept outside
+//     `allInvariants` for this is gone.
 //
 // Invariants (1-7 are the 008 ones, word for word):
 //   1. noStaleInputInv: a click / key posted while the export runs never
@@ -103,15 +121,18 @@
 //  10. precheckFirstInv: a video is rendered only after the output check and
 //      the ffmpeg check passed, and the modal of the check before rendering is
 //      shown only after the output check passed (012 FR-028).
-//  11. noPartialVideoInv: no partial video is left in the modal or after
-//      quitting from it; in `Settings` / `Idle` one is left only by a failed
-//      render (012 FR-004).
+//  11. noPartialVideoInv: no partial video is left in the modal, after
+//      quitting from it, or in `Settings` / `Idle`, also after a failed
+//      render (012 FR-004, 026 FR-002).
 //  12. noReloadWhileBusyInv: no reload starts while the export runs or asks
 //      (012 FR-025).
 //  13. quitWritesNothingInv: quitting from the modal leaves nothing on disk.
 //  14. dismissToSettingsInv: every way out of the modal other than
 //      ［連番PNG で書き出す］ and closing the window ends in `Settings`
 //      (012 FR-003).
+//  15. noPartialOutputInv: a failed export leaves nothing on disk, in any
+//      format: nothing when the failure modal is shown, and nothing once an
+//      aborted export is over (026 FR-002).
 module export_fallback {
   type Phase = Idle | Settings | Frames | Finishing | Aborting | Done | ConfirmFallback | Quit
   type Helper = Absent | Running | Exited
@@ -465,8 +486,8 @@ module export_fallback {
   }
 
   // A close request while the modal is shown quits the app: taken by the
-  // normal event loop (`studio_host.zig` 10895), or remembered during an
-  // export that ended in the modal (11148-11149). 012 FR-003 asks for
+  // normal event loop (`studio_host.zig` 10898), or remembered during an
+  // export that ended in the modal (11151-11152). 012 FR-003 asks for
   // ［やめる］ instead; see the head of this file.
   action windowCloseInConfirm = all {
     phase == ConfirmFallback,
@@ -492,7 +513,7 @@ module export_fallback {
 
   // Render one frame and hand it over. With a full queue this is not enabled:
   // the main thread keeps pumping and redrawing instead of blocking
-  // (`frame_sink.zig` 547-565).
+  // (`frame_sink.zig` 537-555).
   action renderFrame = all {
     phase == Frames,
     not(writer_failed),
@@ -514,7 +535,7 @@ module export_fallback {
   }
 
   // Rendering a frame failed: ask the helper to stop (kills ffmpeg;
-  // `frame_sink.zig` 556-559, 568-570).
+  // `frame_sink.zig` 546-549, 558-560).
   action renderFail = all {
     phase == Frames,
     rendered < TOTAL,
@@ -533,7 +554,7 @@ module export_fallback {
 
   // The last frame was handed over: the card shows 「仕上げ中」 while the
   // helper drains the queue and finishes the file (`no_more`,
-  // `frame_sink.zig` 567-573).
+  // `frame_sink.zig` 557-563).
   action beginFinishing = all {
     phase == Frames,
     not(writer_failed),
@@ -551,7 +572,7 @@ module export_fallback {
 
   // The main thread sees the helper's failure flag. A video whose ffmpeg
   // failed, was not found, or has no encoder comes back as one of the three
-  // `Ffmpeg...` errors (`video_exporter.zig` 349-355, `applyVideoFallback`
+  // `Ffmpeg...` errors (`video_exporter.zig` 369-383, `applyVideoFallback`
   // with `.fail`); everything else is a plain error.
   action noticeWriteFail = all {
     phase == Frames or phase == Finishing,
@@ -571,7 +592,7 @@ module export_fallback {
 
   // Redraw the card with the count handed over so far (008 FR-001, FR-003;
   // `ProgressPresenter.onProgress`, `studio_host.zig` 1514-1520, called for
-  // every frame and while waiting, `frame_sink.zig` 510-525).
+  // every frame and while waiting, `frame_sink.zig` 500-515).
   action redrawProgress = all {
     exporting(phase),
     shown' = rendered,
@@ -641,19 +662,20 @@ module export_fallback {
   // The helper exited after an abort (`studio_host.zig` 3563-3587). A video
   // that ended with an encode error asks in `confirm_fallback` (3564-3577)
   // when the modal's text can be built (3573); everything else shows the
-  // failure modal. The partial video is deleted only when ffmpeg failed
-  // (`video_exporter.zig` 350-351; a failed render returns its own error
-  // first, `frame_sink.zig` 577-581, and leaves the file, 353-364).
+  // failure modal. Whatever stopped the export (a failed render, ffmpeg, a
+  // write error), `exportMedia` removes what was written under the temporary
+  // name before it returns the error, so nothing of this request is on disk
+  // afterwards (026 FR-002, 026 data-model.md 2). Before 026 only the video
+  // of a failed ffmpeg was deleted.
   action joinAfterAbort = all {
     phase == Aborting,
     helper == Exited,
     val asks = abort_reason == EncodeError and attempt == Video and prompt_ok
-    val deleted = abort_reason == EncodeError and fail_kind == FfmpegFailed
     all {
       leaveExport(if (asks) ConfirmFallback else Done, if (asks) Pending else Err),
       confirm_reason' = if (asks) Midway else confirm_reason,
-      video_partial' = if (deleted) false else video_partial,
-      on_disk' = if (deleted) 0 else on_disk,
+      video_partial' = false,
+      on_disk' = 0,
     },
   }
 
@@ -677,10 +699,10 @@ module export_fallback {
   }
 
   // ---------------------------------------------------------------------
-  // Helper thread (as in 008; `frame_sink.zig` 459-498)
+  // Helper thread (as in 008; `frame_sink.zig` 449-488)
   // ---------------------------------------------------------------------
 
-  // Write one queued frame (`writerRun`, `frame_sink.zig` 484-496). ffmpeg
+  // Write one queued frame (`writerRun`, `frame_sink.zig` 474-486). ffmpeg
   // has made the video file by then.
   action writeFrame = all {
     helper == Running,
@@ -706,7 +728,7 @@ module export_fallback {
   // A write or the finishing step failed: set the flag and exit. Queued
   // frames stay in the queue until the main thread frees them. An ffmpeg
   // that failed had started, so its file may be there (`writerRun`,
-  // `frame_sink.zig` 475-479, 494; `finishVideo`, 333-351).
+  // `frame_sink.zig` 465-469, 484; `finishVideo`, 333-351).
   action writeFail = all {
     helper == Running,
     phase == Frames or phase == Finishing,
@@ -730,7 +752,7 @@ module export_fallback {
   }
 
   // Every frame was written and the file was finished (ffmpeg exited with 0;
-  // `frame_sink.zig` 493, 333-351).
+  // `frame_sink.zig` 483, 333-351).
   action helperFinish = all {
     helper == Running,
     phase == Finishing,
@@ -752,7 +774,8 @@ module export_fallback {
   }
 
   // The main thread asked the helper to stop (`stop`, `frame_sink.zig`
-  // 483-487). Files already written stay (`FrameSink.abort`, 353-364).
+  // 473-477). What was written under the temporary name is still there
+  // (`FrameSink.abort`, 353-364, deletes nothing); `joinAfterAbort` removes it.
   action helperStop = all {
     helper == Running,
     phase == Aborting,
@@ -893,7 +916,7 @@ module export_fallback {
 
   // The close request is taken from the OS queue: remembered during the
   // export (`.remember_close`, `studio_host.zig` 1720, 1483), handled at once
-  // otherwise (10895; in the modal: `windowCloseInConfirm`).
+  // otherwise (10898; in the modal: `windowCloseInConfirm`).
   action pumpClose = all {
     os_close,
     not(closed),
@@ -913,7 +936,7 @@ module export_fallback {
   }
 
   // Event loop after the export: a remembered close is handled as usual
-  // (`studio_host.zig` 11148; in the modal: `windowCloseInConfirm`).
+  // (`studio_host.zig` 11151; in the modal: `windowCloseInConfirm`).
   action handlePendingClose = all {
     not(exporting(phase)),
     phase != ConfirmFallback,
@@ -1039,7 +1062,7 @@ module export_fallback {
   // 11.
   val noPartialVideoInv: bool = and {
     not(phase == ConfirmFallback or phase == Quit) or not(video_partial),
-    not((phase == Settings or phase == Idle) and video_partial) or abort_reason == RenderError,
+    not((phase == Settings or phase == Idle) and video_partial),
   }
 
   // 12.
@@ -1050,6 +1073,13 @@ module export_fallback {
 
   // 14.
   val dismissToSettingsInv: bool = last_dismiss == NotDismissed or phase == Settings
+
+  // 15. Not "nothing on disk in `Settings`": after a PNG sequence succeeded,
+  // `openSettings` goes back to the settings with its files in place.
+  val noPartialOutputInv: bool = and {
+    not(phase == Done and result == Err) or on_disk == 0,
+    on_disk == 0 or exporting(phase) or abort_reason == NoAbort,
+  }
 
   val allInvariants: bool = and {
     noStaleInputInv,
@@ -1066,20 +1096,8 @@ module export_fallback {
     noReloadWhileBusyInv,
     quitWritesNothingInv,
     dismissToSettingsInv,
+    noPartialOutputInv,
   }
-
-  // ---------------------------------------------------------------------
-  // Broken by the code today: not part of `allInvariants`. `quint run
-  // --invariant=<name>` shows the flow. Move it into `allInvariants` once
-  // the code is changed (025 data-model.md 1.4, the note).
-  // ---------------------------------------------------------------------
-
-  // 025 data-model.md 2.3 as written: no partial video in `ConfirmFallback`,
-  // `Settings` or `Idle`. A video whose frame fails to render is stopped
-  // without deleting its file (`frame_sink.zig` 353-364, 577-581), and the
-  // failure modal then goes back to the settings.
-  val knownViolationNoPartialVideo: bool =
-    not((phase == ConfirmFallback or phase == Settings or phase == Idle) and video_partial)
 
   // ---------------------------------------------------------------------
   // Reachability witnesses: each of these must be VIOLATED by `quint run`

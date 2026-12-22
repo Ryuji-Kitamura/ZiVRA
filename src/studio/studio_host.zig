@@ -4639,9 +4639,12 @@ fn testSvgSize(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![2]u32 {
 const test_ffmpeg_keep_args = "echo \"$*\" > \"$out.args\"\ncat > /dev/null\nprintf x > \"$out\"";
 
 /// Arguments the fake ffmpeg got for the video at `video_path` (owned).
+/// ffmpeg writes under the temporary name (026), so `.args` follows that name.
 fn testReadFfmpegArgsAlloc(io: std.Io, gpa: std.mem.Allocator, video_path: []const u8) ![]u8 {
+    const temp = try @import("media").staged_output.tempPathAlloc(gpa, video_path);
+    defer gpa.free(temp);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buf, "{s}.args", .{video_path});
+    const path = try std.fmt.bufPrint(&buf, "{s}.args", .{temp});
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024));
 }
 
