@@ -30,16 +30,18 @@
 
 - `zvr_configure_comparison` の `time_sync`: `Invalid time_sync '<値>' (expected step_index|time_value|step|time)`
 - ファイルを読めないとき（`zvr_add_layer`・`zvr_configure_layer`・`zvr_configure_comparison`・`zvr_set_time_variable`）: `<ツール> failed: failed to load layer <id> (<名前>): <理由>`。呼ぶ前の状態のまま残る。
+- `zvr_render_snapshot` と `zvr_configure_comparison` は、開始前のレイヤーの先頭のステップと、隠していても選んでいるレイヤーの今のステップも読む。読めないときは、ほかのレイヤーと同じエラー（`zvr_render_snapshot` は今と同じ JSON-RPC のエラー `-32603`、`failed to load layer <id> (<名前>): <理由>`）。前は、読まずに前の値を使っていた。
 
 ## 2. CLI
 
 ### 2.1 `zvr view --headless` に `--layer` を付けたとき
 
 - `--time-var <名前>`: すべてのレイヤーに当てる。1 つ以上のレイヤーが持てば成功（終了コード 0）。どれも持たなければ `error: unknown time variable '<名前>'` で終了コード 2。
+- 開けない `--layer` があると、`--time-var` の誤りより先に `error: failed to open layer` で終了コード 1（`zvr export` と同じ順。前は `--time-var` の誤りが先）。
 - `--time-sync time`: いちばん早い時刻で描く。まだ始まっていないレイヤーは描かず、カメラの範囲にも入れない。
 - `--time-sync step`、または付けないとき: 画像も出力も今と同じ。
 - 標準出力の `time_variable:` は、選んだ軸の名前。`--pos` が無いときの `slice_pos:` は、描かれる最初のレイヤーの真ん中。
-- 効かないフラグの警告は、`--time-sync` だけなら出さない。
+- 効かないフラグの警告は、`--time-sync` だけなら出さない。`--layer` が無いとき（`--time-sync` は効かない）も出さない。
 
 ### 2.2 `zvr export --auto-space-x`
 

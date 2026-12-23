@@ -24,6 +24,7 @@ const png_writer = @import("export").png_writer;
 const jpeg_writer = @import("export").jpeg_writer;
 const svg_writer = @import("export").svg_writer;
 const video_exporter = @import("media").video_exporter;
+const svg_frames = @import("media").svg_frames;
 const staged_output = @import("media").staged_output;
 const ffmpeg_locator = @import("export").ffmpeg_locator;
 const studio_overlay = @import("ui").studio_overlay;
@@ -62,6 +63,8 @@ const SnapshotHudFields = struct {
     step_time: f64,
     /// `step_time` is a widened f32 (`TimestepEntry.time_float32`, 013 FR-025).
     step_time_float32: bool = false,
+    /// The layer has no time of the chosen axis to show (`LayerStats.step_time_missing`).
+    step_time_missing: bool = false,
 };
 
 /// Stateful MCP JSON-RPC 2.0 server with lazy headless Vulkan initialization.
@@ -105,6 +108,12 @@ pub const McpServer = struct {
     /// reported by `writeCallFailure` (tool error) or `writeRenderFailure`
     /// (JSON-RPC error) as `failed to load layer <id> (<name>): <error>`.
     layer_load_failure: ?LayerLoadFailure = null,
+    /// The time variable as the client named it, given to layers added or shown
+    /// later as well (`028` FR-001). Owned; `null` keeps every layer's axis 0.
+    time_spec: ?[]u8 = null,
+    /// With time sync, the time of the step last moved to: what the nearest step
+    /// is looked up by when the layers change (`028` FR-002).
+    kept_time: ?f64 = null,
     /// Where video exports look for ffmpeg, fixed when `zvr mcp` starts
     /// (`--ffmpeg` / `ZVR_FFMPEG` / bundled / PATH, `EXP-014`). No tool argument
     /// changes it, so a client cannot start an arbitrary program.
@@ -150,6 +159,10 @@ pub const McpServer = struct {
             self.gpa.free(spec);
             self.active_scalar_spec = null;
         }
+        if (self.time_spec) |spec| {
+            self.gpa.free(spec);
+            self.time_spec = null;
+        }
     }
 
     /// Base (layer 0) sequence, or `null` before `zvr_load_dataset`.
@@ -162,6 +175,131 @@ pub const McpServer = struct {
     fn timelineTotal(self: *const McpServer) u32 {
         if (self.layers.layerCount() == 0) return 0;
         return self.layers.globalTotalSteps();
+    }
+
+    const TimelineState = struct { time_sync: layer_manager.TimeSyncMode, global_step: u32, kept_time: ?f64 };
+
+    fn timelineState(self: *const McpServer) TimelineState {
+        return .{ .time_sync = self.layers.comparison.time_sync, .global_step = self.layers.global_step, .kept_time = self.kept_time };
+    }
+
+    /// Puts `saved` back after a change that failed; `time_spec` and the layers
+    /// are as they were then.
+    fn restoreTimeline(self: *McpServer, saved: TimelineState) void {
+        self.layers.comparison.time_sync = saved.time_sync;
+        self.kept_time = saved.kept_time;
+        self.applyTimeSpec();
+        // Without memory the times are counted without the list.
+        self.layers.rebuildTimeTimeline(self.gpa) catch {};
+        self.layers.setGlobalStep(saved.global_step);
+    }
+
+    /// Scans the layers not scanned yet that have no axis `spec` so far.
+    fn scanForTimeSpec(self: *McpServer, spec: []const u8) !void {
+        for (self.layers.layers.items) |*layer| {
+            if (layer.seq.whole_scanned or layer.seq.findTimeAxis(spec) != null) continue;
+            try layer.seq.scanTimeSources(self.io);
+        }
+    }
+
+    /// Gives every layer the axis `time_spec` names; the step order while no
+    /// visible layer has it (`DATA-004`, as the GUI's `applyTimeAxisLocked`).
+    fn applyTimeSpec(self: *McpServer) void {
+        const spec = self.time_spec orelse {
+            for (self.layers.layers.items) |*layer| {
+                if (layer.seq.activeTimeAxis() != 0) layer.seq.selectTimeAxis(0) catch {};
+                layer.time_axis_missing = false;
+            }
+            return;
+        };
+        const shown = for (self.layers.layers.items) |*layer| {
+            if (layer.visible and layer.seq.findTimeAxis(spec) != null) break true;
+        } else false;
+        self.layers.applyTimeAxisByName(if (shown) spec else dataset_sequence.sequence_index_name);
+    }
+
+    /// The time timeline holds times, not only the step order of its layers.
+    fn timelineHasTimes(self: *const McpServer) bool {
+        if (self.layers.comparison.time_sync != .time_value) return false;
+        for (self.layers.layers.items) |*layer| {
+            if (!layer.visible or layer.time_axis_missing) continue;
+            if (layer.seq.timeAxis().kind != .sequence_index) return true;
+        }
+        return false;
+    }
+
+    /// The client moved to `global_step`: its time is the one to keep.
+    fn noteMoved(self: *McpServer) void {
+        self.kept_time = if (self.timelineHasTimes()) self.layers.timelineTimeAt(self.layers.global_step) else null;
+    }
+
+    /// Counts the timeline again after the layers or the axis changed, and goes to
+    /// the step nearest to the kept time, or to `step` without one.
+    fn settleTimeline(self: *McpServer, step: u32) !void {
+        self.applyTimeSpec();
+        try self.layers.rebuildTimeTimeline(self.gpa);
+        const nearest: ?u32 = if (self.kept_time) |t| (if (self.timelineHasTimes()) self.layers.nearestTimelineStep(t) else null) else null;
+        self.layers.setGlobalStep(nearest orelse step);
+        // Times shown for the first time: the one gone to is kept from here on.
+        if (self.kept_time == null) self.noteMoved();
+    }
+
+    const BaseStep = struct { mesh: soa.SoaMesh, step: u32 };
+
+    /// Reads the step layer 0 shows at `global_step`; `null` when `current_mesh`
+    /// already is that step. Changes nothing until `takeBaseStep`.
+    fn loadBaseStep(self: *McpServer, new_base: bool) !?BaseStep {
+        if (self.layers.layerCount() == 0) return null;
+        const layer = &self.layers.layers.items[0];
+        const local = self.layers.localStep(0, self.layers.global_step);
+        if (!new_base and self.current_mesh != null and local == self.current_step) return null;
+        const mesh = layer.seq.loadStepMesh(self.io, self.gpa, local) catch |err| {
+            self.layer_load_failure = LayerLoadFailure.init(layer.id, layer.name, err);
+            return err;
+        };
+        return .{ .mesh = mesh, .step = local };
+    }
+
+    fn takeBaseStep(self: *McpServer, base: ?BaseStep) !void {
+        const next = base orelse return;
+        self.current_step = next.step;
+        try self.replaceCurrentMesh(next.mesh);
+    }
+
+    /// Name of the time axis in use: that of the first visible layer that has it.
+    fn timeVariableName(self: *McpServer) []const u8 {
+        if (self.time_spec != null) {
+            for (self.layers.layers.items) |*layer| {
+                if (layer.visible and !layer.time_axis_missing) return layer.seq.timeAxis().name;
+            }
+        }
+        return if (self.baseSeq()) |s| s.timeAxis().name else dataset_sequence.sequence_index_name;
+    }
+
+    /// `spec` gives every layer the axis it has now.
+    fn sameTimeAxes(self: *const McpServer, spec: []const u8) bool {
+        for (self.layers.layers.items) |*layer| {
+            const old: ?u32 = if (self.time_spec) |cur| layer.seq.findTimeAxis(cur) else 0;
+            if (old != layer.seq.findTimeAxis(spec)) return false;
+        }
+        return true;
+    }
+
+    /// Shows or hides layer `index`, keeping the time. Nothing changes when a step
+    /// cannot be read.
+    fn setLayerVisible(self: *McpServer, index: usize, visible: bool) !void {
+        if (self.layers.layers.items[index].visible == visible) return;
+        const saved = self.timelineState();
+        const base = blk: {
+            errdefer {
+                self.layers.setVisible(index, !visible) catch {};
+                self.restoreTimeline(saved);
+            }
+            try self.layers.setVisible(index, visible);
+            try self.settleTimeline(saved.global_step);
+            break :blk try self.loadBaseStep(false);
+        };
+        try self.takeBaseStep(base);
     }
 
     /// Processes a single newline-delimited JSON-RPC 2.0 message and writes any response to `out_w`.
@@ -306,7 +444,7 @@ pub const McpServer = struct {
             };
         } else if (std.mem.eql(u8, tool_name, "zvr_set_time_variable")) {
             self.callSetTimeVariable(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "zvr_set_time_variable failed: {s}", .{@errorName(err)});
+                try self.writeCallFailure(out_w, id_val, "zvr_set_time_variable", err);
             };
         } else if (std.mem.eql(u8, tool_name, "zvr_render_snapshot")) {
             self.callRenderSnapshot(req_alloc, args_obj, out_w, id_val) catch |err| {
@@ -318,11 +456,11 @@ pub const McpServer = struct {
             };
         } else if (std.mem.eql(u8, tool_name, "zvr_add_layer")) {
             self.callAddLayer(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "zvr_add_layer failed: {s}", .{@errorName(err)});
+                try self.writeCallFailure(out_w, id_val, "zvr_add_layer", err);
             };
         } else if (std.mem.eql(u8, tool_name, "zvr_configure_layer")) {
             self.callConfigureLayer(req_alloc, args_obj, out_w, id_val) catch |err| {
-                try writeToolError(out_w, id_val, "zvr_configure_layer failed: {s}", .{@errorName(err)});
+                try self.writeCallFailure(out_w, id_val, "zvr_configure_layer", err);
             };
         } else if (std.mem.eql(u8, tool_name, "zvr_configure_comparison")) {
             self.callConfigureComparison(req_alloc, args_obj, out_w, id_val) catch |err| {
@@ -365,24 +503,31 @@ pub const McpServer = struct {
             };
             try new_seq.selectTimeAxis(axis_id);
         }
+        // The comparison settings (`zvr_configure_comparison`) carry over to the new dataset.
+        new_layers.comparison = self.layers.comparison;
+        try new_layers.rebuildTimeTimeline(self.gpa);
+        const first_step = new_layers.localStep(0, 0);
 
-        var new_mesh = try new_seq.loadStepMesh(self.io, self.gpa, 0);
+        var new_mesh = try new_seq.loadStepMesh(self.io, self.gpa, first_step);
         defer if (!committed) new_mesh.deinit(self.gpa);
+        const new_spec: ?[]u8 = if (time_var) |tv| try self.gpa.dupe(u8, tv) else null;
+        defer if (!committed) if (new_spec) |spec| self.gpa.free(spec);
 
         const new_path = try self.gpa.dupe(u8, path_list[0]);
         defer if (!committed) self.gpa.free(new_path);
 
         if (self.current_mesh) |*old_m| old_m.deinit(self.gpa);
         self.current_mesh = null;
-        // The comparison settings (`zvr_configure_comparison`) carry over to the new dataset.
-        new_layers.comparison = self.layers.comparison;
         self.layers.deinit(self.gpa);
         if (self.dataset_path) |old_p| self.gpa.free(old_p);
 
         // GPU slots of removed layers are trimmed by `syncLayerSlots` before the next draw.
         self.layers = new_layers;
         self.dataset_path = new_path;
-        self.current_step = 0;
+        self.current_step = first_step;
+        if (self.time_spec) |spec| self.gpa.free(spec);
+        self.time_spec = new_spec;
+        self.noteMoved();
         committed = true;
         // A new dataset starts with the parser's default coloring.
         if (self.active_scalar_spec) |spec| self.gpa.free(spec);
@@ -706,10 +851,12 @@ pub const McpServer = struct {
         const local = self.layers.localStep(0, step);
         const next_mesh = try seq.loadStepMesh(self.io, self.gpa, local);
         self.layers.setGlobalStep(step);
+        self.noteMoved();
         self.current_step = local;
         try self.replaceCurrentMesh(next_mesh);
 
         const meta = try seq.stepMeta(local);
+        const shared_time = self.layers.timelineTimeAt(step);
 
         var payload: std.Io.Writer.Allocating = .init(req_alloc);
         var jw: std.json.Stringify = .{ .writer = &payload.writer };
@@ -719,7 +866,7 @@ pub const McpServer = struct {
         try jw.objectField("total_steps");
         try jw.write(total);
         try jw.objectField("time_value");
-        try writeJsonTime(&jw, meta.time_value, meta.time_float32);
+        try writeJsonTime(&jw, shared_time orelse meta.time_value, shared_time == null and meta.time_float32);
         try jw.objectField("label");
         try jw.write(meta.label);
         try jw.objectField("points");
@@ -736,7 +883,7 @@ pub const McpServer = struct {
         try jw.objectField("active_scalar");
         try self.writeActiveScalarId(&jw);
         try jw.objectField("time_variable");
-        try jw.write(seq.timeAxis().name);
+        try jw.write(self.timeVariableName());
         try jw.endObject();
 
         try writeToolTextResult(out_w, id_val, payload.written());
@@ -857,33 +1004,29 @@ pub const McpServer = struct {
         }
 
         // Apply by name across every layer (`018` FR-002): succeed if >= 1 layer matches.
-        var first_match: ?usize = null;
-        for (self.layers.layers.items, 0..) |*layer, i| {
-            if (layer.seq.findTimeAxis(spec) != null) {
-                if (first_match == null) first_match = i;
+        try self.scanForTimeSpec(spec);
+        const match_idx = for (self.layers.layers.items, 0..) |*layer, i| {
+            if (layer.seq.findTimeAxis(spec) != null) break i;
+        } else return writeToolError(out_w, id_val, "Unknown time variable '{s}'", .{spec});
+
+        const saved = self.timelineState();
+        const old_spec = self.time_spec;
+        const same = self.sameTimeAxes(spec);
+        const base = blk: {
+            const new_spec = try self.gpa.dupe(u8, spec);
+            errdefer {
+                self.time_spec = old_spec;
+                self.gpa.free(new_spec);
+                self.restoreTimeline(saved);
             }
-        }
-        if (first_match == null) {
-            for (self.layers.layers.items, 0..) |*layer, i| {
-                layer.seq.scanTimeSources(self.io) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                };
-                if (layer.seq.findTimeAxis(spec) != null) {
-                    if (first_match == null) first_match = i;
-                }
-            }
-        }
-        const match_idx = first_match orelse {
-            return writeToolError(out_w, id_val, "Unknown time variable '{s}'", .{spec});
+            self.time_spec = new_spec;
+            // Times of another axis do not compare: the step number stays.
+            if (!same) self.kept_time = null;
+            try self.settleTimeline(saved.global_step);
+            break :blk try self.loadBaseStep(false);
         };
-        if (self.layers.layerCount() == 1) {
-            const seq0 = &self.layers.layers.items[0].seq;
-            if (seq0.findTimeAxis(spec)) |aid| try seq0.selectTimeAxis(aid);
-            self.layers.layers.items[0].time_axis_missing = false;
-        } else {
-            self.layers.applyTimeAxisByName(spec);
-        }
-        try self.layers.rebuildTimeTimeline(self.gpa);
+        if (old_spec) |text| self.gpa.free(text);
+        try self.takeBaseStep(base);
 
         const match_seq = &self.layers.layers.items[match_idx].seq;
         var range_start: f64 = std.math.inf(f64);
@@ -1012,47 +1155,12 @@ pub const McpServer = struct {
         const slice_ref_bbox = try self.syncLayerSlots();
         try self.syncGpuMeshIfDirty();
 
-        // With several layers the HUD shows the layer table, the comparison HUD, and
-        // the colorbar range of `comparison.color_scale`, like the layered export.
-        const multi_layer = self.layers.layerCount() > 1;
         const split_view = self.layers.comparison.layout == .side_by_side and self.layers.visibleLayerCount() >= 2;
         // SVG draws its HUD as vector text, so the raster (used for hybrid SVG) has none.
         // Side-by-Side pane labels are drawn even without the HUD.
         if ((hud.colorbar or hud.gizmo or hud.info or split_view) and format != .svg) {
-            const colorbar_range = self.colorbarRange();
-            const card = self.snapshotHudFields();
             var row_views: [32]studio_overlay.LayerRowView = undefined;
-            const row_len = if (multi_layer) self.fillLayerRows(&row_views) else 0;
-            const ui_state = studio_overlay.UiSnapshotState{
-                .width = width,
-                .height = height,
-                .has_dataset = self.current_mesh != null,
-                // With several layers the card follows the active layer (`FR-008`).
-                .dataset_label = card.dataset_label,
-                .vertex_count = card.vertex_count,
-                .cell_count = card.cell_count,
-                .scalar_min = finiteF32(colorbar_range.min),
-                .scalar_max = finiteF32(colorbar_range.max),
-                // The shared timeline (equal to the base layer with a single layer).
-                .step_index = self.layers.global_step,
-                .total_steps = self.timelineTotal(),
-                .step_time = card.step_time,
-                .step_time_float32 = card.step_time_float32,
-                .is_playing = false,
-                .loop_enabled = false,
-                .fps = 30.0,
-                .slice_enabled = self.slice_enabled,
-                .slice_axis = self.slice_axis,
-                .slice_pos = finiteF32(self.slice_normalized_pos),
-                .cam_basis = self.cam.basisVectors(),
-                .toast_text = null,
-                // Set by `pushDisplayConfig` above (theme for the HUD).
-                .display = vk.display,
-                .wide_lines_supported = vk.supportsWideLines(),
-                .layer_count = if (multi_layer) self.layers.layerCount() else 0,
-                .layers = row_views[0..row_len],
-                .comparison = if (multi_layer) self.layers.comparison else .{},
-            };
+            const ui_state = self.snapshotUiState(width, height, vk, &row_views);
             const ui_verts = try ov.buildExportHudVertices(ui_state, hud);
             try vk.uploadUiOverlay(ov.atlasPtr(), ui_verts);
         } else {
@@ -1156,7 +1264,7 @@ pub const McpServer = struct {
         try sjw.objectField("display");
         try self.writeDisplayJson(&sjw);
         try sjw.objectField("time_variable");
-        try sjw.write(if (self.baseSeq()) |s| s.timeAxis().name else dataset_sequence.sequence_index_name);
+        try sjw.write(self.timeVariableName());
         try sjw.objectField("saved_full_path");
         try sjw.write(saved_full_path);
         try sjw.endObject();
@@ -1445,11 +1553,18 @@ pub const McpServer = struct {
         }
 
         const name: ?[]const u8 = if (name_arg) |n| (if (n.len == 0) null else n) else null;
+        const saved = self.timelineState();
         const layer_id = try self.layers.addFromPaths(self.io, self.gpa, path_list, name);
         const index = self.layers.layerCount() - 1;
         // Roll back the new layer on any failure below (error or unknown scalar).
         var keep = false;
-        defer if (!keep) self.layers.removeAt(self.gpa, index) catch {};
+        defer if (!keep) {
+            self.layers.removeAt(self.gpa, index) catch {};
+            self.restoreTimeline(saved);
+        };
+        if (visible) |v| try self.layers.setVisible(index, v);
+        if (self.time_spec) |spec| try self.scanForTimeSpec(spec);
+        try self.settleTimeline(saved.global_step);
 
         if (scalar_arg) |spec| {
             if (!isClearScalarSpec(spec)) {
@@ -1460,8 +1575,9 @@ pub const McpServer = struct {
             }
         }
         if (repr) |mode| try self.layers.setRepresentation(index, mode);
-        if (visible) |v| try self.layers.setVisible(index, v);
+        const base = try self.loadBaseStep(false);
         keep = true;
+        try self.takeBaseStep(base);
 
         const layer = &self.layers.layers.items[index];
         var payload: std.Io.Writer.Allocating = .init(req_alloc);
@@ -1563,7 +1679,7 @@ pub const McpServer = struct {
                     }
                 }
 
-                if (visible) |v| try self.layers.setVisible(index, v);
+                if (visible) |v| try self.setLayerVisible(index, v);
                 if (repr) |mode| try self.layers.setRepresentation(index, mode);
                 if (opacity) |v| try self.layers.setOpacity(index, v);
                 if (color_mode) |mode| try self.layers.setColorMode(index, mode);
@@ -1612,7 +1728,7 @@ pub const McpServer = struct {
         const time_sync: ?layer_manager.TimeSyncMode = if (getOptionalString(args, "time_sync") catch {
             return writeToolError(out_w, id_val, "Invalid 'time_sync' string", .{});
         }) |text| parseTimeSync(text) orelse {
-            return writeToolError(out_w, id_val, "Invalid time_sync '{s}' (expected step_index|time_value)", .{text});
+            return writeToolError(out_w, id_val, "Invalid time_sync '{s}' (expected step_index|time_value|step|time)", .{text});
         } else null;
         const auto_space_x = (getOptionalBool(args, "auto_space_x") catch {
             return writeToolError(out_w, id_val, "Invalid 'auto_space_x' boolean", .{});
@@ -1621,18 +1737,26 @@ pub const McpServer = struct {
             return writeToolError(out_w, id_val, "Invalid 'reset_offsets' boolean", .{});
         }) orelse false;
 
-        // The unified range and the +X spacing need every visible layer's current
-        // step stats and bounds; a load failure names the layer and changes nothing.
-        try self.refreshLayerStats();
+        // The unified range and the +X spacing need every visible layer's stats and
+        // bounds at the step of the new time sync; a load failure names the layer
+        // and changes nothing.
+        const saved = self.timelineState();
+        const base = blk: {
+            errdefer self.restoreTimeline(saved);
+            if (time_sync) |mode| if (mode != saved.time_sync) {
+                _ = try self.layers.setTimeSyncMode(self.gpa, mode);
+                self.noteMoved();
+            };
+            try self.refreshOverlayStats();
+            break :blk try self.loadBaseStep(false);
+        };
+        try self.takeBaseStep(base);
+        self.refreshBaseStats();
 
         const cmp = &self.layers.comparison;
         if (layout) |mode| cmp.layout = mode;
         if (color_scale) |mode| cmp.color_scale = mode;
         if (show_compare_hud) |v| cmp.show_compare_hud = v;
-        if (time_sync) |mode| {
-            _ = try self.layers.setTimeSyncMode(self.gpa, mode);
-            self.current_step = self.layers.localStep(0, self.layers.global_step);
-        }
         if (reset_offsets) self.layers.resetLayerOffsets();
         if (auto_space_x) self.layers.autoSpaceLayersX();
 
@@ -1698,38 +1822,43 @@ pub const McpServer = struct {
     /// (`current_mesh`, `dataset_path`) with the default coloring; removing the
     /// last layer leaves no dataset loaded.
     fn removeLayerAt(self: *McpServer, index: usize) !void {
-        try self.layers.removeAt(self.gpa, index);
-        if (self.vk) |*vk| {
-            if (index < vk.slotCount()) try vk.removeSlot(index);
-        }
-
+        const saved = self.timelineState();
+        const active = self.layers.active_layer_index;
+        var taken = try self.layers.takeAt(self.gpa, index);
+        const last = self.layers.layerCount() == 0;
+        const Next = struct { base: ?BaseStep, path: ?[]u8 };
+        const next: Next = blk: {
+            errdefer {
+                self.layers.putBack(index, taken, active);
+                self.restoreTimeline(saved);
+            }
+            try self.settleTimeline(saved.global_step);
+            const path = if (index == 0 and !last) try self.gpa.dupe(u8, self.layers.layers.items[0].source_path) else null;
+            errdefer if (path) |text| self.gpa.free(text);
+            break :blk .{ .base = try self.loadBaseStep(index == 0), .path = path };
+        };
+        taken.deinit(self.gpa);
         if (index == 0) {
             if (self.current_mesh) |*m| m.deinit(self.gpa);
             self.current_mesh = null;
             if (self.dataset_path) |p| self.gpa.free(p);
-            self.dataset_path = null;
+            self.dataset_path = next.path;
             if (self.active_scalar_spec) |spec| self.gpa.free(spec);
             self.active_scalar_spec = null;
             self.active_scalar_idx = null;
             self.active_scalar_range = null;
-            self.current_step = 0;
-            if (self.layers.layerCount() == 0) {
+            if (last) {
+                self.current_step = 0;
                 self.mesh_bbox = .empty;
                 self.scalar_range = .{ .min = 0.0, .max = 0.0 };
-                return;
             }
-            self.dataset_path = try self.gpa.dupe(u8, self.layers.layers.items[0].source_path);
-            self.current_step = self.layers.localStep(0, self.layers.global_step);
-            try self.reloadCurrentStepMesh();
-            return;
         }
-
-        // Removing a longer layer can clamp `global_step`, which moves layer 0.
-        const local = self.layers.localStep(0, self.layers.global_step);
-        if (local != self.current_step) {
-            self.current_step = local;
-            try self.reloadCurrentStepMesh();
+        const base_taken = self.takeBaseStep(next.base);
+        // The layer is gone, so its slot goes too, also when `takeBaseStep` failed.
+        if (self.vk) |*vk| {
+            if (index < vk.slotCount()) try vk.removeSlot(index);
         }
+        try base_taken;
     }
 
     /// Writes `{ global_total_steps, global_step, layers }` as the tool result.
@@ -1798,7 +1927,7 @@ pub const McpServer = struct {
             try jw.objectField("step_count");
             try jw.write(st.step_count);
             try jw.objectField("step_time");
-            try writeJsonTime(jw, st.step_time, st.step_time_float32);
+            if (st.step_time_missing) try jw.write(null) else try writeJsonTime(jw, st.step_time, st.step_time_float32);
             try jw.objectField("vertex_count");
             try jw.write(st.vertex_count);
             try jw.objectField("cell_count");
@@ -1891,6 +2020,54 @@ pub const McpServer = struct {
         try writeToolError(out_w, id_val, "{s} failed: {s}", .{ tool, @errorName(err) });
     }
 
+    /// What the HUD drawn into the image of `zvr_render_snapshot` shows. With several
+    /// layers the rows go to `row_views`.
+    fn snapshotUiState(
+        self: *McpServer,
+        width: u32,
+        height: u32,
+        vk: *const vk_context.VkContext,
+        row_views: *[32]studio_overlay.LayerRowView,
+    ) studio_overlay.UiSnapshotState {
+        // With several layers the HUD shows the layer table, the comparison HUD, and
+        // the colorbar range of `comparison.color_scale`, like the layered export.
+        const multi_layer = self.layers.layerCount() > 1;
+        const colorbar_range = self.colorbarRange();
+        const card = self.snapshotHudFields();
+        const row_len = if (multi_layer) self.fillLayerRows(row_views) else 0;
+        return .{
+            .width = width,
+            .height = height,
+            .has_dataset = self.current_mesh != null,
+            // With several layers the card follows the active layer (`FR-008`).
+            .dataset_label = card.dataset_label,
+            .vertex_count = card.vertex_count,
+            .cell_count = card.cell_count,
+            .scalar_min = finiteF32(colorbar_range.min),
+            .scalar_max = finiteF32(colorbar_range.max),
+            // The shared timeline (equal to the base layer with a single layer).
+            .step_index = self.layers.global_step,
+            .total_steps = self.timelineTotal(),
+            .step_time = card.step_time,
+            .step_time_float32 = card.step_time_float32,
+            .step_time_missing = card.step_time_missing,
+            .is_playing = false,
+            .loop_enabled = false,
+            .fps = 30.0,
+            .slice_enabled = self.slice_enabled,
+            .slice_axis = self.slice_axis,
+            .slice_pos = finiteF32(self.slice_normalized_pos),
+            .cam_basis = self.cam.basisVectors(),
+            .toast_text = null,
+            // Set by `pushDisplayConfig` (theme for the HUD).
+            .display = vk.display,
+            .wide_lines_supported = vk.supportsWideLines(),
+            .layer_count = if (multi_layer) self.layers.layerCount() else 0,
+            .layers = row_views[0..row_len],
+            .comparison = if (multi_layer) self.layers.comparison else .{},
+        };
+    }
+
     /// Right-HUD card fields of `zvr_render_snapshot`. With two or more layers they
     /// are the active layer's own (`FR-008`), never a sum over the layers; with one
     /// layer they come from the base dataset's current step.
@@ -1901,8 +2078,9 @@ pub const McpServer = struct {
                 .dataset_label = l.name,
                 .vertex_count = l.stats.vertex_count,
                 .cell_count = l.stats.cell_count,
-                .step_time = finiteF64(l.stats.step_time),
+                .step_time = l.stats.step_time,
                 .step_time_float32 = l.stats.step_time_float32,
+                .step_time_missing = l.stats.step_time_missing,
             };
         }
         const meta = if (self.baseSeq()) |s| s.stepMeta(self.current_step) catch null else null;
@@ -1910,41 +2088,50 @@ pub const McpServer = struct {
             .dataset_label = if (meta) |m| m.label else "",
             .vertex_count = if (self.current_mesh) |*m| m.vertexCount() else 0,
             .cell_count = if (self.current_mesh) |*m| m.cellCount() else 0,
-            .step_time = if (meta) |m| finiteF64(m.time_value) else 0.0,
+            .step_time = if (meta) |m| m.time_value else 0.0,
             .step_time_float32 = if (meta) |m| m.time_float32 else false,
         };
     }
 
-    /// Loads the current local step of every visible layer `i >= 1` into its step
-    /// cache (`LayerStepCache`, `FR-004`) and copies its `raw_bbox` / `stats` to the
+    /// Loads the current local step of every layer `i >= 1` that is visible or active
+    /// into its step cache (`LayerStepCache`, `FR-004`) and copies its `raw_bbox` / `stats` to the
     /// layer; layer 0 takes them from `current_mesh`. `planSlotSync` reads them for the
     /// unified scalar range and the slice reference box. A layer that fails to load is
     /// recorded in `layer_load_failure` before the error is returned (`FR-015`).
     fn refreshLayerStats(self: *McpServer) !void {
+        try self.refreshOverlayStats();
+        self.refreshBaseStats();
+    }
+
+    fn refreshOverlayStats(self: *McpServer) !void {
         for (self.layers.layers.items, 0..) |*layer, i| {
-            if (i == 0) {
-                const mesh = &(self.current_mesh orelse continue);
-                const meta: ?dataset_sequence.TimestepEntry = layer.seq.stepMeta(self.current_step) catch null;
-                const step_time: f64 = if (meta) |m| m.time_value else 0.0;
-                layer.raw_bbox = self.mesh_bbox;
-                layer.stats = layer_manager.computeMeshStats(mesh, self.current_step, layer.seq.stepCount(), step_time);
-                layer.stats.step_time_float32 = if (meta) |m| m.time_float32 else false;
-                continue;
-            }
-            if (!layer.visible) continue;
-            const local = self.layers.resolveLocalStep(i, self.layers.global_step) orelse {
-                layer.pre_start_hidden = true;
-                layer.stats.step_time_missing = true;
-                continue;
-            };
-            layer.pre_start_hidden = false;
-            _ = layer.step_cache.ensureStepLoaded(self.io, self.gpa, &layer.seq, local, layer.active_scalar_idx) catch |err| {
+            // The card shows the active layer also while it is hidden.
+            if (i == 0 or (!layer.visible and i != self.layers.active_layer_index)) continue;
+            const resolved = self.layers.resolveLocalStep(i, self.layers.global_step);
+            _ = layer.step_cache.ensureStepLoaded(self.io, self.gpa, &layer.seq, resolved orelse 0, layer.active_scalar_idx) catch |err| {
                 self.layer_load_failure = LayerLoadFailure.init(layer.id, layer.name, err);
                 return err;
             };
             layer.raw_bbox = layer.step_cache.raw_bbox;
             layer.stats = layer.step_cache.stats;
+            markPreStart(layer, resolved == null);
         }
+    }
+
+    fn refreshBaseStats(self: *McpServer) void {
+        if (self.layers.layerCount() == 0) return;
+        const layer = &self.layers.layers.items[0];
+        const mesh = &(self.current_mesh orelse return);
+        const meta: ?dataset_sequence.TimestepEntry = layer.seq.stepMeta(self.current_step) catch null;
+        layer.raw_bbox = self.mesh_bbox;
+        layer.stats = layer_manager.computeMeshStats(mesh, self.current_step, layer.seq.stepCount(), if (meta) |m| m.time_value else 0.0);
+        layer.stats.step_time_float32 = if (meta) |m| m.time_float32 else false;
+        markPreStart(layer, self.layers.resolveLocalStep(0, self.layers.global_step) == null);
+    }
+
+    fn markPreStart(layer: *layer_manager.Layer, pre_start: bool) void {
+        layer.pre_start_hidden = layer.visible and pre_start;
+        layer.stats.step_time_missing = pre_start or layer.time_axis_missing;
     }
 
     /// Mirrors the layers onto the GPU slots before a draw by applying
@@ -2190,25 +2377,25 @@ pub const McpServer = struct {
         }
 
         const text_color = svgHudTextColor(d.bg_color_rgb);
-        var hud: std.ArrayList(svg_writer.HudText) = .empty;
-        if (hud_opts.info) {
-            const meta = if (self.baseSeq()) |s| s.stepMeta(self.current_step) catch null else null;
-            const total = self.timelineTotal();
-            try hud.append(arena, .{ .x = 16.0, .y = 28.0, .text = if (meta) |m| m.label else "", .size = 16.0, .color = text_color, .bold = true });
-            const status = try std.fmt.allocPrint(arena, "step {d}/{d}  t = {d:.4}", .{
-                self.layers.global_step + 1,
-                total,
-                if (meta) |m| finiteF64(m.time_value) else 0.0,
-            });
-            try hud.append(arena, .{ .x = 16.0, .y = 50.0, .text = status, .size = 13.0, .color = text_color });
-        }
+        const card = self.snapshotHudFields();
+        const hud = try svg_frames.svgInfoHudAlloc(
+            arena,
+            .{ .show_hud = true, .hud = hud_opts },
+            d.bg_color_rgb,
+            card.dataset_label,
+            self.layers.global_step,
+            self.timelineTotal(),
+            card.step_time,
+            card.step_time_float32,
+            card.step_time_missing,
+        );
 
         const w: f32 = @floatFromInt(width);
         const h: f32 = @floatFromInt(height);
         const res = try svg_writer.encodeSvgAlloc(self.gpa, .{
             .primitives = if (used == .vector) primitives else &.{},
             .raster_rgba = if (used == .hybrid) rgba else null,
-            .hud = hud.items,
+            .hud = hud,
         }, .{
             .width = width,
             .height = height,
@@ -3919,7 +4106,9 @@ test "013 FR-025 (MCP): with a NaN VTU time the JSON of zvr_render_snapshot stay
     // Non-finite values are JSON strings (`018` FR-003), never bare `:nan`.
     try std.testing.expect(std.mem.indexOf(u8, text, ":nan") == null);
     // 018 FR-003 updated `LayerStats.step_time` from 0 to `"nan"`; before 018: 0x633cdb607b60ffb4.
-    try std.testing.expectEqual(@as(u64, 0xd5c5c95f99529dac), std.hash.Wyhash.hash(0, text));
+    // 028 FR-001 gave the added layer the time axis too, so its `step_time` went from
+    // 0 to `"nan"`; before 028: 0xd5c5c95f99529dac.
+    try std.testing.expectEqual(@as(u64, 0xbd09c6830a0723d1), std.hash.Wyhash.hash(0, text));
 }
 
 /// Loads `vtk_path` into a new server, runs `tool` with `args` (skipped when
@@ -6353,4 +6542,832 @@ test "027 US4-1 (MCP): with time sync, total_steps and zvr_set_timestep follow a
         try std.testing.expectEqual(@as(i64, 3), step.get("total_steps").?.integer);
         try std.testing.expectEqual(@as(f64, 0.4), step.get("time_value").?.float);
     }
+}
+
+/// One folder of VTU steps for the 028 tests. The smallest scalar is `min` plus
+/// the step, so it tells which step a response was made from.
+const Test028Series = struct {
+    name: []const u8,
+    /// As written in the file; `null` writes no time.
+    times: []const ?[]const u8,
+    min: u32,
+    /// Edge of the tetrahedron per step.
+    sizes: []const f32 = &.{},
+};
+
+const test028_a: Test028Series = .{ .name = "a", .times = &.{ "0", "1", "2", "3" }, .min = 10 };
+const test028_b: Test028Series = .{ .name = "b", .times = &.{ "0.5", "1.5", "2.5" }, .min = 20 };
+const test028_late: Test028Series = .{ .name = "late", .times = &.{ "1", "2" }, .min = 30 };
+const test028_early: Test028Series = .{ .name = "early", .times = &.{ "0", "1", "2" }, .min = 40 };
+const test028_plain: Test028Series = .{ .name = "plain", .times = &.{ null, null, null, null }, .min = 50 };
+
+/// A server and the data it opens. Every check goes through the tools.
+const Test028 = struct {
+    tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    font: MappedFile,
+    server: McpServer,
+    calls: u32,
+
+    fn init(self: *Test028, series: []const Test028Series) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.arena_state = .init(std.testing.allocator);
+        errdefer self.arena_state.deinit();
+        for (series) |s| try self.write(s);
+        self.font = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+        self.server = McpServer.init(std.testing.io, std.testing.allocator, self.font.data, true);
+        self.calls = 0;
+    }
+
+    fn deinit(self: *Test028) void {
+        self.server.deinit();
+        self.font.close();
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn writeStep(self: *Test028, sub_path: []const u8, min: usize, size: f32, time: ?[]const u8) !void {
+        const arena = self.arena_state.allocator();
+        const field = if (time) |t| try std.fmt.allocPrint(arena,
+            \\<FieldData><DataArray type="Float64" Name="TimeValue" NumberOfTuples="1" format="ascii">{s}</DataArray></FieldData>
+        , .{t}) else "";
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = try std.fmt.allocPrint(arena,
+            \\<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>{s}<Piece NumberOfPoints="4" NumberOfCells="1">
+            \\<PointData Scalars="p"><DataArray type="Float32" Name="p" format="ascii">{d} {d} {d} {d}.5</DataArray></PointData>
+            \\<Points><DataArray type="Float32" NumberOfComponents="3" format="ascii">0 0 0 {d} 0 0 0 {d} 0 0 0 {d}</DataArray></Points>
+            \\<Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 2 3</DataArray><DataArray type="Int32" Name="offsets" format="ascii">4</DataArray><DataArray type="UInt8" Name="types" format="ascii">10</DataArray></Cells>
+            \\</Piece></UnstructuredGrid></VTKFile>
+        , .{ field, min, min, min, min, size, size, size }) });
+    }
+
+    fn write(self: *Test028, s: Test028Series) !void {
+        const arena = self.arena_state.allocator();
+        try self.tmp.dir.createDirPath(std.testing.io, s.name);
+        for (s.times, 0..) |time, k| {
+            const size = if (s.sizes.len > 0) s.sizes[k] else 1.0;
+            try self.writeStep(try std.fmt.allocPrint(arena, "{s}/s_{d}.vtu", .{ s.name, k }), s.min + k, size, time);
+        }
+    }
+
+    /// `<name>`, a PVD of `count` steps from `start` on, 1 apart. All show one file.
+    fn writePvd(self: *Test028, name: []const u8, count: usize, start: f64) !void {
+        const arena = self.arena_state.allocator();
+        try self.writeStep("pvd_step.vtu", 70, 1.0, null);
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try aw.writer.writeAll("<VTKFile type=\"Collection\" version=\"0.1\"><Collection>\n");
+        for (0..count) |k| try aw.writer.print("<DataSet timestep=\"{d}\" file=\"pvd_step.vtu\"/>\n", .{start + @as(f64, @floatFromInt(k))});
+        try aw.writer.writeAll("</Collection></VTKFile>\n");
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = aw.written() });
+    }
+
+    fn raw(self: *Test028, tool: []const u8, args: anytype) !std.json.ObjectMap {
+        const arena = self.arena_state.allocator();
+        const text = if (@TypeOf(args) == @TypeOf(.{})) "{}" else try std.json.Stringify.valueAlloc(arena, args, .{});
+        self.calls += 1;
+        return callToolResult(&self.server, arena, self.calls, tool, text);
+    }
+
+    /// Runs a tool that has to succeed and returns its JSON.
+    fn call(self: *Test028, tool: []const u8, args: anytype) !std.json.ObjectMap {
+        const result = try self.raw(tool, args);
+        if (isToolError(result)) {
+            std.debug.print("{s}: {s}\n", .{ tool, try sc011_3Text(result) });
+            return error.TestUnexpectedResult;
+        }
+        return toolTextJson(self.arena_state.allocator(), result);
+    }
+
+    fn expectError(self: *Test028, message: []const u8, tool: []const u8, args: anytype) !void {
+        const result = try self.raw(tool, args);
+        try std.testing.expectEqualStrings(message, try sc011_3Text(result));
+        try std.testing.expect(isToolError(result));
+    }
+
+    fn path(self: *Test028, name: []const u8) ![]const u8 {
+        const buf = try self.arena_state.allocator().alloc(u8, std.Io.Dir.max_path_bytes);
+        return tmpSubPath(std.testing.io, self.tmp, name, buf);
+    }
+
+    fn load(self: *Test028, name: []const u8) !void {
+        _ = try self.call("zvr_load_dataset", .{ .path = try self.path(name) });
+    }
+
+    fn add(self: *Test028, name: []const u8) !void {
+        _ = try self.call("zvr_add_layer", .{ .path = try self.path(name) });
+    }
+
+    fn choose(self: *Test028, time_variable: []const u8) !void {
+        _ = try self.call("zvr_set_time_variable", .{ .time_variable = time_variable });
+    }
+
+    fn sync(self: *Test028, time_sync: []const u8) !void {
+        _ = try self.call("zvr_configure_comparison", .{ .time_sync = time_sync });
+    }
+
+    fn step(self: *Test028, global_step: u32) !void {
+        _ = try self.call("zvr_set_timestep", .{ .step = global_step });
+    }
+
+    fn show(self: *Test028, layer_id: u32, visible: bool) !void {
+        _ = try self.call("zvr_configure_layer", .{ .layer_id = layer_id, .visible = visible });
+    }
+
+    fn remove(self: *Test028, layer_id: u32) !void {
+        _ = try self.call("zvr_configure_layer", .{ .layer_id = layer_id, .action = "remove" });
+    }
+
+    /// Loads the first of `names`, adds the others, chooses `TimeValue`, and syncs
+    /// by time at `global_step`.
+    fn openTimed(self: *Test028, names: []const []const u8, global_step: u32) !void {
+        try self.load(names[0]);
+        for (names[1..]) |name| try self.add(name);
+        try self.choose("TimeValue");
+        try self.sync("time_value");
+        try self.step(global_step);
+    }
+
+    /// What the tools report, on one line: `<global_step>/<total>`, then per layer
+    /// `<name>[<local_step>]@<step_time>=<min>` or `<name> hidden`. Layer 0 keeps its
+    /// mesh while hidden: `<name>[<step>]=<min> hidden`.
+    fn state(self: *Test028) ![]const u8 {
+        const arena = self.arena_state.allocator();
+        const info = try self.call("zvr_configure_layer", .{});
+        const snap = try self.call("zvr_render_snapshot", .{ .width = 64, .height = 64 });
+        const base = try self.call("zvr_inspect_dataset", .{});
+        const base_step = base.get("current_step").?.integer;
+        const base_min = jsonNumber(base.get("steps").?.array.items[0].object.get("scalar_range").?.object.get("min").?);
+        try std.testing.expectEqual(info.get("global_step").?.integer, snap.get("current_step").?.integer);
+        try std.testing.expectEqual(info.get("global_total_steps").?.integer, snap.get("total_steps").?.integer);
+
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        const w = &aw.writer;
+        try w.print("{d}/{d}", .{ info.get("global_step").?.integer, info.get("global_total_steps").?.integer });
+        const stats = snap.get("layer_stats").?.array.items;
+        var shown: usize = 0;
+        for (info.get("layers").?.array.items, 0..) |item, i| {
+            const name = item.object.get("name").?.string;
+            if (!item.object.get("visible").?.bool) {
+                if (i == 0) try w.print(" {s}[{d}]={d} hidden", .{ name, base_step, base_min }) else try w.print(" {s} hidden", .{name});
+                continue;
+            }
+            const st = stats[shown].object;
+            shown += 1;
+            const local = st.get("local_step").?.integer;
+            const min = jsonNumber(st.get("min").?);
+            try w.print(" {s}[{d}]@", .{ name, local });
+            switch (st.get("step_time").?) {
+                .null => try w.writeAll("null"),
+                .string => |text| try w.writeAll(text),
+                else => |v| try w.print("{d}", .{jsonNumber(v)}),
+            }
+            try w.print("={d}", .{min});
+            if (i == 0 and (base_step != local or base_min != min)) try w.print("(inspect [{d}]={d})", .{ base_step, base_min });
+        }
+        return aw.written();
+    }
+
+    /// The SVG `zvr_render_snapshot` returns.
+    fn svg(self: *Test028) ![]const u8 {
+        const result = try self.raw("zvr_render_snapshot", .{ .width = 96, .height = 64, .format = "svg" });
+        try std.testing.expect(!isToolError(result));
+        const b64 = result.get("content").?.array.items[0].object.get("data").?.string;
+        const bytes = try self.arena_state.allocator().alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(b64));
+        try std.base64.standard.Decoder.decode(bytes, b64);
+        return bytes;
+    }
+
+    /// The SVG names the layer `name` with the step `step_text` and the time `time`,
+    /// and the HUD of the PNG gets the same name and time.
+    fn expectHud(self: *Test028, name: []const u8, step_text: []const u8, time: []const u8) !void {
+        const arena = self.arena_state.allocator();
+        const text = try self.svg();
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(arena, ">{s}</text>", .{name})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(arena, ">step {s}  t = {s}</text>", .{ step_text, time })) != null);
+        var rows: [32]studio_overlay.LayerRowView = undefined;
+        const st = self.server.snapshotUiState(96, 64, &self.server.vk.?, &rows);
+        var buf: [40]u8 = undefined;
+        try std.testing.expectEqualStrings(name, st.dataset_label);
+        try std.testing.expectEqualStrings(time, @import("ui").ui_state.stepTimeShown(&buf, st.step_time, st.step_time_float32, st.step_time_missing));
+    }
+
+    fn activate(self: *Test028, layer_id: u32) !void {
+        _ = try self.call("zvr_configure_layer", .{ .layer_id = layer_id, .action = "set_active" });
+    }
+
+    /// The range of the colorbar, as `zvr_configure_comparison` reports it.
+    fn expectRange(self: *Test028, min: f64, max: f64) !void {
+        const range = (try self.call("zvr_configure_comparison", .{})).get("unified_scalar_range").?.object;
+        try std.testing.expectEqual(min, jsonNumber(range.get("min").?));
+        try std.testing.expectEqual(max, jsonNumber(range.get("max").?));
+    }
+
+    /// The layers as `zvr_configure_layer` lists them, with the active one.
+    fn layersText(self: *Test028) ![]const u8 {
+        return sc011_3Text(try self.raw("zvr_configure_layer", .{}));
+    }
+
+    /// `layer_stats` of a snapshot, as text.
+    fn layerStats(self: *Test028) ![]const u8 {
+        const snap = try self.call("zvr_render_snapshot", .{ .width = 64, .height = 64 });
+        return std.json.Stringify.valueAlloc(self.arena_state.allocator(), snap.get("layer_stats").?, .{});
+    }
+
+    fn expectState(self: *Test028, expected: []const u8) !void {
+        try std.testing.expectEqualStrings(expected, try self.state());
+    }
+};
+
+test "028 US1-1/US1-3 (SC-001): the chosen time axis reaches every layer, whatever the order" {
+    const When = enum { on_load, before_add, after_add };
+    for ([_][2][]const u8{ .{ "a", "b" }, .{ "b", "a" } }) |names| for ([_]When{ .after_add, .before_add, .on_load }) |when| {
+        errdefer std.debug.print("{s} first, chosen {s}\n", .{ names[0], @tagName(when) });
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_a, test028_b });
+        defer t.deinit();
+        if (when == .on_load) {
+            _ = try t.call("zvr_load_dataset", .{ .path = try t.path(names[0]), .time_variable = "TimeValue" });
+        } else try t.load(names[0]);
+        if (when == .before_add) try t.choose("TimeValue");
+        try t.add(names[1]);
+        if (when == .after_add) try t.choose("TimeValue");
+        try t.sync("time_value");
+        try t.step(3);
+        try t.expectState(if (names[0][0] == 'a') "3/7 a[1]@1=11 b[1]@1.5=21" else "3/7 b[1]@1.5=21 a[1]@1=11");
+    };
+}
+
+test "028 US1-2: a layer that became layer 0 without a scan gets the chosen axis" {
+    var t: Test028 = undefined;
+    try t.init(&.{test028_plain});
+    defer t.deinit();
+    try t.tmp.dir.createDirPath(std.testing.io, "csv");
+    for ([_][]const u8{ "10", "20", "30" }, 0..) |time, k| {
+        const arena = t.arena_state.allocator();
+        try t.tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = try std.fmt.allocPrint(arena, "csv/s_{d}.csv", .{k}),
+            .data = try std.fmt.allocPrint(arena, "x,y,z,timestep\n0,0,0,{s}\n1,0,0,{s}\n0,1,0,{s}\n", .{ time, time, time }),
+        });
+    }
+    try t.writePvd("p.pvd", 5, 0.0);
+    try t.load("plain");
+    try t.add("csv");
+    try t.add("p.pvd");
+    try t.remove(0);
+    try t.choose("timestep");
+    try t.sync("time_value");
+    try t.step(5);
+    try t.expectState("5/8 csv[0]@10=10 p.pvd[4]@4=70");
+}
+
+test "028 US1-3: a layer added later gets the axis chosen by name or by number, or none" {
+    for ([_][]const u8{ "TimeValue", "1" }) |spec| {
+        errdefer std.debug.print("chosen by {s}\n", .{spec});
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_a, test028_b, test028_plain });
+        defer t.deinit();
+        try t.load("a");
+        try t.choose(spec);
+        try t.sync("time_value");
+        try t.step(2);
+        try t.add("plain");
+        try t.expectState("2/4 a[2]@2=12 plain[2]@null=52");
+        try t.add("b");
+        try t.expectState("4/7 a[2]@2=12 plain[3]@null=53 b[1]@1.5=21");
+    }
+}
+
+test "028 US1-4: a time variable no layer has changes nothing" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.load("a");
+    try t.sync("time_value");
+    try t.step(2);
+    const before = try t.state();
+    try t.expectError("Unknown time variable 'nope'", "zvr_set_time_variable", .{ .time_variable = "nope" });
+    try t.expectState(before);
+}
+
+test "028 US1-5: choosing the time axis afterwards reads the steps it moves to" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.load("a");
+    try t.add("b");
+    try t.sync("time_value");
+    try t.step(3);
+    try t.choose("TimeValue");
+    try t.expectState("3/7 a[1]@1=11 b[1]@1.5=21");
+}
+
+test "028 US2-1/US2-2: hiding, removing, and showing a layer keep the time" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.openTimed(&.{ "a", "b" }, 4);
+    try t.expectState("4/7 a[2]@2=12 b[1]@1.5=21");
+    try t.show(1, false);
+    try t.expectState("2/4 a[2]@2=12 b hidden");
+    // US2-2: a time chosen while `b` is hidden.
+    try t.step(2);
+    try t.show(1, true);
+    try t.expectState("4/7 a[2]@2=12 b[1]@1.5=21");
+    try t.remove(1);
+    try t.expectState("2/4 a[2]@2=12");
+}
+
+test "028 US2-3: the nearest time stands in until a layer has the kept one again" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.openTimed(&.{ "a", "b" }, 3);
+    try t.show(1, false);
+    try t.expectState("1/4 a[1]@1=11 b hidden");
+    try t.show(1, true);
+    try t.expectState("3/7 a[1]@1=11 b[1]@1.5=21");
+    // The same with the layer whose mesh the server keeps.
+    try t.show(0, false);
+    try t.expectState("1/3 a[1]=11 hidden b[1]@1.5=21");
+    try t.step(2);
+    try t.show(0, true);
+    try t.expectState("5/7 a[2]@2=12 b[2]@2.5=22");
+    // Without layer 0, `b` is the base; 2 is as near to 1.5 as to 2.5.
+    try t.step(4);
+    try t.remove(0);
+    try t.expectState("1/3 b[1]@1.5=21");
+}
+
+test "028 US2-4: adding a layer keeps the time, and one that fails changes nothing" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.openTimed(&.{"a"}, 2);
+    const before = try t.state();
+    try t.expectError("Unknown scalar field 'nope'", "zvr_add_layer", .{ .path = try t.path("b"), .scalar = "nope" });
+    try t.expectState(before);
+    try t.add("b");
+    try t.expectState("4/7 a[2]@2=12 b[1]@1.5=21");
+    _ = try t.call("zvr_add_layer", .{ .path = try t.path("b"), .name = "c", .visible = false });
+    try t.expectState("4/7 a[2]@2=12 b[1]@1.5=21 c hidden");
+    // Added hidden, its times are not gone to, also when it has the kept one.
+    try t.step(3);
+    // The one that failed took the id 1.
+    try t.show(2, false);
+    try t.expectState("1/4 a[1]@1=11 b hidden c hidden");
+    _ = try t.call("zvr_add_layer", .{ .path = try t.path("b"), .name = "d", .visible = false });
+    try t.expectState("1/4 a[1]@1=11 b hidden c hidden d hidden");
+}
+
+test "028 US2-5: switching the time sync reads the steps it moves to" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_late });
+    defer t.deinit();
+    try t.load("a");
+    try t.add("late");
+    try t.choose("TimeValue");
+    try t.activate(1);
+    try t.expectState("0/4 a[0]@0=10 late[0]@1=30");
+    const range = (try t.call("zvr_configure_comparison", .{ .time_sync = "time_value" })).get("unified_scalar_range").?.object;
+    try std.testing.expectEqual(@as(f64, 11.0), jsonNumber(range.get("min").?));
+    try std.testing.expectEqual(@as(f64, 30.5), jsonNumber(range.get("max").?));
+    try t.expectState("1/4 a[1]@1=11 late[0]@1=30");
+    // The switch goes to the time of the active layer, which is kept from here on.
+    try t.show(0, false);
+    try t.expectState("0/2 a[1]=11 hidden late[0]@1=30");
+    try t.show(0, true);
+    try t.expectState("1/4 a[1]@1=11 late[0]@1=30");
+    try t.step(3);
+    try t.sync("step_index");
+    try t.expectState("1/4 a[1]@1=11 late[1]@2=31");
+}
+
+test "028 US2-6: with step sync the layers keep the step number" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.load("a");
+    try t.add("b");
+    try t.step(3);
+    try t.expectState("3/4 a[3]@3=13 b[2]@2=22");
+    try t.show(1, false);
+    try t.expectState("3/4 a[3]@3=13 b hidden");
+    try t.show(1, true);
+    try t.expectState("3/4 a[3]@3=13 b[2]@2=22");
+    _ = try t.call("zvr_add_layer", .{ .path = try t.path("b"), .name = "c" });
+    try t.expectState("3/4 a[3]@3=13 b[2]@2=22 c[2]@2=22");
+    try t.remove(0);
+    try t.expectState("2/3 b[2]@2=22 c[2]@2=22");
+}
+
+test "028 FR-002: only a move sets the time to keep" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.openTimed(&.{ "a", "b" }, 3);
+    // Not a move: the settings it has already, and an export over every step.
+    try t.show(1, false);
+    try t.sync("time_value");
+    try t.choose("timevalue");
+    _ = try t.call("zvr_export_media", .{ .output_path = try t.path("out.gif"), .mode = "timeseries", .width = 64, .height = 64 });
+    try t.expectState("1/4 a[1]@1=11 b hidden");
+    try t.show(1, true);
+    try t.expectState("3/7 a[1]@1=11 b[1]@1.5=21");
+    // A move: the same number chosen again.
+    try t.show(1, false);
+    try t.step(1);
+    try t.show(1, true);
+    try t.expectState("2/7 a[1]@1=11 b[0]@0.5=20");
+    // A move: another axis. The number stays, as the times do not compare.
+    try t.step(4);
+    try t.choose("sequence_index");
+    try t.expectState("3/4 a[3]@3=13 b[2]@2=22");
+    try t.choose("TimeValue");
+    try t.expectState("3/7 a[1]@1=11 b[1]@1.5=21");
+    try t.show(1, false);
+    try t.show(1, true);
+    try t.expectState("3/7 a[1]@1=11 b[1]@1.5=21");
+}
+
+test "028 FR-002: a time that appears after the last move is kept from then on" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_plain, test028_a, test028_b });
+    defer t.deinit();
+    try t.load("plain");
+    try t.add("a");
+    try t.choose("TimeValue");
+    try t.show(1, false);
+    try t.sync("time_value");
+    try t.step(2);
+    // No visible layer has the axis: the step order, with its numbers as times.
+    try t.expectState("2/4 plain[2]@2=52 a hidden");
+    try t.show(1, true);
+    try t.expectState("2/4 plain[2]@null=52 a[2]@2=12");
+    try t.add("b");
+    try t.expectState("4/7 plain[3]@null=53 a[2]@2=12 b[1]@1.5=21");
+}
+
+test "028 FR-002: the chosen axis comes back with a layer that has it" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b, test028_plain });
+    defer t.deinit();
+    try t.openTimed(&.{ "plain", "a", "b" }, 3);
+    try t.show(1, false);
+    try t.expectState("1/3 plain[1]@null=51 a hidden b[1]@1.5=21");
+    try t.show(2, false);
+    try t.expectState("1/4 plain[1]@1=51 a hidden b hidden");
+    try t.show(0, false);
+    try t.show(2, true);
+    try t.show(1, true);
+    try t.show(0, true);
+    try t.expectState("3/7 plain[3]@null=53 a[1]@1=11 b[1]@1.5=21");
+}
+
+test "028 FR-002: step numbers as times stay numbers" {
+    var t: Test028 = undefined;
+    const long: Test028Series = .{ .name = "long", .times = &.{ null, null, null, null, null, null, null }, .min = 60 };
+    try t.init(&.{ test028_plain, long });
+    defer t.deinit();
+    try t.load("plain");
+    try t.add("long");
+    try t.sync("time_value");
+    try t.step(6);
+    try t.show(1, false);
+    try t.expectState("3/4 plain[3]@3=53 long hidden");
+    try t.show(1, true);
+    try t.expectState("3/7 plain[3]@3=53 long[3]@3=63");
+}
+
+test "028 FR-003: a dataset loaded with time sync on starts at its earliest time" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, .{ .name = "mixed", .times = &.{ "2", "0", "1" }, .min = 80 } });
+    defer t.deinit();
+    try t.openTimed(&.{"a"}, 3);
+    const info = try t.call("zvr_load_dataset", .{ .path = try t.path("mixed"), .time_variable = "TimeValue" });
+    try std.testing.expectEqual(@as(i64, 1), info.get("current_step").?.integer);
+    try std.testing.expectEqual(@as(f64, 81.0), jsonNumber(info.get("scalar_range").?.object.get("min").?));
+    try t.expectState("0/3 mixed[1]@0=81");
+    // The time to keep is that one, not the 3 of the dataset before.
+    try t.add("a");
+    try t.expectState("0/4 mixed[1]@0=81 a[0]@0=10");
+    // Without the argument the axis and the time are forgotten.
+    try t.load("a");
+    try t.expectState("0/4 a[0]@0=10");
+    try t.choose("sequence_index");
+    try t.expectState("0/4 a[0]@0=10");
+}
+
+test "028 FR-003: a step that cannot be read names the layer and changes nothing" {
+    // `c` has only the time 1.9, where `a` shows step 1; without `c`, 2 is nearest.
+    const c: Test028Series = .{ .name = "c", .times = &.{"1.9"}, .min = 90 };
+    const Op = enum { hide, show, add, remove, sync, choose, remove_base };
+    for (std.enums.values(Op)) |op| {
+        errdefer std.debug.print("{s}\n", .{@tagName(op)});
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_a, test028_b, test028_late, c });
+        defer t.deinit();
+        var missing: []const u8 = "a/s_1.vtu";
+        var tool: []const u8 = "zvr_configure_layer";
+        var layer: []const u8 = "0 (a)";
+        const after: []const u8 = switch (op) {
+            .hide, .remove => blk: {
+                try t.openTimed(&.{ "a", "c" }, 2);
+                try t.activate(1);
+                missing = "a/s_2.vtu";
+                break :blk if (op == .hide) "2/4 a[2]@2=12 c hidden" else "2/4 a[2]@2=12";
+            },
+            .show => blk: {
+                try t.openTimed(&.{ "a", "c" }, 2);
+                try t.show(1, false);
+                break :blk "2/5 a[1]@1=11 c[0]@1.9=90";
+            },
+            .add => blk: {
+                try t.openTimed(&.{ "a", "c" }, 2);
+                try t.remove(1);
+                tool = "zvr_add_layer";
+                break :blk "2/5 a[1]@1=11 c[0]@1.9=90";
+            },
+            .sync => blk: {
+                try t.load("a");
+                try t.add("late");
+                try t.choose("TimeValue");
+                try t.activate(1);
+                tool = "zvr_configure_comparison";
+                break :blk "1/4 a[1]@1=11 late[0]@1=30";
+            },
+            .choose => blk: {
+                try t.load("a");
+                try t.add("b");
+                try t.sync("time_value");
+                try t.step(3);
+                tool = "zvr_set_time_variable";
+                break :blk "3/7 a[1]@1=11 b[1]@1.5=21";
+            },
+            .remove_base => blk: {
+                try t.openTimed(&.{ "a", "b" }, 3);
+                missing = "b/s_1.vtu";
+                layer = "1 (b)";
+                break :blk "1/3 b[1]@1.5=21";
+            },
+        };
+        const before = try t.state();
+        const layers_before = try t.layersText();
+        const io = std.testing.io;
+        try t.tmp.dir.rename(missing, t.tmp.dir, "away.vtu", io);
+        const message = try std.fmt.allocPrint(t.arena_state.allocator(), "{s} failed: failed to load layer {s}: FileNotFound", .{ tool, layer });
+        for ([_]bool{ true, false }) |fails| {
+            if (!fails) try t.tmp.dir.rename("away.vtu", t.tmp.dir, missing, io);
+            const c_path = try t.path("c");
+            const result = switch (op) {
+                .hide => try t.raw(tool, .{ .layer_id = 1, .visible = false }),
+                .show => try t.raw(tool, .{ .layer_id = 1, .visible = true }),
+                .add => try t.raw(tool, .{ .path = c_path }),
+                .remove => try t.raw(tool, .{ .layer_id = 1, .action = "remove" }),
+                .sync => try t.raw(tool, .{ .time_sync = "time_value", .layout = "side-by-side" }),
+                .choose => try t.raw(tool, .{ .time_variable = "TimeValue" }),
+                .remove_base => try t.raw(tool, .{ .layer_id = 0, .action = "remove" }),
+            };
+            errdefer std.debug.print("{s}\n", .{sc011_3Text(result) catch ""});
+            try std.testing.expectEqual(fails, isToolError(result));
+            if (fails) try std.testing.expectEqualStrings(message, try sc011_3Text(result));
+            try t.expectState(if (fails) before else after);
+            if (fails) try std.testing.expectEqualStrings(layers_before, try t.layersText());
+        }
+    }
+}
+
+test "028 FR-003: removing a layer takes its GPU slot also when the new base cannot be colored" {
+    var t: Test028 = undefined;
+    // Without `c` (1.9), `a` goes on to its step 2, which is colored by `q` again.
+    try t.init(&.{ test028_a, test028_b, .{ .name = "c", .times = &.{"1.9"}, .min = 90 } });
+    defer t.deinit();
+    for ([_][]const u8{ "a/s_1.vtu", "a/s_2.vtu" }) |file| {
+        const arena = t.arena_state.allocator();
+        const text = try t.tmp.dir.readFileAlloc(std.testing.io, file, arena, .unlimited);
+        // Coloring by a cell field allocates; by a point field it only copies.
+        const data = try std.mem.replaceOwned(u8, arena, text, "<Points>", "<CellData><DataArray type=\"Float32\" Name=\"q\" format=\"ascii\">5</DataArray></CellData><Points>");
+        try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = data });
+    }
+    try t.openTimed(&.{ "a", "c", "b" }, 4);
+    try t.server.setBaseScalarSpec("q");
+    try std.testing.expect(t.server.active_scalar_idx != null);
+    _ = try t.call("zvr_render_snapshot", .{ .width = 64, .height = 64 });
+    try std.testing.expectEqual(3, t.server.vk.?.slotCount());
+    const gpa = t.server.gpa;
+    var fail_index: usize = 0;
+    // Fails one allocation later each time, until the layer is gone.
+    while (t.server.layers.layerCount() == 3) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index {d}\n", .{fail_index});
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        t.server.gpa = failing.allocator();
+        defer t.server.gpa = gpa;
+        try std.testing.expectError(error.OutOfMemory, t.server.removeLayerAt(1));
+        try std.testing.expectEqual(t.server.layers.layerCount(), t.server.vk.?.slotCount());
+    }
+    try std.testing.expectEqualStrings("b", t.server.layers.layers.items[1].name);
+}
+
+test "028 FR-003: the active layer is read also while it is hidden" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.load("a");
+    try t.add("b");
+    try t.show(1, false);
+    try t.tmp.dir.deleteFile(std.testing.io, "b/s_1.vtu");
+    try t.step(1);
+    try t.expectState("1/4 a[1]@1=11 b hidden");
+    try t.activate(1);
+    const result = try t.raw("zvr_configure_comparison", .{});
+    try std.testing.expect(isToolError(result));
+    try std.testing.expectEqualStrings("zvr_configure_comparison failed: failed to load layer 1 (b): FileNotFound", try sc011_3Text(result));
+    try t.activate(0);
+    try t.expectState("1/4 a[1]@1=11 b hidden");
+}
+
+test "028 FR-003: a change of the axis that failed leaves the time to keep" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b });
+    defer t.deinit();
+    try t.openTimed(&.{ "a", "b" }, 3);
+    // By number the step 3 would show `a` at 3.
+    try t.tmp.dir.deleteFile(std.testing.io, "a/s_3.vtu");
+    try t.expectError("zvr_set_time_variable failed: failed to load layer 0 (a): FileNotFound", "zvr_set_time_variable", .{ .time_variable = "sequence_index" });
+    try t.expectState("3/7 a[1]@1=11 b[1]@1.5=21");
+    try t.show(1, false);
+    try t.expectState("1/4 a[1]@1=11 b hidden");
+}
+
+test "028 US4-1: a layer that has not started stays out of the shared color range" {
+    for ([_][2][]const u8{ .{ "late", "early" }, .{ "early", "late" } }, [_]u32{ 0, 1 }) |names, late| {
+        errdefer std.debug.print("late is layer {d}\n", .{late});
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_early, test028_late });
+        defer t.deinit();
+        try t.openTimed(&names, 0);
+        _ = try t.state();
+        try t.expectRange(40.0, 40.5);
+        try t.show(late, false);
+        _ = try t.state();
+        try t.show(late, true);
+        _ = try t.state();
+        try t.expectRange(40.0, 40.5);
+    }
+}
+
+test "028 US4-2: a layer without a time to show has none in the texts and the stats" {
+    // Not started yet, as layer 0 and as another one.
+    for ([_][2][]const u8{ .{ "late", "early" }, .{ "early", "late" } }, [_]u32{ 0, 1 }) |names, late| {
+        errdefer std.debug.print("late is layer {d}\n", .{late});
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_early, test028_late });
+        defer t.deinit();
+        try t.openTimed(&names, 0);
+        try t.activate(late);
+        try t.expectState(if (late == 0) "0/3 late[0]@null=30 early[0]@0=40" else "0/3 early[0]@0=40 late[0]@null=30");
+        try t.expectHud("late", "1/3", "—");
+        // The card shows the active layer also while it is hidden.
+        try t.step(2);
+        try t.expectHud("late", "3/3", "2");
+        try t.show(late, false);
+        try t.step(0);
+        try t.expectHud("late", "1/3", "—");
+        try t.step(1);
+        try t.expectHud("late", "2/3", "1");
+    }
+    // No such time axis, with either sync.
+    for ([_][2][]const u8{ .{ "plain", "a" }, .{ "a", "plain" } }, [_]u32{ 0, 1 }) |names, plain| for ([_][]const u8{ "time_value", "step_index" }) |mode| {
+        errdefer std.debug.print("plain is layer {d}, {s}\n", .{ plain, mode });
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_a, test028_plain });
+        defer t.deinit();
+        try t.openTimed(&names, 3);
+        try t.sync(mode);
+        try t.activate(plain);
+        try t.expectState(if (plain == 0) "3/4 plain[3]@null=53 a[3]@3=13" else "3/4 a[3]@3=13 plain[3]@null=53");
+        try t.expectHud("plain", "4/4", "—");
+    };
+}
+
+test "028 US4-3: the stats of a layer that has not started do not depend on the steps before" {
+    for ([_][2][]const u8{ .{ "early", "late" }, .{ "late", "early" } }) |names| {
+        errdefer std.debug.print("{s} first\n", .{names[0]});
+        var t: Test028 = undefined;
+        try t.init(&.{ test028_early, test028_late });
+        defer t.deinit();
+        try t.openTimed(&names, 0);
+        const first = try t.layerStats();
+        try t.step(2);
+        try std.testing.expect(!std.mem.eql(u8, first, try t.layerStats()));
+        try t.step(0);
+        try std.testing.expectEqualStrings(first, try t.layerStats());
+        try std.testing.expect(std.mem.indexOf(u8, first, "\"local_step\":0,\"step_count\":2,\"step_time\":null,") != null);
+    }
+}
+
+test "028 US4-4/US4-5: the snapshot texts show the time as it is" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b, .{ .name = "odd", .times = &.{ "nan", "inf", "-inf", "0.123456789" }, .min = 60 } });
+    defer t.deinit();
+    _ = try t.call("zvr_load_dataset", .{ .path = try t.path("odd"), .time_variable = "TimeValue" });
+    for ([_][]const u8{ "s_0.vtu", "s_1.vtu", "s_2.vtu", "s_3.vtu" }, [_][]const u8{ "1/4", "2/4", "3/4", "4/4" }, [_][]const u8{ "nan", "inf", "-inf", "0.123456789" }, 0..) |label, step_text, time, k| {
+        try t.step(@intCast(k));
+        try t.expectHud(label, step_text, time);
+    }
+    // With two layers, the active one's name and time.
+    try t.openTimed(&.{ "a", "b" }, 3);
+    try t.expectHud("a", "4/7", "1");
+    try t.activate(1);
+    try t.expectHud("b", "4/7", "1.5");
+}
+
+test "028 US5-1/US5-2: times past 4,096 stay on the timeline" {
+    var t: Test028 = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    try t.writePvd("p.pvd", 2100, 0.0);
+    try t.writePvd("q.pvd", 2100, 0.5);
+    try t.writePvd("few.pvd", 1997, 0.5);
+    try t.load("p.pvd");
+    try t.sync("time_value");
+    _ = try t.call("zvr_add_layer", .{ .path = try t.path("q.pvd"), .visible = false });
+    try t.show(1, true);
+    try t.step(4199);
+    try t.expectState("4199/4200 p.pvd[2099]@2099=70 q.pvd[2099]@2099.5=70");
+    try t.show(1, false);
+    try t.expectState("2099/2100 p.pvd[2099]@2099=70 q.pvd hidden");
+    try t.show(1, true);
+    try t.expectState("4199/4200 p.pvd[2099]@2099=70 q.pvd[2099]@2099.5=70");
+    _ = try t.call("zvr_add_layer", .{ .path = try t.path("few.pvd"), .visible = false });
+    try t.expectState("4199/4200 p.pvd[2099]@2099=70 q.pvd[2099]@2099.5=70 few.pvd hidden");
+    // 2100 + 1997 = 4097 times.
+    try t.remove(1);
+    try t.show(2, true);
+    try t.expectState("4096/4097 p.pvd[2099]@2099=70 few.pvd[1996]@1996.5=70");
+}
+
+test "028 US6-1: the error for an unknown time_sync lists every value it takes" {
+    var t: Test028 = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    try t.expectError("Invalid time_sync 'seconds' (expected step_index|time_value|step|time)", "zvr_configure_comparison", .{ .time_sync = "seconds" });
+    for ([_][]const u8{ "step_index", "time_value", "step", "time" }) |mode| try t.sync(mode);
+}
+
+test "028 US7-1: the +X spacing is measured on the steps the new time sync shows" {
+    // Step 2 of `s` has the edge 1, time 2 shows its step 1 with the edge 3.
+    const s: Test028Series = .{ .name = "s", .times = &.{ "0.5", "1.5", "2.5" }, .min = 80, .sizes = &.{ 9.0, 3.0, 1.0 } };
+    var offsets: [2]f64 = undefined;
+    for (&offsets, [_]bool{ true, false }) |*offset, at_once| {
+        var t: Test028 = undefined;
+        try t.init(&.{ s, test028_a });
+        defer t.deinit();
+        try t.load("s");
+        try t.add("a");
+        try t.choose("TimeValue");
+        try t.step(2);
+        try t.activate(1);
+        if (at_once) {
+            _ = try t.call("zvr_configure_comparison", .{ .time_sync = "time_value", .auto_space_x = true });
+        } else {
+            try t.sync("time_value");
+            _ = try t.call("zvr_configure_comparison", .{ .auto_space_x = true });
+        }
+        try t.expectState("4/7 s[1]@1.5=81 a[2]@2=12");
+        const layers = (try t.call("zvr_configure_layer", .{})).get("layers").?.array.items;
+        offset.* = jsonNumber(layers[1].object.get("offset").?.array.items[0]) - jsonNumber(layers[0].object.get("offset").?.array.items[0]);
+    }
+    try std.testing.expectEqual(offsets[1], offsets[0]);
+    // `a` starts where `s` ends, or later.
+    try std.testing.expect(offsets[0] >= 3.0);
+}
+
+test "028 US7-2/US7-3: zvr_set_timestep and zvr_render_snapshot report the shared time and the chosen axis" {
+    var t: Test028 = undefined;
+    try t.init(&.{ test028_a, test028_b, test028_early, test028_late, test028_plain });
+    defer t.deinit();
+    const Case = struct { names: []const []const u8, mode: []const u8, step: u32, time: f64 };
+    for ([_]Case{
+        .{ .names = &.{ "a", "b" }, .mode = "time_value", .step = 1, .time = 0.5 },
+        .{ .names = &.{ "late", "early" }, .mode = "time_value", .step = 0, .time = 0.0 },
+        .{ .names = &.{ "plain", "a" }, .mode = "time_value", .step = 3, .time = 3.0 },
+        // As before 028: layer 0's own time.
+        .{ .names = &.{ "b", "a" }, .mode = "step_index", .step = 1, .time = 1.5 },
+        .{ .names = &.{"b"}, .mode = "time_value", .step = 1, .time = 1.5 },
+    }) |case| {
+        errdefer std.debug.print("{s} first, {s}\n", .{ case.names[0], case.mode });
+        try t.sync("step_index");
+        try t.openTimed(case.names, 0);
+        try t.sync(case.mode);
+        const moved = try t.call("zvr_set_timestep", .{ .step = case.step });
+        try std.testing.expectEqual(case.time, jsonNumber(moved.get("time_value").?));
+        try std.testing.expectEqualStrings("TimeValue", moved.get("time_variable").?.string);
+        const snap = try t.call("zvr_render_snapshot", .{ .width = 64, .height = 64 });
+        try std.testing.expectEqualStrings("TimeValue", snap.get("time_variable").?.string);
+    }
+    // No visible layer has the axis: the step order.
+    try t.openTimed(&.{ "plain", "a" }, 0);
+    try t.show(1, false);
+    try std.testing.expectEqualStrings("sequence_index", (try t.call("zvr_set_timestep", .{ .step = 1 })).get("time_variable").?.string);
 }

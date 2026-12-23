@@ -607,7 +607,7 @@ pub const Layer = struct {
     /// Independent of `visible` (eye icon stays ON and Side-by-Side pane stays allocated).
     pre_start_hidden: bool = false,
 
-    fn deinit(self: *Layer, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Layer, gpa: std.mem.Allocator) void {
         self.step_cache.clear(gpa);
         self.seq.deinit();
         gpa.free(self.name);
@@ -668,7 +668,7 @@ pub const LayerManager = struct {
 
     /// Rebuilds the cached sorted unique finite canonical timestamp union across all
     /// visible layers that have the chosen time axis (`018` FR-001). Without
-    /// memory it is left empty, and `globalTotalSteps` counts steps.
+    /// memory it is left empty, and the times are found without it (`028` FR-010).
     pub fn rebuildTimeTimeline(self: *LayerManager, gpa: std.mem.Allocator) error{OutOfMemory}!void {
         self.time_timeline.clearRetainingCapacity();
         if (self.comparison.time_sync != .time_value) {
@@ -890,10 +890,15 @@ pub const LayerManager = struct {
     /// Fixes up `active_layer_index`, counts the time timeline again (`027`
     /// FR-005), and clamps `global_step` to the new total.
     pub fn removeAt(self: *LayerManager, gpa: std.mem.Allocator, index: usize) IndexError!void {
+        var removed = try self.takeAt(gpa, index);
+        removed.deinit(gpa);
+    }
+
+    /// `removeAt`, with the layer handed to the caller: `putBack` or `Layer.deinit` it.
+    pub fn takeAt(self: *LayerManager, gpa: std.mem.Allocator, index: usize) IndexError!Layer {
         if (index >= self.layers.items.len) return error.IndexOutOfBounds;
         const visible_before = self.visibleLayerCount();
-        var removed = self.layers.orderedRemove(index);
-        removed.deinit(gpa);
+        const taken = self.layers.orderedRemove(index);
 
         const len = self.layers.items.len;
         if (len == 0) {
@@ -906,6 +911,15 @@ pub const LayerManager = struct {
         self.rebuildTimeTimeline(gpa) catch {};
         self.clampGlobalStep();
         self.resetPaneSplitIfCountChanged(visible_before);
+        return taken;
+    }
+
+    /// Undoes `takeAt` right after it, but for the timeline, `global_step`, and the
+    /// split of the panes.
+    pub fn putBack(self: *LayerManager, index: usize, layer: Layer, active_layer_index: usize) void {
+        self.layers.insertAssumeCapacity(index, layer);
+        self.active_layer_index = active_layer_index;
+        self.time_timeline.clearRetainingCapacity();
     }
 
     /// Removes the layer with `id`. Returns `false` when no layer has that id.
@@ -1131,30 +1145,57 @@ pub const LayerManager = struct {
         return out;
     }
 
-    const stack_timeline_cap = 4096;
+    /// Times `nextTimes` finds in one pass.
+    const times_per_pass = 4096;
 
-    fn computeStackTimeline(self: *const LayerManager, buf: *[stack_timeline_cap]f64) ?[]const f64 {
+    /// The times of the time timeline later than `after`, each once, earliest
+    /// first: as many as `buf` holds. For a timeline not rebuilt yet, or
+    /// without memory for it (`028` FR-010).
+    fn nextTimes(self: *const LayerManager, after: f64, buf: *[times_per_pass]f64) []const f64 {
         var n: usize = 0;
         for (self.layers.items) |*layer| {
             if (!layer.visible or layer.time_axis_missing) continue;
             for (layer.seq.entries) |e| {
                 const ct = canonicalTimeValue(e.time_value, e.time_float32);
-                if (!std.math.isFinite(ct)) continue;
-                if (n >= buf.len) return null;
-                buf[n] = ct;
-                n += 1;
+                if (!std.math.isFinite(ct) or ct <= after) continue;
+                if (n == buf.len and ct >= buf[n - 1]) continue;
+                // Where `ct` goes in the sorted `buf[0..n]`.
+                var lo: usize = n;
+                if (n > 0 and ct <= buf[n - 1]) {
+                    lo = 0;
+                    var hi: usize = n;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        if (buf[mid] < ct) lo = mid + 1 else hi = mid;
+                    }
+                    if (buf[lo] == ct) continue;
+                }
+                // A full `buf` drops its latest time.
+                if (n < buf.len) n += 1;
+                @memmove(buf[lo + 1 .. n], buf[lo .. n - 1]);
+                buf[lo] = ct;
             }
         }
-        if (n == 0) return buf[0..0];
-        std.mem.sort(f64, buf[0..n], {}, std.sort.asc(f64));
-        var write: usize = 1;
-        for (buf[1..n]) |t| {
-            if (t != buf[write - 1]) {
-                buf[write] = t;
-                write += 1;
-            }
+        return buf[0..n];
+    }
+
+    /// The number of times of the time timeline and the one at `step` (the
+    /// last one for a later `step`), without the cached list. `null` when no
+    /// time is finite.
+    fn countTimes(self: *const LayerManager, step: u32) ?struct { total: u32, at: f64 } {
+        var buf: [times_per_pass]f64 = undefined;
+        var total: u32 = 0;
+        var at: ?f64 = null;
+        var after = -std.math.inf(f64);
+        while (true) {
+            const times = self.nextTimes(after, &buf);
+            if (times.len == 0) break;
+            if (step >= total) at = times[@min(step - total, times.len - 1)];
+            total += @intCast(times.len);
+            after = times[times.len - 1];
+            if (times.len < buf.len) break;
         }
-        return buf[0..write];
+        return .{ .total = total, .at = at orelse return null };
     }
 
     /// Returns the shared timeline length:
@@ -1165,10 +1206,7 @@ pub const LayerManager = struct {
             if (self.time_timeline.items.len > 0) {
                 return @intCast(self.time_timeline.items.len);
             }
-            var stack_buf: [stack_timeline_cap]f64 = undefined;
-            if (self.computeStackTimeline(&stack_buf)) |tl| {
-                if (tl.len > 0) return @intCast(tl.len);
-            }
+            if (self.countTimes(0)) |found| return found.total;
         }
         var total: u32 = 1;
         for (self.layers.items) |*layer| {
@@ -1184,13 +1222,7 @@ pub const LayerManager = struct {
         if (self.time_timeline.items.len > 0) {
             return self.time_timeline.items[@min(global_step, @as(u32, @intCast(self.time_timeline.items.len - 1)))];
         }
-        var stack_buf: [stack_timeline_cap]f64 = undefined;
-        if (self.computeStackTimeline(&stack_buf)) |tl| {
-            if (tl.len > 0) {
-                return tl[@min(global_step, @as(u32, @intCast(tl.len - 1)))];
-            }
-        }
-        return null;
+        return if (self.countTimes(global_step)) |found| found.at else null;
     }
 
     /// Seeks the shared timeline, clamping `step` to `[0, globalTotalSteps() - 1]`.
@@ -2331,4 +2363,157 @@ test "027 US6: the step nearest to a time is the earlier one of two as near" {
     for ([_]f64{ -1.0, 0.0, 0.5, 0.75, 1.0, 2.5, 3.0, 9.0 }, [_]u32{ 0, 0, 0, 1, 1, 1, 2, 2 }) |time, step| {
         try std.testing.expectEqual(@as(?u32, step), mgr.nearestTimelineStep(time));
     }
+}
+
+test "028: a layer taken out and put back leaves the layers as they were" {
+    const gpa = std.testing.allocator;
+    for (0..3) |index| {
+        errdefer std.debug.print("layer {d}\n", .{index});
+        var mgr: LayerManager = .{};
+        defer mgr.deinit(gpa);
+        for ([_][]const u8{ "a", "b", "c" }, 0..) |name, i| {
+            const start: f64 = @floatFromInt(i);
+            _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, &.{ start, start + 0.5, start + 10.0 }), name, name);
+        }
+        _ = try mgr.setTimeSyncMode(gpa, .time_value);
+        try mgr.setActive(index);
+        const total = mgr.globalTotalSteps();
+        try std.testing.expectEqual(@as(u32, 9), total);
+
+        const taken = try mgr.takeAt(gpa, index);
+        try std.testing.expectEqual(@as(usize, 2), mgr.layerCount());
+        try std.testing.expectEqual(@as(u32, 6), mgr.globalTotalSteps());
+
+        mgr.putBack(index, taken, index);
+        try std.testing.expectEqual(index, mgr.active_layer_index);
+        for ([_][]const u8{ "a", "b", "c" }, mgr.layers.items) |name, *layer| try std.testing.expectEqualStrings(name, layer.name);
+        try std.testing.expectEqual(total, mgr.globalTotalSteps());
+        try mgr.rebuildTimeTimeline(gpa);
+        try std.testing.expectEqual(total, mgr.globalTotalSteps());
+    }
+}
+
+const Test028Order = enum { ascending, descending, shuffled };
+
+/// Layers `a` (0, 1, ...) and `b` (0.5, 1.5, ...) with `n` finite times in
+/// all, so step `s` of the time timeline is `s / 2`. Each also has the three
+/// times that are not finite. `repeats` gives times again, those of the layer
+/// and of the other one, which add no step.
+fn test028AddLayers(mgr: *LayerManager, gpa: std.mem.Allocator, n: u32, order: Test028Order, repeats: bool) !void {
+    var prng: std.Random.DefaultPrng = .init(28);
+    for ([_][]const u8{ "a", "b" }, 0..) |name, k| {
+        const shift = 0.5 * @as(f64, @floatFromInt(k));
+        var times: std.ArrayList(f64) = .empty;
+        defer times.deinit(gpa);
+        for (0..(n + 1 - k) / 2) |i| try times.append(gpa, @as(f64, @floatFromInt(i)) + shift);
+        if (repeats) {
+            for (0..(n + 1 - k) / 2) |i| {
+                if (i % 7 == 0) try times.append(gpa, @as(f64, @floatFromInt(i)) + shift);
+            }
+            for (0..(n + k) / 2) |i| {
+                if (i % 5 == 0) try times.append(gpa, @as(f64, @floatFromInt(i)) + 0.5 - shift);
+            }
+        }
+        try times.appendSlice(gpa, &.{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) });
+        switch (order) {
+            .ascending => {},
+            .descending => std.mem.reverse(f64, times.items),
+            .shuffled => prng.random().shuffle(f64, times.items),
+        }
+        _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, times.items), name, name);
+    }
+    mgr.comparison.time_sync = .time_value;
+}
+
+/// The total and the time of the steps are those of `test028AddLayers(n)`.
+/// With many steps, only those around a multiple of 4,096 and the last one,
+/// and every `stride`-th.
+fn test028ExpectTimes(mgr: *const LayerManager, n: u32, stride: u32) !void {
+    if (n == 0) {
+        var most: u32 = 1;
+        for (mgr.layers.items) |*layer| most = @max(most, layer.seq.stepCount());
+        try std.testing.expectEqual(most, mgr.globalTotalSteps());
+        return std.testing.expectEqual(null, mgr.timelineTimeAt(0));
+    }
+    try std.testing.expectEqual(n, mgr.globalTotalSteps());
+    for (0..n + 2) |i| {
+        const step: u32 = @intCast(i);
+        if (n > 64 and step % stride != 0 and (step + 2) % 4096 > 3 and step + 2 < n) continue;
+        errdefer std.debug.print("step {d}\n", .{step});
+        try std.testing.expectEqual(@as(?f64, 0.5 * @as(f64, @floatFromInt(@min(step, n - 1)))), mgr.timelineTimeAt(step));
+    }
+    try std.testing.expectEqual(mgr.timelineTimeAt(n - 1), mgr.timelineTimeAt(std.math.maxInt(u32)));
+}
+
+/// `test028ExpectTimes` with the time timeline, and without it.
+fn test028ExpectSameWithoutList(gpa: std.mem.Allocator, n: u32, order: Test028Order, repeats: bool, stride: u32) !void {
+    errdefer std.debug.print("{d} times, {s}, repeats {}\n", .{ n, @tagName(order), repeats });
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    try test028AddLayers(&mgr, gpa, n, order, repeats);
+    try mgr.rebuildTimeTimeline(gpa);
+    try std.testing.expectEqual(@as(usize, n), mgr.time_timeline.items.len);
+    try test028ExpectTimes(&mgr, n, stride);
+    mgr.time_timeline.clearRetainingCapacity();
+    errdefer std.debug.print("without the time timeline\n", .{});
+    try test028ExpectTimes(&mgr, n, stride);
+}
+
+test "028 US5-2: the total and the times are the same without the time timeline, for any number of times (FR-010)" {
+    for ([_]u32{ 0, 1, 4096, 4097, 8192, 8193 }) |n| {
+        try test028ExpectSameWithoutList(std.testing.allocator, n, .ascending, false, 997);
+    }
+}
+
+test "028 US5: a time given twice or out of order is one step without the time timeline (FR-010)" {
+    const gpa = std.testing.allocator;
+    for ([_]Test028Order{ .ascending, .descending, .shuffled }) |order| {
+        for ([_]u32{ 0, 1, 2, 5, 64 }) |n| {
+            try test028ExpectSameWithoutList(gpa, n, order, false, 1);
+            try test028ExpectSameWithoutList(gpa, n, order, true, 1);
+        }
+    }
+    // Slow out of order: few steps.
+    try test028ExpectSameWithoutList(gpa, 4096, .ascending, true, 997);
+    try test028ExpectSameWithoutList(gpa, 8193, .ascending, true, 997);
+    try test028ExpectSameWithoutList(gpa, 4097, .descending, false, 4096);
+    try test028ExpectSameWithoutList(gpa, 8193, .shuffled, true, 4096);
+}
+
+test "028 US5: a Float32 time and the same Float64 time are one step without the time timeline" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    // 0.1 and 0.3 read as Float32 and widened, and 0.1 and 0.2 as Float64.
+    _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, &.{ @as(f32, 0.1), @as(f32, 0.3) }), "a", "a");
+    for (mgr.layers.items[0].seq.entries) |*entry| entry.time_float32 = true;
+    _ = try mgr.addLayer(gpa, try testTimedSequence(gpa, &.{ 0.1, 0.2 }), "b", "b");
+    mgr.comparison.time_sync = .time_value;
+    for (0..2) |pass| {
+        if (pass == 0) try mgr.rebuildTimeTimeline(gpa) else mgr.time_timeline.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(u32, 3), mgr.globalTotalSteps());
+        for ([_]f64{ 0.1, 0.2, 0.3 }, 0..) |time, step| {
+            try std.testing.expectEqual(@as(?f64, time), mgr.timelineTimeAt(@intCast(step)));
+        }
+    }
+}
+
+test "028 US5: a time timeline without memory still syncs by time (FR-010)" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    try test028AddLayers(&mgr, gpa, 4097, .ascending, false);
+    try mgr.rebuildTimeTimeline(gpa);
+    mgr.time_timeline.clearAndFree(gpa);
+
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0, .resize_fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, mgr.rebuildTimeTimeline(failing.allocator()));
+    try std.testing.expectEqual(@as(usize, 0), mgr.time_timeline.items.len);
+    // Not the 2,052 steps of `a`.
+    try test028ExpectTimes(&mgr, 4097, 997);
+    // The last step is the time 2,048 of `a`; `b` ends at 2,047.5.
+    mgr.setGlobalStep(4096);
+    try std.testing.expectEqual(@as(u32, 4096), mgr.global_step);
+    try std.testing.expectEqual(@as(?u32, 2048), mgr.resolveLocalStep(0, 4096));
+    try std.testing.expectEqual(@as(?u32, 2047), mgr.resolveLocalStep(1, 4096));
 }

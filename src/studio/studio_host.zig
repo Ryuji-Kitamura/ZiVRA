@@ -1095,8 +1095,9 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
 
         // Sync layer 0 scalar selection from the controller request (`set_active_scalar` / `--scalar`).
         ctx.loader.layers.layers.items[0].active_scalar_idx = req.active_scalar_idx;
-        ctx.loader.layers.setGlobalStep(req.step);
+        // The timeline first: seeking without it reads every time (`028` FR-010).
         ctx.loader.layers.rebuildTimeTimeline(gpa) catch {};
+        ctx.loader.layers.setGlobalStep(req.step);
         parse_threads = ctx.loader.perf.effectiveParseThreads();
 
         work_list.ensureTotalCapacity(gpa, n_layers) catch {
@@ -11143,6 +11144,7 @@ pub fn runStudioWindow(
             .step_time = hud.step_time,
             .step_time_float32 = hud.step_time_float32,
             .step_time_missing = hud.step_time_missing,
+            .timeline_time = ui_layer_snap.union_time,
             .is_playing = snap_pb.is_playing,
             .loop_enabled = snap_pb.loop_enabled,
             .fps = snap_pb.fps,
@@ -11344,6 +11346,7 @@ pub fn runStudioWindow(
                 .step_time = hud_now.step_time,
                 .step_time_float32 = hud_now.step_time_float32,
                 .step_time_missing = hud_now.step_time_missing,
+                .timeline_time = draw_layer_snap.union_time,
                 .is_playing = pb_now.is_playing,
                 .loop_enabled = pb_now.loop_enabled,
                 .fps = pb_now.fps,
@@ -13062,4 +13065,180 @@ test "027 US7: a waiting worker loads the data opened later" {
     t.env.ctrl.waitForQuiescence();
     try std.testing.expect(t.receive());
     try std.testing.expectEqual(@as(?u32, 0), t.layer(0).uploaded_step);
+}
+
+/// Writes the PVD `name` with `n` steps of the times `start`, `start + 1`, ...
+/// over the four files of the folder `m`. Returns its path.
+fn test028WritePvd(t: *Test027, name: []const u8, n: u32, start: f64) ![]u8 {
+    const gpa = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try aw.writer.writeAll("<VTKFile type=\"Collection\" version=\"0.1\"><Collection>\n");
+    for (0..n) |k| try aw.writer.print("<DataSet timestep=\"{d}\" file=\"m/step_{d}.vtk\"/>\n", .{ start + @as(f64, @floatFromInt(k)), k % 4 });
+    try aw.writer.writeAll("</Collection></VTKFile>\n");
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = aw.written() });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try t.tmp.dir.realPath(std.testing.io, &root_buf)];
+    return std.fs.path.join(gpa, &.{ root, name });
+}
+
+/// `Test027.init` with the layers `a.pvd` (the times 0, 1, ...) and `b.pvd`
+/// (`start_b`, `start_b + 1`, ...) of `n` steps each.
+fn test028InitPvds(t: *Test027, n: u32, start_b: f64) !void {
+    const gpa = std.testing.allocator;
+    t.* = .{ .tmp = std.testing.tmpDir(.{}) };
+    errdefer t.tmp.cleanup();
+    for (0..4) |k| try t.write("m", @intCast(k), .plain);
+    const a = try test028WritePvd(t, "a.pvd", n, 0.0);
+    defer gpa.free(a);
+    const b = try test028WritePvd(t, "b.pvd", n, start_b);
+    defer gpa.free(b);
+    try t.env.init(std.testing.io, gpa, &.{a});
+    errdefer t.env.deinit();
+    _ = try t.env.loader.addLayerFromPaths(&.{b}, &t.env.ctrl);
+    try t.settle();
+}
+
+/// Makes layer `active` the active one, shows `step`, and expects the time
+/// after 「=」 on the playback bar and after 「t=」 on the step line of the
+/// left panel. The state is filled as the Studio loop fills it.
+fn test028ExpectShown(t: *Test027, active: usize, step: u32, bar: []const u8, line: []const u8) !void {
+    const ui_state = @import("ui").ui_state;
+    errdefer std.debug.print("layer {d} active, step {d}\n", .{ active, step });
+    try t.do(.{ .layer_set_active = t.layer(active).id });
+    try t.show(step);
+    const lm = &t.env.loader.layers;
+    const pb = t.env.ctrl.playbackSnapshot();
+    try std.testing.expectEqual(step, pb.current_step);
+    var rows: StudioLayerRows = .{};
+    rows.refresh(lm);
+    const union_time = lm.timelineTimeAt(pb.current_step);
+    const first = t.layer(0).stats;
+    const hud = activeLayerHudFields(rows.view(), rows.count, .{
+        .dataset_label = "",
+        .vertex_count = first.vertex_count,
+        .cell_count = first.cell_count,
+        .step_time = union_time orelse first.step_time,
+        .step_time_float32 = if (union_time != null) false else first.step_time_float32,
+        .step_time_missing = if (union_time != null) false else first.step_time_missing,
+    });
+    var st = testUiState(1280, 720, .{}, 1.0);
+    st.step_index = pb.current_step;
+    st.total_steps = pb.total_steps;
+    st.layers = rows.view();
+    st.layer_count = rows.count;
+    st.step_time = hud.step_time;
+    st.step_time_float32 = hud.step_time_float32;
+    st.step_time_missing = hud.step_time_missing;
+    st.timeline_time = union_time;
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings(bar, ui_state.timelineValueText(&buf, st));
+    // No step line with one layer.
+    const shown = ui_state.activeLayerStepLine(&buf, st) orelse return std.testing.expectEqualStrings(line, "");
+    try std.testing.expectEqualStrings(line, shown[std.mem.lastIndexOf(u8, shown, "t=").? + 2 ..]);
+}
+
+test "028 US5: with more than 4,096 times, going back to step sync keeps the step of the active layer (FR-010)" {
+    var t: Test027 = undefined;
+    // `a` ends at the time 2,099, and `b` runs from 1,500.5 to 3,599.5.
+    try test028InitPvds(&t, 2100, 1500.5);
+    defer t.deinit();
+    try t.do(.{ .layer_set_active = t.layer(0).id });
+    try t.startTimeSync(.pvd);
+    try t.expectTotal(4200, false);
+    try t.show(3500);
+    try t.expectTimeStays(3500, 2900.5);
+    try t.expectDrawn(0, 2099);
+    try t.expectDrawn(1, 1400);
+
+    try t.do(.{ .set_time_sync = .step_index });
+    try t.settle();
+    try std.testing.expectEqual(@as(u32, 2099), t.env.ctrl.latestParams().step);
+    try t.expectTotal(2100, false);
+    try t.expectDrawn(0, 2099);
+    try t.expectDrawn(1, 2099);
+}
+
+test "028 US7-4/US7-5: with time sync, the playback bar shows the time of the timeline whichever layer is active (FR-016)" {
+    const Case = struct { start_b: f64, bar: []const []const u8, a: []const []const u8, b: []const []const u8 };
+    for ([_]Case{
+        // `b` between the times of `a` (US7-4).
+        .{
+            .start_b = 0.5,
+            .bar = &.{ "0", "0.5", "1", "1.5", "2", "2.5", "3", "3.5" },
+            .a = &.{ "0", "0", "1", "1", "2", "2", "3", "3" },
+            .b = &.{ "—", "0.5", "0.5", "1.5", "1.5", "2.5", "2.5", "3.5" },
+        },
+        // `b` starts late, at the time 2 of `a` (US7-5).
+        .{
+            .start_b = 2.0,
+            .bar = &.{ "0", "1", "2", "3", "4", "5" },
+            .a = &.{ "0", "1", "2", "3", "3", "3" },
+            .b = &.{ "—", "—", "2", "3", "4", "5" },
+        },
+    }) |case| {
+        var t: Test027 = undefined;
+        try test028InitPvds(&t, 4, case.start_b);
+        defer t.deinit();
+        try t.startTimeSync(.pvd);
+        try t.expectTotal(@intCast(case.bar.len), false);
+        for (case.bar, case.a, case.b, 0..) |bar, a, b, step| {
+            try test028ExpectShown(&t, 0, @intCast(step), bar, a);
+            try test028ExpectShown(&t, 1, @intCast(step), bar, b);
+        }
+    }
+}
+
+test "028 US7: with time sync, the playback bar of a layer without the time axis shows the time of the timeline (FR-016)" {
+    var t: Test027 = undefined;
+    // `a` has the times 0.1, 0.2, 0.3 and `b` none.
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 1, 2, 3 }, .kind = .timed }, .{ .name = "b", .steps = &.{ 4, 5, 6, 7 } } });
+    defer t.deinit();
+    try t.startTimeSync(.timed);
+    try t.expectTotal(3, false);
+    for ([_][]const u8{ "0.1", "0.2", "0.3" }, 0..) |time, step| {
+        try test028ExpectShown(&t, 0, @intCast(step), time, time);
+        try test028ExpectShown(&t, 1, @intCast(step), time, "—");
+    }
+}
+
+test "028 US7-6: with step sync, the playback bar shows the time of the active layer as before (FR-016)" {
+    var t: Test027 = undefined;
+    try test028InitPvds(&t, 4, 0.5);
+    defer t.deinit();
+    for ([_][]const u8{ "0", "1", "2", "3" }, [_][]const u8{ "0.5", "1.5", "2.5", "3.5" }, 0..) |a, b, step| {
+        try test028ExpectShown(&t, 0, @intCast(step), a, a);
+        try test028ExpectShown(&t, 1, @intCast(step), b, b);
+    }
+}
+
+test "028 US7-6: with one layer, the playback bar shows a Float32 time as before (FR-016)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]layer_manager.TimeSyncMode{ .step_index, .time_value }) |sync| {
+        var t: Test027 = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer t.tmp.cleanup();
+        try t.tmp.dir.createDirPath(io, "f");
+        for ([_]f64{ 0.1, 0.3, 0.7 }, 0..) |time, k| {
+            const xml = try dataset_sequence.test013TimeVtuAlloc(gpa, "Float32", time);
+            defer gpa.free(xml);
+            var name_buf: [32]u8 = undefined;
+            try t.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buf, "f/s_{d}.vtu", .{k}), .data = xml });
+        }
+        const path = try t.pathAlloc(.{ .name = "f", .steps = &.{} });
+        defer gpa.free(path);
+        try t.env.init(io, gpa, &.{path});
+        defer t.env.deinit();
+        defer t.host.dropUndo(gpa);
+        try t.settle();
+        try t.do(.scan_time_sources);
+        try t.settle();
+        try t.chooseTimeAxis("TimeValue");
+        try t.do(.{ .set_time_sync = sync });
+        try t.settle();
+        for ([_][]const u8{ "0.1", "0.3", "0.7" }, 0..) |time, step| {
+            try test028ExpectShown(&t, 0, @intCast(step), time, "");
+            try std.testing.expect(t.layer(0).stats.step_time_float32);
+        }
+    }
 }

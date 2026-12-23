@@ -40,7 +40,7 @@
   - `--time-sync` だけなら警告が出ない。`--layout` なら出る。
 - US4（MCP。開始前・時刻なし・有限でない時刻）
   - late を隠して見せ直したあとの、共通の色の範囲。
-  - 開始前の late と、時刻を持たない plain を選んだときの、`step_time`（`null`）と SVG の「—」。レイヤー 0 とそれ以外の両方。PNG は、渡す値（`snapshotHudFields`）で見る。
+  - 開始前の late と、時刻を持たない plain を選んだときの、`step_time`（`null`）と SVG の「—」。レイヤー 0 とそれ以外の両方。PNG は、渡す値（`snapshotUiState`）で見る。
   - 時刻 2 から 0 に戻したときと、初めから 0 のときの `layer_stats` が同じ。
   - NaN・無限大・負の無限大の文字。1.5 が丸めずに出る。
 - US5

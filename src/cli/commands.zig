@@ -1339,8 +1339,11 @@ fn runView(
         try stderr.flush();
         return 2;
     }
-    // The offscreen renderer below draws raw slots without `LayerManager`.
-    if (cmp.hasSettings()) {
+    // Of the comparison flags, only `--time-sync` applies here, and as in `zvr export`
+    // only with `--layer`; it is never warned about (`028` FR-005).
+    var not_applied = cmp;
+    not_applied.config.time_sync = .step_index;
+    if (not_applied.hasSettings()) {
         try stderr.writeAll("warning: comparison flags (--layout, --color-scale, --compare-hud, --layer-*, --auto-space-x) are not applied to view --headless; use zvr export\n");
         try stderr.flush();
     }
@@ -1350,20 +1353,50 @@ fn runView(
     const off_w: u32 = if (width_set) width else 320;
     const off_h: u32 = if (height_set) height else 240;
 
-    var seq = (if (paths.items.len >= 2)
-        dataset_sequence.DatasetSequence.openPaths(io, gpa, paths.items)
-    else
-        dataset_sequence.DatasetSequence.open(io, gpa, input_path)) catch |err| {
-        try stderr.print("error: failed to load '{s}': {s}\n", .{ input_path, @errorName(err) });
-        try stderr.flush();
-        return 1;
-    };
-    defer seq.deinit();
-    if (disp.time_var) |tv| {
-        if (!try selectTimeVariable(io, &seq, tv, stderr)) return 2;
+    // With `--layer`, the time flags decide the steps as for `export` (`028` FR-005).
+    const layered = layer_paths.items.len > 0;
+    var lm: layer_manager.LayerManager = .{};
+    defer lm.deinit(gpa);
+    var single_seq: ?dataset_sequence.DatasetSequence = null;
+    defer if (single_seq) |*s| s.deinit();
+    if (layered) {
+        _ = lm.addFromPaths(io, gpa, paths.items, null) catch |err| {
+            try stderr.print("error: failed to load '{s}': {s}\n", .{ input_path, @errorName(err) });
+            try stderr.flush();
+            return 1;
+        };
+        for (layer_paths.items) |layer_path| {
+            const one_path = [_][]const u8{layer_path};
+            _ = lm.addFromPaths(io, gpa, &one_path, null) catch |err| {
+                try stderr.print("error: failed to open layer '{s}': {s}\n", .{ layer_path, @errorName(err) });
+                try stderr.flush();
+                return 1;
+            };
+        }
+        lm.comparison.time_sync = cmp.config.time_sync;
+        if (disp.time_var) |tv| {
+            if (!try selectTimeVariableForLayers(io, gpa, &lm, tv, stderr)) return 2;
+        } else {
+            try lm.rebuildTimeTimeline(gpa);
+        }
+    } else {
+        single_seq = (if (paths.items.len >= 2)
+            dataset_sequence.DatasetSequence.openPaths(io, gpa, paths.items)
+        else
+            dataset_sequence.DatasetSequence.open(io, gpa, input_path)) catch |err| {
+            try stderr.print("error: failed to load '{s}': {s}\n", .{ input_path, @errorName(err) });
+            try stderr.flush();
+            return 1;
+        };
+        if (disp.time_var) |tv| {
+            if (!try selectTimeVariable(io, &single_seq.?, tv, stderr)) return 2;
+        }
     }
+    const seq: *dataset_sequence.DatasetSequence = if (layered) &lm.layers.items[0].seq else &single_seq.?;
+    // `null`: the base layer has not started at the first time.
+    const base_step: ?u32 = if (layered) lm.resolveLocalStep(0, 0) else 0;
 
-    var loaded = loadMeshFromSequenceStep(io, gpa, &seq, 0) catch |err| {
+    var loaded = loadMeshFromSequenceStep(io, gpa, seq, base_step orelse 0) catch |err| {
         try stderr.print("error: failed to load '{s}': {s}\n", .{ input_path, @errorName(err) });
         try stderr.flush();
         return 1;
@@ -1373,13 +1406,6 @@ fn runView(
     if (disp.scalar) |spec| {
         disp.display.active_scalar_idx = (try applyScalarSpec(gpa, &loaded.mesh, spec, stderr)) orelse return 2;
     }
-
-    const bbox = loaded.mesh.computeBoundingBox();
-    const center = bbox.center();
-    const ext = bbox.extent();
-    const axis_idx: usize = @intFromEnum(axis);
-    const default_pos = center[axis_idx];
-    const target_pos = pos orelse default_pos;
 
     var vk_ctx = vk_context.VkContext.init(gpa, .{
         .enable_validation = true,
@@ -1398,15 +1424,19 @@ fn runView(
     _ = vk_ctx.setDisplayConfig(disp.display);
     try vk_ctx.uploadSoaMesh(gpa, &loaded.mesh);
 
-    // `--layer` overlays: step 0 of each goes into slots 1.. and is drawn with the base.
+    // The slice goes through the first layer drawn.
+    var drawn_bbox: ?soa.BoundingBox = null;
+    if (base_step != null) {
+        drawn_bbox = loaded.mesh.computeBoundingBox();
+    } else {
+        try vk_ctx.setSlotVisible(0, false);
+    }
+
+    // `--layer` overlays go into slots 1.. and are drawn with the base; one that
+    // has not started at the first time is not drawn.
     for (layer_paths.items, 1..) |layer_path, slot| {
-        var layer_seq = dataset_sequence.DatasetSequence.open(io, gpa, layer_path) catch |err| {
-            try stderr.print("error: failed to open layer '{s}': {s}\n", .{ layer_path, @errorName(err) });
-            try stderr.flush();
-            return 1;
-        };
-        defer layer_seq.deinit();
-        var layer_mesh = layer_seq.loadStepMesh(io, gpa, 0) catch |err| {
+        const step = lm.resolveLocalStep(slot, 0) orelse continue;
+        var layer_mesh = lm.layers.items[slot].seq.loadStepMesh(io, gpa, step) catch |err| {
             try stderr.print("error: failed to load layer '{s}': {s}\n", .{ layer_path, @errorName(err) });
             try stderr.flush();
             return 1;
@@ -1414,7 +1444,15 @@ fn runView(
         defer layer_mesh.deinit(gpa);
         try vk_ctx.ensureSlotCount(slot + 1);
         try vk_ctx.uploadSoaMeshToSlot(gpa, slot, &layer_mesh);
+        if (drawn_bbox == null) drawn_bbox = layer_mesh.computeBoundingBox();
     }
+
+    const bbox = drawn_bbox orelse loaded.mesh.computeBoundingBox();
+    const center = bbox.center();
+    const ext = bbox.extent();
+    const axis_idx: usize = @intFromEnum(axis);
+    const default_pos = center[axis_idx];
+    const target_pos = pos orelse default_pos;
 
     const initial_pos = SliceJobPos{
         .axis = axis,
@@ -1540,7 +1578,7 @@ fn runView(
             @tagName(disp.display.representation),
             @tagName(disp.display.theme),
             mcp_server.backgroundLabel(&bg_buf, disp.display),
-            seq.timeAxis().name,
+            if (layered) shownTimeAxisName(&lm) else seq.timeAxis().name,
         },
     );
     if (disp.scalar) |spec| {
@@ -1818,13 +1856,6 @@ fn runExport(
             };
         }
         cmp.applyToManager(&lm);
-        if (cmp.auto_space_x) {
-            autoSpaceLayersAtStep(io, gpa, &lm, cfg.step) catch |err| {
-                try stderr.print("error: --auto-space-x failed to load a layer: {s}\n", .{@errorName(err)});
-                try stderr.flush();
-                return 1;
-            };
-        }
         cfg.layers = &lm;
     } else {
         single_seq = dataset_sequence.DatasetSequence.open(io, gpa, input_path) catch |err| {
@@ -1845,6 +1876,14 @@ fn runExport(
         }
     } else if (layered) {
         try lm.rebuildTimeTimeline(gpa);
+    }
+    // After the time flags, so the steps measured are the ones drawn (`028` FR-012).
+    if (layered and cmp.auto_space_x) {
+        autoSpaceLayersAtStep(io, gpa, &lm, cfg.step) catch |err| {
+            try stderr.print("error: --auto-space-x failed to load a layer: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            return 1;
+        };
     }
 
     // The shared timeline of all layers (`globalTotalSteps` handles both `step_index` and `time_value`).
@@ -2002,6 +2041,15 @@ fn runExport(
     if (layered) try stdout.print("layers:            {d}\n", .{lm.layerCount()});
     try stdout.flush();
     return if (val_errors == 0) 0 else 1;
+}
+
+/// Name of the time axis `--time-var` chose: that of the first layer that has
+/// it (`028` FR-012). Without `--time-var` it is the axis of layer 0.
+fn shownTimeAxisName(lm: *const layer_manager.LayerManager) []const u8 {
+    for (lm.layers.items) |*layer| {
+        if (!layer.time_axis_missing) return layer.seq.timeAxis().name;
+    }
+    return dataset_sequence.sequence_index_name;
 }
 
 /// Writes the three lines of `contracts/cli-and-mcp.md` 1.1 for a video that
@@ -4808,4 +4856,367 @@ test "018 FR-001/FR-002/FR-003 (CLI): inspect unrounded Float32/non-finite time 
     err_aw.clearRetainingCapacity();
     const exp_rc = try run(io, gpa, &.{ "zvr", "export", plain_path, "--layer", f32_dir, "--time-var", "TimeValue", "--time-sync", "time", "-o", out_png, "--software", "--width", "64", "--height", "64" }, &out_aw.writer, &err_aw.writer);
     try std.testing.expectEqual(@as(u8, 0), exp_rc);
+}
+
+/// One step of a `028` test series: a tetrahedron of the extents `dims` at
+/// `origin` with the `TimeValue` `time` (`null`: no time).
+const T028Step = struct {
+    time: ?f64,
+    dims: [3]f32,
+    origin: [3]f32 = .{ 0, 0, 0 },
+};
+
+// No two steps have the same shape, so an image names the step drawn. `late`
+// is larger than the others and off their center, so it changes the camera and
+// the slice wherever it is counted in.
+const t028_early = [_]T028Step{
+    .{ .time = 0, .dims = .{ 1, 1, 1 } },
+    .{ .time = 1, .dims = .{ 1, 1.5, 1 } },
+    .{ .time = 2, .dims = .{ 1, 2, 1.5 } },
+};
+const t028_late = [_]T028Step{
+    .{ .time = 1, .dims = .{ 3, 2, 1 }, .origin = .{ 2, 0, 3 } },
+    .{ .time = 2, .dims = .{ 3, 1, 2 }, .origin = .{ 2, 0, 3 } },
+};
+const t028_plain = [_]T028Step{
+    .{ .time = null, .dims = .{ 1, 2, 1 } },
+    .{ .time = null, .dims = .{ 2, 1, 1 } },
+};
+const t028_a = [_]T028Step{
+    .{ .time = 0, .dims = .{ 1, 1, 2 } },
+    .{ .time = 1, .dims = .{ 2, 2, 1 } },
+};
+/// The times are out of order: the earliest one is step 1.
+const t028_unord = [_]T028Step{
+    .{ .time = 2, .dims = .{ 1.5, 1, 1 } },
+    .{ .time = 0, .dims = .{ 1, 1.5, 2 } },
+    .{ .time = 1, .dims = .{ 2, 1, 1.5 } },
+};
+const t028_shrink = [_]T028Step{
+    .{ .time = 0.5, .dims = .{ 8, 1, 1 } },
+    .{ .time = 1.5, .dims = .{ 4, 1, 1 } },
+    .{ .time = 2.5, .dims = .{ 1, 1, 1 } },
+};
+const t028_a4 = [_]T028Step{
+    .{ .time = 0, .dims = .{ 1, 1, 1 } },
+    .{ .time = 1, .dims = .{ 2, 1, 1 } },
+    .{ .time = 2, .dims = .{ 1, 2, 1 } },
+    .{ .time = 3, .dims = .{ 1, 1, 2 } },
+};
+
+const T028Out = struct {
+    rc: u8,
+    stdout: []const u8,
+    stderr: []const u8,
+    /// The file written; empty when there is none.
+    file: []const u8,
+};
+
+/// The `028` test series in a temporary folder, and the commands run on them.
+const T028Fixture = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    tmp_dir: []const u8,
+
+    fn init(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator) !T028Fixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp_dir = try arena.dupe(u8, dir_buf[0..try tmp.dir.realPath(io, &dir_buf)]);
+        const self: T028Fixture = .{ .io = io, .gpa = gpa, .arena = arena, .tmp = tmp, .tmp_dir = tmp_dir };
+        try self.writeSeries("early", &t028_early);
+        try self.writeSeries("late", &t028_late);
+        try self.writeSeries("plain", &t028_plain);
+        try self.writeSeries("a", &t028_a);
+        try self.writeSeries("unord", &t028_unord);
+        try self.writeSeries("shrink", &t028_shrink);
+        try self.writeSeries("a4", &t028_a4);
+        // Folders with only the file that is to be drawn (SC-003).
+        try self.writeSeries("early0", t028_early[0..1]);
+        try self.writeSeries("plain0", t028_plain[0..1]);
+        try self.writeSeries("a0", t028_a[0..1]);
+        try self.writeSeries("unord0", t028_unord[0..1]);
+        try self.writeSeries("unord1", t028_unord[1..2]);
+        return self;
+    }
+
+    fn deinit(self: *T028Fixture) void {
+        self.tmp.cleanup();
+    }
+
+    /// Writes `steps` as the VTU files `<sub>/s_000.vtu`, ...
+    fn writeSeries(self: T028Fixture, sub: []const u8, steps: []const T028Step) !void {
+        try self.tmp.dir.createDirPath(self.io, sub);
+        for (steps, 0..) |s, k| {
+            const field = if (s.time) |t|
+                try std.fmt.allocPrint(self.arena, "<FieldData><DataArray type=\"Float64\" Name=\"TimeValue\" NumberOfTuples=\"1\" format=\"ascii\">{d}</DataArray></FieldData>", .{t})
+            else
+                "";
+            const o = s.origin;
+            const text = try std.fmt.allocPrint(self.arena,
+                \\<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>{s}
+                \\<Piece NumberOfPoints="4" NumberOfCells="1">
+                \\<PointData Scalars="p"><DataArray type="Float32" Name="p" format="ascii">1 2 3 4</DataArray></PointData>
+                \\<Points><DataArray type="Float32" NumberOfComponents="3" format="ascii">{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}</DataArray></Points>
+                \\<Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 2 3</DataArray><DataArray type="Int32" Name="offsets" format="ascii">4</DataArray><DataArray type="UInt8" Name="types" format="ascii">10</DataArray></Cells>
+                \\</Piece></UnstructuredGrid></VTKFile>
+                \\
+            , .{
+                field,
+                o[0],
+                o[1],
+                o[2],
+                o[0] + s.dims[0],
+                o[1],
+                o[2],
+                o[0],
+                o[1] + s.dims[1],
+                o[2],
+                o[0],
+                o[1],
+                o[2] + s.dims[2],
+            });
+            const name = try std.fmt.allocPrint(self.arena, "{s}/s_{d:0>3}.vtu", .{ sub, k });
+            try self.tmp.dir.writeFile(self.io, .{ .sub_path = name, .data = text });
+        }
+    }
+
+    fn path(self: T028Fixture, sub: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, "{s}/{s}", .{ self.tmp_dir, sub });
+    }
+
+    /// Runs `zvr <argv>` and reads `<tmp>/<out_sub>`.
+    fn runZvr(self: T028Fixture, argv: []const []const u8, out_sub: []const u8) !T028Out {
+        self.tmp.dir.deleteFile(self.io, out_sub) catch {};
+        var out_aw: std.Io.Writer.Allocating = .init(self.arena);
+        var err_aw: std.Io.Writer.Allocating = .init(self.arena);
+        const rc = try run(self.io, self.gpa, argv, &out_aw.writer, &err_aw.writer);
+        const file = self.tmp.dir.readFileAlloc(self.io, out_sub, self.arena, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return err,
+        };
+        return .{ .rc = rc, .stdout = out_aw.written(), .stderr = err_aw.written(), .file = file };
+    }
+
+    /// `zvr view <args> --headless` drawing one 96x96 frame into a PPM.
+    fn view(self: T028Fixture, args: []const []const u8) !T028Out {
+        const argv = try std.mem.concat(self.arena, []const u8, &.{
+            &.{ "zvr", "view" },
+            args,
+            &.{ "--headless", "--software", "--width", "96", "--height", "96", "--frames", "1", "--out", try self.path("view.ppm") },
+        });
+        return self.runZvr(argv, "view.ppm");
+    }
+
+    /// `zvr export <args> --mode snapshot --no-hud` into a 128x96 PNG.
+    fn exportPng(self: T028Fixture, args: []const []const u8) !T028Out {
+        const argv = try std.mem.concat(self.arena, []const u8, &.{
+            &.{ "zvr", "export" },
+            args,
+            &.{ "--mode", "snapshot", "--no-hud", "--software", "--width", "128", "--height", "96", "-o", try self.path("export.png") },
+        });
+        return self.runZvr(argv, "export.png");
+    }
+};
+
+/// `got` succeeded without validation errors and wrote the bytes of `want`.
+fn t028ExpectSameFile(name: []const u8, want: T028Out, got: T028Out) !void {
+    if (got.rc == 0 and want.rc == 0 and want.file.len > 0 and std.mem.eql(u8, want.file, got.file) and
+        std.mem.indexOf(u8, got.stdout, "validation_errors: 0\n") != null) return;
+    std.debug.print("028 {s}: exit {d} (want {d}), file 0x{x:0>16} (want 0x{x:0>16})\nstdout: {s}\nstderr: {s}\n", .{
+        name,                              got.rc,                             want.rc,
+        std.hash.Wyhash.hash(0, got.file), std.hash.Wyhash.hash(0, want.file), got.stdout,
+        got.stderr,
+    });
+    return error.TestUnexpectedResult;
+}
+
+const t028_time_variable_line = "time_variable:     TimeValue\n";
+const t028_warning = "warning: comparison flags (--layout, --color-scale, --compare-hud, --layer-*, --auto-space-x) are not applied to view --headless; use zvr export\n";
+
+test "028 US3-1 (CLI): view --headless takes --time-var for every layer, names the chosen axis, and exits as export does (FR-005, FR-012, SC-003)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var fx = try T028Fixture.init(std.testing.io, gpa, arena_state.allocator());
+    defer fx.deinit();
+    const plain = try fx.path("plain");
+    const a = try fx.path("a");
+
+    // Only the second layer has `TimeValue`; with step sync both draw their first file.
+    const want = try fx.view(&.{ try fx.path("plain0"), "--layer", try fx.path("a0") });
+    const got = try fx.view(&.{ plain, "--layer", a, "--time-var", "TimeValue" });
+    try t028ExpectSameFile("plain + a", want, got);
+    try std.testing.expectEqualStrings("", got.stderr);
+    try std.testing.expect(std.mem.indexOf(u8, got.stdout, t028_time_variable_line) != null);
+    try std.testing.expectEqual(got.rc, (try fx.exportPng(&.{ plain, "--layer", a, "--time-var", "TimeValue" })).rc);
+
+    // The first layer has it: as before.
+    const a_first = try fx.view(&.{ a, "--layer", plain, "--time-var", "TimeValue" });
+    try std.testing.expectEqual(@as(u8, 0), a_first.rc);
+    try std.testing.expect(std.mem.indexOf(u8, a_first.stdout, t028_time_variable_line) != null);
+
+    // No layer has the name.
+    const none = try fx.view(&.{ plain, "--layer", a, "--time-var", "nosuch" });
+    try std.testing.expectEqual(@as(u8, 2), none.rc);
+    try std.testing.expectEqualStrings("error: unknown time variable 'nosuch'\n", none.stderr);
+    try std.testing.expectEqualStrings("", none.file);
+    const none_export = try fx.exportPng(&.{ plain, "--layer", a, "--time-var", "nosuch" });
+    try std.testing.expectEqual(none.rc, none_export.rc);
+    try std.testing.expectEqualStrings(none.stderr, none_export.stderr);
+}
+
+test "028 US3-2 (CLI): view --headless --time-sync time draws the earliest time without a layer not yet started, as export does (FR-005, SC-003)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var fx = try T028Fixture.init(std.testing.io, gpa, arena_state.allocator());
+    defer fx.deinit();
+    const early = try fx.path("early");
+    const late = try fx.path("late");
+    const unord = try fx.path("unord");
+    const early0 = try fx.path("early0");
+    const unord1 = try fx.path("unord1");
+    const time_flags = [_][]const u8{ "--time-var", "TimeValue", "--time-sync", "time" };
+
+    // The images compared with: each draws something, and no two are the same.
+    const want_early0 = try fx.view(&.{early0});
+    const want_unord0 = try fx.view(&.{try fx.path("unord0")});
+    const want_unord1 = try fx.view(&.{unord1});
+    const want_early0_a0 = try fx.view(&.{ early0, "--layer", try fx.path("a0") });
+    const wants = [_]T028Out{ want_early0, want_unord0, want_unord1, want_early0_a0 };
+    for (wants, 0..) |w, i| {
+        try std.testing.expectEqual(@as(u8, 0), w.rc);
+        try std.testing.expect((try t052PpmEdgeInk(w.file)).all > 0);
+        for (wants[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, w.file, other.file));
+    }
+
+    const Case = struct { name: []const u8, base: []const u8, layers: []const []const u8, want: T028Out, only: []const u8 };
+    const cases = [_]Case{
+        // `late` starts at time 1 and is not drawn at time 0.
+        .{ .name = "early + late", .base = early, .layers = &.{ "--layer", late }, .want = want_early0, .only = early0 },
+        // First, it leaves the camera and the slice to `early`.
+        .{ .name = "late + early", .base = late, .layers = &.{ "--layer", early }, .want = want_early0, .only = early0 },
+        // The earliest time of `unord` is its step 1.
+        .{ .name = "unord + late", .base = unord, .layers = &.{ "--layer", late }, .want = want_unord1, .only = unord1 },
+    };
+    for (cases) |c| {
+        const args = try std.mem.concat(fx.arena, []const u8, &.{ &.{c.base}, c.layers, &time_flags });
+        const got = try fx.view(args);
+        try t028ExpectSameFile(c.name, c.want, got);
+        try std.testing.expectEqualStrings("", got.stderr);
+        try std.testing.expect(std.mem.indexOf(u8, got.stdout, t028_time_variable_line) != null);
+        // `export` draws the same file only.
+        try t028ExpectSameFile(c.name, try fx.exportPng(&.{c.only}), try fx.exportPng(args));
+    }
+
+    // A layer not yet started between two that are drawn.
+    const three = try fx.view(&.{ early, "--layer", late, "--layer", try fx.path("a"), "--time-var", "TimeValue", "--time-sync", "time" });
+    try t028ExpectSameFile("early + late + a", want_early0_a0, three);
+
+    // Without `--layer` the first file is drawn, as before.
+    const single = try fx.view(&.{ unord, "--time-var", "TimeValue", "--time-sync", "time" });
+    try t028ExpectSameFile("unord", want_unord0, single);
+}
+
+// Taken before the `028` change (`sc011_3NormalizeAlloc` for the stdout).
+const t028_step_ppm: u64 = 0xfb02e1359baaf6d1;
+const t028_step_stdout: u64 = 0x4dab0ab9e9e327a3;
+const t028_no_time_var_stdout: u64 = 0xd93388107d91d7be;
+const t028_late_first_ppm: u64 = 0x22c5037b0bcd4893;
+const t028_late_first_stdout: u64 = 0x15b88af41c4ad9d0;
+const t028_single_ppm: u64 = 0x86479ca569212eb7;
+const t028_single_stdout: u64 = 0x7823a04b19065486;
+
+test "028 US3-3 (CLI): view --headless with --time-sync step, without it, and without --layer keeps the image and the output (FR-005, FR-013)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var fx = try T028Fixture.init(std.testing.io, gpa, arena_state.allocator());
+    defer fx.deinit();
+    const early = try fx.path("early");
+    const late = try fx.path("late");
+
+    const Case = struct { name: []const u8, args: []const []const u8, ppm: u64, stdout: u64 };
+    const cases = [_]Case{
+        .{ .name = "step", .args = &.{ early, "--layer", late, "--time-var", "TimeValue", "--time-sync", "step" }, .ppm = t028_step_ppm, .stdout = t028_step_stdout },
+        .{ .name = "no --time-sync", .args = &.{ early, "--layer", late, "--time-var", "TimeValue" }, .ppm = t028_step_ppm, .stdout = t028_step_stdout },
+        .{ .name = "no --time-var", .args = &.{ early, "--layer", late }, .ppm = t028_step_ppm, .stdout = t028_no_time_var_stdout },
+        .{ .name = "late first", .args = &.{ late, "--layer", early, "--time-var", "TimeValue" }, .ppm = t028_late_first_ppm, .stdout = t028_late_first_stdout },
+        .{ .name = "no --layer", .args = &.{ try fx.path("unord"), "--time-var", "TimeValue", "--time-sync", "time" }, .ppm = t028_single_ppm, .stdout = t028_single_stdout },
+    };
+    var mismatch = false;
+    for (cases) |c| {
+        const got = try fx.view(c.args);
+        try std.testing.expectEqual(@as(u8, 0), got.rc);
+        const stdout = try sc011_3NormalizeAlloc(fx.arena, got.stdout, fx.tmp_dir);
+        const got_ppm = std.hash.Wyhash.hash(0, got.file);
+        const got_stdout = std.hash.Wyhash.hash(0, stdout);
+        if (got_ppm != c.ppm or got_stdout != c.stdout) {
+            std.debug.print("028 US3-3 {s}: ppm 0x{x:0>16} (want 0x{x:0>16}), stdout 0x{x:0>16} (want 0x{x:0>16})\n{s}\n", .{ c.name, got_ppm, c.ppm, got_stdout, c.stdout, stdout });
+            mismatch = true;
+        }
+    }
+    try std.testing.expect(!mismatch);
+}
+
+test "028 US3-4 (CLI): view --headless warns for the comparison flags it does not apply, not for --time-sync (FR-005)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var fx = try T028Fixture.init(std.testing.io, gpa, arena_state.allocator());
+    defer fx.deinit();
+    const early = try fx.path("early");
+    const late = try fx.path("late");
+
+    const Case = struct { args: []const []const u8, stderr: []const u8 };
+    const cases = [_]Case{
+        .{ .args = &.{ early, "--layer", late, "--time-sync", "time" }, .stderr = "" },
+        .{ .args = &.{ early, "--layer", late, "--time-sync", "step" }, .stderr = "" },
+        .{ .args = &.{ early, "--time-sync", "time" }, .stderr = "" },
+        .{ .args = &.{ early, "--layer", late, "--layout", "side-by-side" }, .stderr = t028_warning },
+        .{ .args = &.{ early, "--layer", late, "--time-sync", "time", "--auto-space-x" }, .stderr = t028_warning },
+        .{ .args = &.{ early, "--layer", late, "--time-sync", "time", "--layer-opacity", "1:0.5" }, .stderr = t028_warning },
+    };
+    for (cases) |c| {
+        const got = try fx.view(c.args);
+        try std.testing.expectEqual(@as(u8, 0), got.rc);
+        try std.testing.expectEqualStrings(c.stderr, got.stderr);
+    }
+}
+
+// Taken before the `028` change.
+const t028_no_auto_space_png: u64 = 0x4acb9c4eaeaa5a0d;
+
+test "028 US7-1 (CLI): export --auto-space-x measures the steps the time flags draw (FR-012, FR-013)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var fx = try T028Fixture.init(std.testing.io, gpa, arena_state.allocator());
+    defer fx.deinit();
+    const shrink = try fx.path("shrink");
+    const a4 = try fx.path("a4");
+
+    const timed = [_][]const u8{ shrink, "--layer", a4, "--time-var", "TimeValue", "--time-sync", "time", "--step", "2" };
+
+    // Without `--auto-space-x` the file does not change.
+    const no_auto = try fx.exportPng(&timed);
+    try std.testing.expectEqual(@as(u8, 0), no_auto.rc);
+    try std.testing.expectEqual(t028_no_auto_space_png, std.hash.Wyhash.hash(0, no_auto.file));
+
+    // Step 2 of the times 0, 0.5, 1, .. is time 1: `shrink` draws its step 0
+    // (x 0..8) and `a4` its step 1 (x 0..2). `autoSpaceLayersX` centers the first
+    // layer (-4..4) and leaves a quarter of the second one's width as the gap
+    // (4.5..6.5), so the two do not overlap. Measured at step 2 of each (both
+    // 1 wide), `a4` would be at 0.75..2.75, inside `shrink` at -0.5..7.5.
+    const want = try fx.exportPng(&(timed ++ [_][]const u8{ "--layer-offset", "0:-4,0,0", "--layer-offset", "1:4.5,0,0" }));
+    try t028ExpectSameFile("--auto-space-x, time", want, try fx.exportPng(&(timed ++ [_][]const u8{"--auto-space-x"})));
+
+    // With step sync the same steps are measured as before.
+    const stepped = [_][]const u8{ shrink, "--layer", a4, "--step", "2" };
+    const want_step = try fx.exportPng(&(stepped ++ [_][]const u8{ "--layer-offset", "0:-0.5,0,0", "--layer-offset", "1:0.75,0,0" }));
+    try t028ExpectSameFile("--auto-space-x, step", want_step, try fx.exportPng(&(stepped ++ [_][]const u8{"--auto-space-x"})));
+    try std.testing.expect(!std.mem.eql(u8, want.file, want_step.file));
 }

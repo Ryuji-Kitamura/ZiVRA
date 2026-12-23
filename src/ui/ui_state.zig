@@ -677,6 +677,9 @@ pub const UiSnapshotState = struct {
     /// The layer of `step_time` has no time of the chosen axis and steps by
     /// its order (`LayerStats.step_time_missing`, `013` FR-032): 「t=—」.
     step_time_missing: bool = false,
+    /// With time sync, the time of `step_index` on the shared timeline: the
+    /// 「=値」 of the playback bar, whichever layer is active (`028` FR-016).
+    timeline_time: ?f64 = null,
     is_playing: bool,
     loop_enabled: bool,
     fps: f32,
@@ -848,6 +851,13 @@ pub fn stepTimeText(buf: []u8, t: f64, float32: bool) []const u8 {
 pub fn stepTimeShown(buf: []u8, t: f64, float32: bool, missing: bool) []const u8 {
     if (missing) return "—";
     return stepTimeText(buf, t, float32);
+}
+
+/// The time after 「=」 on the playback bar: `timeline_time` (`028` FR-016),
+/// or without it `step_time` as `stepTimeShown` has it.
+pub fn timelineValueText(buf: []u8, state: UiSnapshotState) []const u8 {
+    if (state.timeline_time) |time| return stepTimeText(buf, time, false);
+    return stepTimeShown(buf, state.step_time, state.step_time_float32, state.step_time_missing);
 }
 
 /// Right-HUD line with the active layer's own step position and time,

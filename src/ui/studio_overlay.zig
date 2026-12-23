@@ -6751,7 +6751,7 @@ pub const StudioOverlay = struct {
         try self.emitDropdownButton(drop, .time_axis, timelineAxisLabel(state), false);
         var value_buf: [48]u8 = undefined;
         var t_buf: [40]u8 = undefined;
-        const value_str = std.fmt.bufPrint(&value_buf, "={s}", .{stepTimeShown(&t_buf, state.step_time, state.step_time_float32, state.step_time_missing)}) catch "";
+        const value_str = std.fmt.bufPrint(&value_buf, "={s}", .{ui_state.timelineValueText(&t_buf, state)}) catch "";
         var value_trunc: [48]u8 = undefined;
         const value_r = timelineValueRect(bar, state);
         try self.emitTextVCenteredLeft(value_r, 0.0, try truncateRightUtf8(self, value_str, value_r.w, 13, true, &value_trunc), 13, t.text_primary, true);
@@ -21264,4 +21264,52 @@ test "014 FR-001: the HUD caption without data says ZiVRA" {
     const all = Rect{ .x = 0, .y = 0, .w = 100000, .h = 100000 };
     try std.testing.expect(try t061TextIn(&overlay, verts, all, "ZiVRA", 14, true));
     try std.testing.expect(!try t061TextIn(&overlay, verts, all, "P3", 14, true));
+}
+
+test "028 US7-4: the playback bar shows the time of the timeline, and the step line and the exported caption that of the active layer (FR-016)" {
+    const gpa = std.testing.allocator;
+    const MappedFile = @import("io").mmap_file.MappedFile;
+    var mf = try MappedFile.open(std.testing.io, "assets/fonts/gen-interface-jp/GenInterfaceJP-Medium.ttf");
+    defer mf.close();
+    const window = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+    // The timeline is at 2.5: `a` shows its step of the time 2, `b` that of 2.5.
+    for (0..2) |active| {
+        errdefer std.debug.print("layer {d} active\n", .{active});
+        var rows = t017_rows;
+        rows[0].stats.step_time = 2.0;
+        rows[0].active = active == 0;
+        rows[1].stats = .{ .vertex_count = 120, .local_step = 1, .step_count = 4, .step_time = 2.5 };
+        rows[1].active = active == 1;
+        var state = t017State(&rows);
+        state.step_time = rows[active].stats.step_time;
+        state.timeline_time = 2.5;
+        var o = try t061Overlay(gpa, mf.data);
+        defer o.deinit();
+        const verts = try o.buildVertices(state);
+        const bar = try t061Region(&o, state, .timeline);
+        try std.testing.expect(try t061TextIn(&o, verts, StudioOverlay.timelineValueRect(bar, state), "=2.5", 13, true));
+        var buf: [96]u8 = undefined;
+        try std.testing.expectEqualStrings(if (active == 0) "ステップ: 3 / 10  t=2" else "ステップ: 2 / 4  t=2.5", activeLayerStepLine(&buf, state).?);
+        const hud = try o.buildExportHudVertices(state, .{});
+        try std.testing.expect(try t061TextIn(&o, hud, window, if (active == 0) "t=2]" else "t=2.5]", 14, true));
+    }
+}
+
+test "028 US7-5/US7-6: the time of the playback bar is that of the timeline when there is one, and as before without it (FR-016)" {
+    var state = t061FullState(1280, 720);
+    var buf: [40]u8 = undefined;
+    // Without it (step sync, or no finite time): `step_time`, as before.
+    state.step_time = @as(f32, 0.1);
+    try std.testing.expectEqualStrings("0.10000000149011612", ui_state.timelineValueText(&buf, state));
+    state.step_time_float32 = true;
+    try std.testing.expectEqualStrings("0.1", ui_state.timelineValueText(&buf, state));
+    state.step_time_missing = true;
+    try std.testing.expectEqualStrings("—", ui_state.timelineValueText(&buf, state));
+    // With it, also for an active layer before its start or without the axis.
+    state.timeline_time = 0.1;
+    try std.testing.expectEqualStrings("0.1", ui_state.timelineValueText(&buf, state));
+    state.timeline_time = 0.0;
+    try std.testing.expectEqualStrings("0", ui_state.timelineValueText(&buf, state));
+    state.timeline_time = 1e40;
+    try std.testing.expectEqualStrings("1e40", ui_state.timelineValueText(&buf, state));
 }

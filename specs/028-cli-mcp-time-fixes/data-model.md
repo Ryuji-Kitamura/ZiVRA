@@ -16,7 +16,7 @@
 - `global_step` は全体のステップ数より小さい。
 - `current_mesh` は、レイヤー 0 の `current_step` のステップのもの。
 - `current_step` は `localStep(0, global_step)`。開始前なら 0。
-- ツールがエラーを返したとき、そろえ方・時刻の軸・`global_step`・`kept_time`・レイヤーの並びと見え方は、呼ぶ前と同じ。
+- ファイルを読めずにツールがエラーを返したとき、そろえ方・時刻の軸・`global_step`・`kept_time`・レイヤーの並びと見え方は、呼ぶ前と同じ。
 
 ## 2. 操作ごとの動き
 
@@ -56,7 +56,7 @@
 
 ## 5. GUI（FR-016 と R7）
 
-- `UiSnapshotState.timeline_time: ?f64`（`src/ui/ui_state.zig`）: 時刻の値でそろえているときの全体の時刻。`src/studio/studio_host.zig` の 2 か所で、`union_time` を渡す。読むのは、再生の帯の「=値」（`src/ui/studio_overlay.zig`）だけ。
+- `UiSnapshotState.timeline_time: ?f64`（`src/ui/ui_state.zig`）: 時刻の値でそろえているときの全体の時刻。`src/studio/studio_host.zig` の 2 か所で、`union_time` を渡す。読むのは、再生の帯の「=値」（`src/ui/studio_overlay.zig`）だけ。文字は `ui_state.zig` の `timelineValueText` が決める（値があれば全体の時刻、無ければ今と同じ `step_time`）。
 - ワーカーは、時刻の一覧を作り直してからステップを選ぶ（2 行の順を入れ替える）。
 
 ## 6. CLI（`src/cli/commands.zig`）

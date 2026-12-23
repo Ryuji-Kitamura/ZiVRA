@@ -95,7 +95,7 @@ specs/028-cli-mcp-time-fixes/
 src/mcp/server.zig                    # 時刻の軸、選んでいた時刻、番号とメッシュ、印、文字、応答、試験
 src/cli/commands.zig                  # view --headless、export の自動の間隔、試験
 src/mesh/layer_manager.zig            # 確保なしで数える、takeAt・putBack、試験
-src/ui/ui_state.zig                   # 全体の時刻の欄
+src/ui/ui_state.zig                   # 全体の時刻の欄、再生の帯の「=値」の文字
 src/ui/studio_overlay.zig             # 再生の帯の「=値」、試験
 src/studio/studio_host.zig            # 全体の時刻を渡す、ワーカーの 2 行の順、試験
 specs/018-time-and-layers/time_sync.qnt
