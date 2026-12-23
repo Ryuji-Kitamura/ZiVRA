@@ -707,7 +707,13 @@ const StudioLoader = struct {
     /// has not given the layers a new axis yet, or when nothing is visible.
     /// Caller holds `mutex`.
     fn timelineHasShownAxisLocked(self: *const StudioLoader) bool {
-        const name = self.shownTimeAxisName() orelse return false;
+        const name = self.shownTimeAxisName() orelse {
+            // Every layer keeps the axis it opened with (`timestep` of a PVD).
+            for (self.layers.layers.items) |*layer| {
+                if (layer.visible and layer.seq.timeAxis().kind != .sequence_index) return true;
+            }
+            return false;
+        };
         if (std.ascii.eqlIgnoreCase(name, dataset_sequence.sequence_index_name)) return false;
         for (self.layers.layers.items) |*layer| {
             if (!layer.visible or layer.time_axis_missing) continue;
@@ -11749,6 +11755,8 @@ const Test027Kind = enum {
     /// Points with the columns `t` (`k / 10`) and `u` (`10 k`), two time axes
     /// the whole scan finds.
     csv,
+    /// `plain` steps, opened by the `all.pvd` that gives them the time `k / 10`.
+    pvd,
 };
 
 const Test027Data = struct {
@@ -11762,7 +11770,7 @@ const Test027Data = struct {
 /// Writes `step_<k>.vtk` as `test012WriteStep` does (x = 10 k .. 10 k + 1, time
 /// `k / 10`), in the form `kind` asks for.
 fn test027WriteStep(io: std.Io, dir: std.Io.Dir, k: u32, kind: Test027Kind) !void {
-    if (kind == .plain or kind == .timed) return test012WriteStep(io, dir, k, 0.0, kind == .timed);
+    if (kind == .plain or kind == .timed or kind == .pvd) return test012WriteStep(io, dir, k, 0.0, kind == .timed);
     var name_buf: [32]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_buf, "step_{d}.{s}", .{ k, if (kind == .csv) "csv" else "vtk" });
     const x0 = @as(f32, @floatFromInt(k)) * 10.0;
@@ -11812,7 +11820,7 @@ const Test027 = struct {
     fn init(self: *Test027, data: []const Test027Data) !void {
         self.* = .{ .tmp = std.testing.tmpDir(.{}) };
         errdefer self.tmp.cleanup();
-        for (data) |d| for (d.steps) |k| try self.write(d.name, k, d.kind);
+        for (data) |d| try self.writeAll(d);
         {
             const path = try self.pathAlloc(data[0]);
             defer std.testing.allocator.free(path);
@@ -11837,9 +11845,22 @@ const Test027 = struct {
         try test027WriteStep(io, dir, k, kind);
     }
 
+    fn writeAll(self: *Test027, d: Test027Data) !void {
+        for (d.steps) |k| try self.write(d.name, k, d.kind);
+        if (d.kind != .pvd) return;
+        var buf: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("<VTKFile type=\"Collection\" version=\"0.1\"><Collection>\n");
+        for (d.steps) |k| try w.print("<DataSet timestep=\"{d}\" file=\"step_{d}.vtk\"/>\n", .{ @as(f64, @floatFromInt(k)) / 10.0, k });
+        try w.writeAll("</Collection></VTKFile>\n");
+        var path_buf: [64]u8 = undefined;
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/all.pvd", .{d.name}), .data = w.buffered() });
+    }
+
     fn pathAlloc(self: *Test027, d: Test027Data) ![]u8 {
         var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const root = root_buf[0..try self.tmp.dir.realPath(std.testing.io, &root_buf)];
+        if (d.kind == .pvd) return std.fs.path.join(std.testing.allocator, &.{ root, d.name, "all.pvd" });
         if (!d.as_file) return std.fs.path.join(std.testing.allocator, &.{ root, d.name });
         var file_buf: [32]u8 = undefined;
         const file = try std.fmt.bufPrint(&file_buf, "step_{d}.vtk", .{d.steps[0]});
@@ -12960,6 +12981,41 @@ test "027 US6-5: the step stays where there is no time to keep" {
         try t.settle();
         try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
     }
+}
+
+test "027 US6-6: the times of a PVD are kept without choosing its axis" {
+    const Op = enum { hide, remove };
+    // `a` has 0, 0.4, 0.8 and `b` 0.1, 0.3, 0.7, as in US6-2.
+    for ([_]Op{ .hide, .remove }) |op| for ([_]usize{ 0, 1 }) |target| {
+        errdefer std.debug.print("{s} layer {d}\n", .{ @tagName(op), target });
+        var t: Test027 = undefined;
+        try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 4, 8 }, .kind = .pvd }, .{ .name = "b", .steps = &.{ 1, 3, 7 }, .kind = .pvd } });
+        defer t.deinit();
+        try std.testing.expectEqual(null, t.env.loader.shownTimeAxisName());
+        try t.startTimeSync(.pvd);
+        try t.show(3);
+        try t.expectTimeStays(3, 0.4);
+        t.target = target;
+        switch (op) {
+            .hide => try t.hideTarget(),
+            .remove => try t.do(.{ .layer_remove = t.layer(target).id }),
+        }
+        try t.expectTimeStays(1, if (target == 0) 0.3 else 0.4);
+        switch (op) {
+            .hide => try t.hideTarget(),
+            .remove => try t.do(.undo_layer_change),
+        }
+        try t.expectTimeStays(3, 0.4);
+    };
+    var t: Test027 = undefined;
+    try t.init(&.{.{ .name = "a", .steps = &.{ 2, 4 }, .kind = .pvd }});
+    defer t.deinit();
+    try t.startTimeSync(.pvd);
+    try t.show(1);
+    const added: Test027Data = .{ .name = "c", .steps = &.{ 0, 1, 3 }, .kind = .pvd };
+    try t.writeAll(added);
+    try t.addLayer(added);
+    try t.expectTimeStays(4, 0.4);
 }
 
 test "027 US7: without data the worker takes each request once and waits" {

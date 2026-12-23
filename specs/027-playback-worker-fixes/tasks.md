@@ -183,6 +183,16 @@
 
 ---
 
+## Phase 11: US6 の直し漏れ — 時刻の軸を選ばずに開いた PVD（028 の plan で見つけ、2026-12-23 に利用者が 027 で直すと決めた）
+
+**Independent Test**: `zig build test -Dtest-filter="027 US6-6"`。
+
+- [X] T051 [US6] `src/studio/studio_host.zig` に US6 の 6 の試験を足し、直す前に失敗することを確かめる。
+- [X] T052 [US6] `src/studio/studio_host.zig` の `timelineHasShownAxisLocked` で、軸の名前が無いときに、番号でない軸を持つ見えているレイヤーを探す（research.md R12）。
+- [X] T053 spec・research・data-model・quickstart・plan・`specs/025-quint-model-review/playback_reload.qnt` の行番号を合わせ、全部の試験・`zig fmt --check`・クロスビルド・`tools/quint-check.sh` を流し直す。
+
+---
+
 ## Dependencies & Execution Order
 
 - Phase 1 → Phase 2 → US1 → US2 → US3。どれも `studioWorkerRun` と `receiveStudioResult` を触るので、並べない。
@@ -398,3 +408,9 @@ research.md R10 の 2 つと、査読の直しで残したもの 1 つ。文面�
 - 確かめ: 試験は 973 件（T047 の 970 件と、足した 3 件）で、落ちたものは無い。722 件が走り、251 件は zig が省いた（`run test cached`）。5 ターゲットのクロスビルド、`zig fmt --check`（`studio_host.zig`・`playback_controller.zig`）、`tools/quint-check.sh specs/025-quint-model-review/playback_reload.qnt`（all passed）も通過。
 - モデルは、レイヤー 0 がいつもある形なので、この流れを表していない。試験で確かめる。
 - 今ある試験「T089 fix: no data is 「準備完了」…」（011）のコメントは、直す前の動き（要求を取り直し続ける）を理由に書いている。試験の中身は今も正しいので、書き換えていない（SC-005）。
+
+### T051〜T053 時刻の軸を選ばずに開いた PVD（US6 の 6）
+
+- 直す前: 時刻 0・0.4・0.8 の a と、0.1・0.3・0.7 の b で、ステップ 3（時刻 0.4）を選ぶ。a か b を隠す・消すと、どれもステップ 1 になるはずが、残ったレイヤーの最後のステップ 2 になった。レイヤーを足す場合（時刻 0.2・0.4 の a でステップ 1 を選び、0・0.1・0.3 の c を足す）は、ステップ 4 になるはずが 1 のまま。隠す・消す・足すを別々の試験に分けた写しで、5 つとも失敗することを確かめた。
+- 直したあと: 5 つとも通り、見せる・元に戻すで、ステップ 3・時刻 0.4 に戻る。実際の窓で見つけた流れ（時刻 2 で 2 つ目を隠すと時刻 3 に移る）も、時刻 2 のままになった。
+- 確かめ: 試験は 974 件（T048〜T050 の 973 件と、足した 1 件）で、落ちたものは無い。724 件が走り、250 件は zig が省いた（`run test cached`）。今ある試験は書き換えていない（試験の道具に、PVD を書く種類 `pvd` を足した）。5 ターゲットのクロスビルド、`zig fmt --check`（`studio_host.zig`）、`tools/quint-check.sh specs/025-quint-model-review/playback_reload.qnt`（all passed）も通過。
