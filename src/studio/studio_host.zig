@@ -1071,7 +1071,7 @@ fn studioWorkerRun(ctx: *const StudioWorkerCtx, req: StudioCtrl.ViewportRequest)
         const n_layers = ctx.loader.layers.layerCount();
         const maybe_seq = ctx.loader.primarySeq();
         if (n_layers == 0 or maybe_seq == null or maybe_seq.?.stepCount() == 0) {
-            ctx.ctrl.workerAbortStale();
+            ctx.ctrl.workerFinishEmpty(req);
             return;
         }
 
@@ -12960,4 +12960,50 @@ test "027 US6-5: the step stays where there is no time to keep" {
         try t.settle();
         try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
     }
+}
+
+test "027 US7: without data the worker takes each request once and waits" {
+    // Started without data, as the Studio does.
+    {
+        var loader = StudioLoader{ .io = std.testing.io, .gpa = std.testing.allocator };
+        defer loader.deinit();
+        var ctrl = StudioCtrl.init(std.testing.io, 1, StudioStepPayload.deinitFn);
+        defer ctrl.deinit();
+        _ = ctrl.resetDataset(1, .{});
+        const ctx = StudioWorkerCtx{ .ctrl = &ctrl, .loader = &loader };
+        studioWorkerRun(&ctx, ctrl.workerTryStart().?);
+        try std.testing.expectEqual(null, ctrl.workerTryStart());
+    }
+    // The last layer removed, then an operation, then Undo.
+    var t: Test027 = undefined;
+    try t.init(&.{test027_b});
+    defer t.deinit();
+    try t.show(2);
+    try t.do(.{ .layer_remove = t.layer(0).id });
+    try std.testing.expect(try t.work());
+    try std.testing.expect(!try t.work());
+    try t.do(.{ .step_delta = 1 });
+    try std.testing.expect(try t.work());
+    try std.testing.expect(!try t.work());
+    try t.do(.undo_layer_change);
+    try t.settle();
+    try std.testing.expectEqual(@as(?u32, 0), t.layer(0).uploaded_step);
+}
+
+test "027 US7: a waiting worker loads the data opened later" {
+    var t: Test027 = undefined;
+    try t.init(&.{test027_b});
+    defer t.deinit();
+    try t.do(.{ .layer_remove = t.layer(0).id });
+    const ctx = StudioWorkerCtx{ .ctrl = &t.env.ctrl, .loader = &t.env.loader };
+    const th = try std.Thread.spawn(.{}, studioWorkerMain, .{&ctx});
+    defer th.join();
+    defer t.env.ctrl.requestShutdown();
+    t.env.ctrl.waitForQuiescence();
+    const path = try t.pathAlloc(test027_b);
+    defer std.testing.allocator.free(path);
+    try t.env.loader.loadDatasetPath(path, &t.env.ctrl, .{});
+    t.env.ctrl.waitForQuiescence();
+    try std.testing.expect(t.receive());
+    try std.testing.expectEqual(@as(?u32, 0), t.layer(0).uploaded_step);
 }

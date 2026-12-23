@@ -538,6 +538,19 @@ pub fn PlaybackController(comptime ResultType: type) type {
             }
         }
 
+        /// Ends `req` without a result: there is nothing to load. The worker then
+        /// waits for a newer request instead of claiming this one again (`027`
+        /// FR-013).
+        pub fn workerFinishEmpty(self: *Self, req: ViewportRequest) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            if (self.worker_state != .busy or self.active_req.epoch != req.epoch) return;
+            self.worker_state = .idle;
+            if (req.epoch == self.latest_req.epoch) self.rendered_req = self.latest_req;
+            self.cond.broadcast(self.io);
+        }
+
         /// Takes ownership of the latest completed `RenderedResult` for GPU upload, if available.
         pub fn takeRenderedResult(self: *Self) ?RenderedResult {
             self.mutex.lockUncancelable(self.io);
@@ -1418,4 +1431,32 @@ test "pin (refactor step 6): PlaybackController.SliceConfig.eql compares enabled
     try std.testing.expect(zero.eql(.{ .normalized_pos = -0.0 }));
     const nan_cfg: SliceConfig = .{ .normalized_pos = std.math.nan(f32) };
     try std.testing.expect(!nan_cfg.eql(nan_cfg));
+}
+
+test "027 US7: a request with nothing to draw is claimed once, and a newer one is not lost" {
+    const Ctrl = PlaybackController(void);
+    var ctrl = Ctrl.init(std.testing.io, 3, null);
+    defer ctrl.deinit();
+
+    const e1 = ctrl.setStep(1);
+    const job1 = ctrl.workerTryStart().?;
+    try std.testing.expectEqual(e1, job1.epoch);
+    ctrl.workerFinishEmpty(job1);
+    try ctrl.checkInvariants();
+    try std.testing.expectEqual(null, ctrl.workerTryStart());
+    try std.testing.expect(ctrl.takeRenderedResult() == null);
+
+    // A newer request that came during the empty one is still to be claimed.
+    _ = ctrl.setStep(2);
+    const job2 = ctrl.workerTryStart().?;
+    const e3 = ctrl.setStep(0);
+    ctrl.workerFinishEmpty(job2);
+    try ctrl.checkInvariants();
+    const job3 = ctrl.workerTryStart().?;
+    try std.testing.expectEqual(e3, job3.epoch);
+    // The end of an older request does not end this one.
+    ctrl.workerFinishEmpty(job2);
+    try std.testing.expectEqual(Ctrl.WorkerState.busy, ctrl.debugState().worker_state);
+    try std.testing.expect(ctrl.workerFinishCommit(job3, {}));
+    try ctrl.checkInvariants();
 }

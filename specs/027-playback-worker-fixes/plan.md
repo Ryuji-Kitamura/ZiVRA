@@ -11,6 +11,7 @@
 - #16 の 3 つ目: 時刻の値でそろえているとき、レイヤーの並びや見え方が変わった所で、ワーカーと同じ順で時刻の軸を当ててから数え直して渡す。全体の走査が終わるまで時刻が分からない再読み込みでは、前の数を保ち、走査の結果を受け取ったときに合わせる（R5）。一覧を消すだけでは足りないことを、写しで確かめた（R1）。
 - 統計と範囲: ステップを動かしてすぐ戻したときに、別のステップの値が残らないよう、「GPU に載っている」として読み込みを省く条件に、統計が同じステップのものであることを足す（R11）。
 - 選んでいる時刻: 時刻の値でそろえているとき、レイヤーの並びや見え方が変わっても、選んでいた時刻にいちばん近いステップを選ぶ（R12）。
+- データが無い間: レイヤーが無い要求を「済んだ」として終え、次の要求まで待つ（R13）。
 - #36: 4 か所のコメントを、025 の `playback_reload.qnt` に向ける（R9）。
 - モデル: `convergenceInv` などを `allInvariants` に入れ、`knownViolation` を無くす。#32・#33 の流れを決め打ちで流す `quint test` を足し、`tools/quint-check.sh` から流す（R8）。
 - 設計は、書く前に写しで試作して確かめた。直す前の不具合が全部再現し、直した形では出ない（R1・R2）。
@@ -60,7 +61,7 @@
 - ステップを動かしてすぐ戻すと、統計と範囲が別のステップのまま残る不具合も、027 で直す（research.md R11）。
 - 時刻の軸の切り替えとレイヤーの追加のあとのステップ数も、正しい数に合わせる（research.md R5 の 3 段目）。
 
-実装のあとに、範囲の外としていた 3 つも 027 で直すと決めた（research.md R10。spec の US3 の 6・US4 の 7・US6・FR-012）。
+実装のあとに、範囲の外としていた 3 つも 027 で直すと決めた（research.md R10。spec の US3 の 6・US4 の 7・US6・FR-012）。そのあとの確かめで見つけた、データが無い間に CPU を使い続ける不具合も直すと決めた（R13。US7・FR-013）。
 
 ## Project Structure
 
@@ -70,7 +71,7 @@
 specs/027-playback-worker-fixes/
 ├── spec.md
 ├── plan.md                    # この文書
-├── research.md                # R1〜R12
+├── research.md                # R1〜R13
 ├── data-model.md              # 結果の印、受け取り、2 回目のロック、ステップ数、選んでいる時刻、割り込みの口、モデル
 ├── quickstart.md              # 確かめの手順
 ├── checklists/
@@ -85,6 +86,7 @@ specs/027-playback-worker-fixes/
 ```text
 src/studio/studio_host.zig            # ワーカー、受け取りの切り出し、操作の直後の数え直し、試験
 src/mesh/layer_manager.zig            # 時刻の一覧の作り直し、いちばん近い時刻のステップ、試験
+src/mesh/playback_controller.zig      # 結果を作らずに要求を済ませる終わり方、試験
 src/mesh/dataset_sequence.zig         # 全体の走査を済ませた印と、走査し直しが要る印（使うのは GUI だけ）
 src/mcp/server.zig                    # 試験（削除のあとの total_steps と zvr_set_timestep の範囲）
 tools/quint-check.sh                  # run を持つモデルで quint test も流す

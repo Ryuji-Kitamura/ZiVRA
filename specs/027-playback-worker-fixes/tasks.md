@@ -171,6 +171,18 @@
 
 ---
 
+## Phase 10: User Story 7 — データが無い間、CPU を使い続けない（Priority: P3）
+
+**Goal**: レイヤーが無い間、ワーカーは次の要求まで待つ（FR-013、research.md R13）。T047 のあとの確かめで見つけ、2026-12-23 に利用者が 027 で直すと決めた。
+
+**Independent Test**: `zig build test -Dtest-filter="027 US7"`。
+
+- [X] T048 [US7] `src/studio/studio_host.zig` と `src/mesh/playback_controller.zig` に、US7 の 1〜3 の試験を足し、直す前に失敗することを確かめる。
+- [X] T049 [US7] `src/mesh/playback_controller.zig` に `workerFinishEmpty`（data-model.md 4 節の「要求の終わり方」）を足し、`src/studio/studio_host.zig` の `studioWorkerRun` で、レイヤーが無いときに使う。
+- [X] T050 spec・research・data-model・quickstart・plan・`specs/current/spec.md`・`specs/025-quint-model-review/playback_reload.qnt` の行番号を合わせ、全部の試験・`zig fmt --check`・クロスビルド・`tools/quint-check.sh` を流し直す。CPU の時間を測り直す。
+
+---
+
 ## Dependencies & Execution Order
 
 - Phase 1 → Phase 2 → US1 → US2 → US3。どれも `studioWorkerRun` と `receiveStudioResult` を触るので、並べない。
@@ -371,10 +383,18 @@ research.md R10 の 2 つと、査読の直しで残したもの 1 つ。文面�
 - 試験で通していない所: イベントループの中の 2 行（結果を受け取ったあとの `studioShapeAndStepSyncLocked` の呼び出しと、再生でステップが進んだときの `noteStepMoved` の呼び出し）。試験はイベントループを動かさず、同じ関数を試験の側から呼ぶ。
 - 確かめ: 試験は 970 件（`8d96b59` の 933 件と、027 で足した 37 件）で、落ちたものは無い。全部を流した回では 720 件が走り、残りの 250 件は、実行ファイルが前に通ったときと同じなので zig が省いた（`run test cached`）。5 ターゲットのクロスビルドと `zig fmt --check`（`studio_host.zig`・`layer_manager.zig`）も通過。`dataset_sequence.zig` は 282 行目の字下げが `zig fmt` の形と違うが、`203b246` からあり、足した行ではないので直していない。
 - モデル: `tools/quint-check.sh specs/025-quint-model-review/playback_reload.qnt` は all passed（witness 11 件、`quint test` 4 件）。T044 で変えたのはコメントだけで、動作と不変条件は `203b246` と同じ。
-- 査読のあとの確かめで見つけたもの（027 の範囲の外。扱いは利用者に聞く）: レイヤーが 1 つも無い間、ワーカーが待たずに回り続け、CPU の 1 コアを使い切る。1 回目のロックで「レイヤーが無い」と分かると、要求を済ませた印を付けずに終わり、すぐ同じ要求を取り直すため。分岐元 `8d96b59` で測った、1,000 ミリ秒あたりの CPU の時間:
+- 査読のあとの確かめで見つけたもの（Phase 10 で直した）: レイヤーが 1 つも無い間、ワーカーが待たずに回り続け、CPU の 1 コアを使い切る。1 回目のロックで「レイヤーが無い」と分かると、要求を済ませた印を付けずに終わり、すぐ同じ要求を取り直すため。分岐元 `8d96b59` で測った、1,000 ミリ秒あたりの CPU の時間:
 
 | 状態 | CPU の時間 |
 |---|---|
 | レイヤーがあり、何もしていない | 0 ミリ秒 |
 | 最後のレイヤーを消したあと | 1,000 ミリ秒 |
 | データを開かずに起動したとき（同じ初期化をしてワーカーだけを動かした） | 999 ミリ秒 |
+
+### T048〜T050 データが無い間の CPU（US7）
+
+- 直す前（`workerFinishEmpty` を足しただけで、使わない版）では、「データが無いとき、要求を 1 回だけ取る」試験が失敗した（同じ要求がもう一度返った）。
+- 直したあとの、1,000 ミリ秒あたりの CPU の時間（上の表と同じ測り方）: 最後のレイヤーを消したあと 0 ミリ秒（直す前は 1,000）、データを開かずに起動したとき 0 ミリ秒（直す前は 999）、レイヤーがあって何もしていないとき 0 ミリ秒（直す前と同じ）。
+- 確かめ: 試験は 973 件（T047 の 970 件と、足した 3 件）で、落ちたものは無い。722 件が走り、251 件は zig が省いた（`run test cached`）。5 ターゲットのクロスビルド、`zig fmt --check`（`studio_host.zig`・`playback_controller.zig`）、`tools/quint-check.sh specs/025-quint-model-review/playback_reload.qnt`（all passed）も通過。
+- モデルは、レイヤー 0 がいつもある形なので、この流れを表していない。試験で確かめる。
+- 今ある試験「T089 fix: no data is 「準備完了」…」（011）のコメントは、直す前の動き（要求を取り直し続ける）を理由に書いている。試験の中身は今も正しいので、書き換えていない（SC-005）。

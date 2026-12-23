@@ -88,6 +88,14 @@
 - `requestLostTimesLocked` は、`needs_time_scan` のレイヤーがあれば走査を頼み、それが見えていて時刻の値でそろえていれば、数を待たせる（`total_after_scan`）。再読み込み・レイヤー 0 の削除・元に戻す、で呼ぶ。
 - 待つ間に画面へ渡す数は、前に渡した数（`totalStepsLocked`）。
 
+### 要求の終わり方（`PlaybackController`）
+
+| 終わり方 | 使うとき | 済ませた印（`rendered_req`） |
+|---|---|---|
+| `workerFinishCommit(req, payload)` | 結果ができた | 最新の要求なら進める |
+| `workerFinishEmpty(req)` | レイヤーが無く、読み込むものが無い | 最新の要求なら進める |
+| `workerAbortStale()` | 古くなった要求を捨てる | 進めない（次に最新の要求を取る） |
+
 ## 5. 番号をロックの中で進める操作
 
 ### 「時刻の同期」の切り替え（`StudioLoader.setTimeSyncLocked(ctrl, mode)`）

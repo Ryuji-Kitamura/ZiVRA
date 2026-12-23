@@ -42,7 +42,7 @@
 //     `resetDatasetLocked` 262..280, `togglePlay` 380, `toggleLoop` 399,
 //     `tickPlaybackNs` 416..454, `tryStartLocked` 456..466,
 //     `workerShouldAbort` 495, `workerFinishCommit` 501..528,
-//     `workerAbortStale` 531, `takeRenderedResult` 542.
+//     `workerAbortStale` 531, `takeRenderedResult` 555.
 //   - `src/mesh/step_lru_cache.zig`: `getRetained` 80, `latestForLayerRetained`
 //     92, `put` 106..134, `evictLayer` 138, `evictDownToBudget` 176..182.
 //   - `src/mesh/layer_manager.zig`: `replaceSeq` 865..886, `setVisible`
