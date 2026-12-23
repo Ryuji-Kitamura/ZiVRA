@@ -708,9 +708,9 @@ const StudioLoader = struct {
     /// Caller holds `mutex`.
     fn timelineHasShownAxisLocked(self: *const StudioLoader) bool {
         const name = self.shownTimeAxisName() orelse {
-            // Every layer keeps the axis it opened with (`timestep` of a PVD).
+            // The first candidate stands in (`timestep` of a PVD).
             for (self.layers.layers.items) |*layer| {
-                if (layer.visible and layer.seq.timeAxis().kind != .sequence_index) return true;
+                if (layer.visible and !layer.time_axis_missing and layer.seq.timeAxis().kind != .sequence_index) return true;
             }
             return false;
         };
