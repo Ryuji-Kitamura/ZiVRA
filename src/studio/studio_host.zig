@@ -250,6 +250,10 @@ const StudioLoader = struct {
     /// A folder reload lost times only a whole scan finds: with time sync the
     /// controller keeps its total until that scan is done (`027` FR-005).
     total_after_scan: bool = false,
+    /// With time sync, the time the user chose and the step that shows it, the
+    /// nearest one when no visible layer has that time (`027` FR-012). Only the
+    /// UI thread uses it.
+    kept_time: ?struct { step: u32, time: f64 } = null,
     /// `--auto-space-x`: the worker runs `autoSpaceLayersX` once after the first
     /// step has filled each layer's `raw_bbox`.
     pending_auto_space_x: bool = false,
@@ -401,6 +405,16 @@ const StudioLoader = struct {
         self.time_axis_name.appendSlice(self.gpa, cands[id].name) catch self.time_axis_name.clearRetainingCapacity();
     }
 
+    /// The user chose time axis candidate `id`; the worker gives it to every
+    /// layer. The new epoch comes before the caller releases `mutex`, so a
+    /// result of the old axis is dropped at lock 2 (`027` FR-004). Caller holds
+    /// `mutex`.
+    fn setTimeAxisLocked(self: *StudioLoader, ctrl: *StudioCtrl, id: u32) void {
+        self.chooseTimeAxisLocked(id);
+        self.kept_time = null;
+        _ = ctrl.setTimeAxis(id);
+    }
+
     /// Number of time axis candidates (`StudioCatalog.time_axis_count`, `013`
     /// FR-032). Caller holds `mutex`.
     fn timeAxisCandidateCountLocked(self: *const StudioLoader) u32 {
@@ -489,6 +503,7 @@ const StudioLoader = struct {
         // New data: nothing chosen, nothing found yet (`013` FR-032, FR-034).
         self.time_axis_name.clearRetainingCapacity();
         self.default_time_axis_name.clearRetainingCapacity();
+        self.kept_time = null;
         self.layers.deinit(self.gpa);
         self.layers = new_layers;
         self.layers.comparison = prev_cmp;
@@ -520,17 +535,27 @@ const StudioLoader = struct {
         const base_name = std.fs.path.basename(paths[0]);
         const layer_name = if (base_name.len > 0) base_name else paths[0];
 
-        var new_index: usize = 0;
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            _ = try self.layers.addLayer(self.gpa, new_seq, layer_name, paths[0]);
-            new_index = self.layers.layerCount() - 1;
-            self.syncTimelineShapeLocked(ctrl, false);
-        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.appendLayerLocked(ctrl, new_seq, layer_name, paths[0]);
+    }
+
+    /// Appends a layer, which owns `new_seq` unless this fails, and returns its
+    /// index. The new epoch comes before the caller releases `mutex`, as in
+    /// `setTimeAxisLocked`. Caller holds `mutex`.
+    fn appendLayerLocked(
+        self: *StudioLoader,
+        ctrl: *StudioCtrl,
+        new_seq: dataset_sequence.DatasetSequence,
+        name: []const u8,
+        source_path: []const u8,
+    ) !usize {
+        const time = self.chosenTimeLocked(ctrl.latestParams().step);
+        _ = try self.layers.addLayer(self.gpa, new_seq, name, source_path);
+        self.syncTimelineShapeLocked(ctrl, time, false);
         // Wake worker even if `globalTotalSteps` did not change (e.g. adding a 1-step layer).
         _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
-        return new_index;
+        return self.layers.layerCount() - 1;
     }
 
     /// Removes the layer at `index`. With `stash`, the layer is moved into it
@@ -545,6 +570,7 @@ const StudioLoader = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        const time = self.chosenTimeLocked(ctrl.latestParams().step);
         if (index < self.layers.layerCount()) {
             const removed_id = self.layers.layers.items[index].id;
             _ = self.gpu_keys.remove(removed_id);
@@ -556,11 +582,11 @@ const StudioLoader = struct {
             try self.layers.removeAt(self.gpa, index);
         }
         if (index != 0) {
-            self.syncTimelineShapeLocked(ctrl, self.layers.comparison.time_sync == .time_value);
+            self.syncTimelineShapeLocked(ctrl, time, self.layers.comparison.time_sync == .time_value);
             _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             return;
         }
-        self.resetPrimaryShapeLocked(ctrl, slice_cfg);
+        self.resetPrimaryShapeLocked(ctrl, slice_cfg, time);
     }
 
     /// Puts the layer stashed by `removeLayerAt` back at list position `index`
@@ -578,39 +604,45 @@ const StudioLoader = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        const time = self.chosenTimeLocked(ctrl.latestParams().step);
         const pos = try reinsertStashedLayer(&self.layers, self.gpa, stash, index, make_active);
         self.gpu_keys.clearRetainingCapacity();
         self.layers.invalidateAllUploads();
+        self.requestLostTimesLocked();
         if (pos != 0) {
-            self.syncTimelineShapeLocked(ctrl, false);
+            self.syncTimelineShapeLocked(ctrl, time, false);
             _ = ctrl.userUpdateViewportParams(ctrl.latestParams());
             return pos;
         }
-        self.resetPrimaryShapeLocked(ctrl, slice_cfg);
+        self.resetPrimaryShapeLocked(ctrl, slice_cfg, time);
         return pos;
     }
 
     /// Layer 0 changed (removed or put back): primary scan state and the
-    /// controller's dataset shape start over. Caller holds `mutex`.
-    fn resetPrimaryShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl, slice_cfg: StudioCtrl.SliceConfig) void {
+    /// controller's dataset shape start over, at the step for `time`
+    /// (`stepForTimeLocked`). Caller holds `mutex`.
+    fn resetPrimaryShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl, slice_cfg: StudioCtrl.SliceConfig, time: ?f64) void {
         self.resetPrimaryCacheLocked();
         self.shape_scalar_count = 0;
         const latest = ctrl.latestParams();
         if (self.primarySeq() != null) {
+            self.requestLostTimesLocked();
             // The request below starts at axis 0.
             self.refreshTimelineLocked(0);
             self.shape_time_count = self.timeAxisCandidateCountLocked();
             _ = ctrl.resetDatasetShape(.{
-                .total_steps = self.layers.globalTotalSteps(),
+                .total_steps = self.totalStepsLocked(ctrl),
                 .scalar_field_count = 0,
                 .time_axis_count = self.shape_time_count,
             }, .{
-                .step = latest.step,
+                .step = self.stepForTimeLocked(time, latest.step),
                 .slice = latest.slice,
                 .representation = latest.representation,
             });
         } else {
             self.shape_time_count = 1;
+            // For the last layer put back by Undo; opening data forgets it.
+            self.kept_time = if (time) |t| .{ .step = 0, .time = t } else null;
             _ = ctrl.resetDataset(1, slice_cfg);
         }
     }
@@ -618,7 +650,7 @@ const StudioLoader = struct {
     fn syncTimelineShape(self: *StudioLoader, ctrl: *StudioCtrl) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.syncTimelineShapeLocked(ctrl, false);
+        self.syncTimelineShapeLocked(ctrl, self.chosenTimeLocked(ctrl.latestParams().step), false);
     }
 
     /// Switches the timeline synchronization mode and gives the controller the
@@ -628,6 +660,7 @@ const StudioLoader = struct {
     fn setTimeSyncLocked(self: *StudioLoader, ctrl: *StudioCtrl, mode: layer_manager.TimeSyncMode) void {
         var params = ctrl.latestParams();
         params.step = self.layers.setTimeSyncMode(self.gpa, mode) catch self.layers.global_step;
+        self.kept_time = null;
         _ = ctrl.resetDatasetShape(.{
             .total_steps = self.layers.globalTotalSteps(),
             .scalar_field_count = self.shape_scalar_count,
@@ -651,22 +684,96 @@ const StudioLoader = struct {
         return self.total_after_scan and self.layers.comparison.time_sync == .time_value;
     }
 
-    /// Gives the controller the total of the layers when it changed, unless a
-    /// scan has to find it first (`totalWaitsForScanLocked`). A new total stops
-    /// playback, unless `keep_playing`. Caller holds `mutex`.
-    fn syncTimelineShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl, keep_playing: bool) void {
+    /// The total to give the controller: the old one while it waits for a scan.
+    /// Caller holds `mutex`.
+    fn totalStepsLocked(self: *const StudioLoader, ctrl: *StudioCtrl) u32 {
+        return if (self.totalWaitsForScanLocked()) ctrl.playbackSnapshot().total_steps else self.layers.globalTotalSteps();
+    }
+
+    /// Asks for a whole scan while a layer needs it to have the time axis in use
+    /// again (`DatasetSequence.needs_time_scan`). With time sync, the total waits
+    /// for it when that layer is visible (`027` FR-005). Caller holds `mutex`.
+    fn requestLostTimesLocked(self: *StudioLoader) void {
+        for (self.layers.layers.items) |*layer| {
+            if (!layer.seq.needs_time_scan) continue;
+            self.scan_requested = true;
+            self.scan_quiet = true;
+            if (layer.visible and self.layers.comparison.time_sync == .time_value) self.total_after_scan = true;
+        }
+    }
+
+    /// The time timeline holds times of the shown axis: `false` when the step
+    /// order stands in for it (no visible layer has the axis), when the worker
+    /// has not given the layers a new axis yet, or when nothing is visible.
+    /// Caller holds `mutex`.
+    fn timelineHasShownAxisLocked(self: *const StudioLoader) bool {
+        const name = self.shownTimeAxisName() orelse return false;
+        if (std.ascii.eqlIgnoreCase(name, dataset_sequence.sequence_index_name)) return false;
+        for (self.layers.layers.items) |*layer| {
+            if (!layer.visible or layer.time_axis_missing) continue;
+            return std.ascii.eqlIgnoreCase(layer.seq.timeAxis().name, name);
+        }
+        return false;
+    }
+
+    /// The time the user chose, shown by the controller's `step`: `null` with
+    /// step sync, without times, and for a step chosen while a scan has to find
+    /// the times. Asked before the layers change (`027` FR-012). Caller holds
+    /// `mutex`.
+    fn chosenTimeLocked(self: *const StudioLoader, step: u32) ?f64 {
+        if (self.layers.comparison.time_sync != .time_value) return null;
+        if (self.kept_time) |kept| if (kept.step == step) return kept.time;
+        if (self.total_after_scan or !self.timelineHasShownAxisLocked()) return null;
+        return self.layers.timelineTimeAt(step);
+    }
+
+    /// The step nearest to `time` (`chosenTimeLocked`) on the time timeline
+    /// counted again, or `step` without a time or a timeline to look it up in
+    /// (also while a scan has to find the times).
+    /// Remembers `time`, so it comes back with the layers that have it (`027`
+    /// FR-012). Caller holds `mutex`.
+    fn stepForTimeLocked(self: *StudioLoader, time: ?f64, step: u32) u32 {
+        self.kept_time = null;
+        const t = time orelse return step;
+        var next = step;
+        if (!self.totalWaitsForScanLocked()) {
+            const nearest = if (self.timelineHasShownAxisLocked()) self.layers.nearestTimelineStep(t) else null;
+            next = nearest orelse @min(step, self.layers.globalTotalSteps() - 1);
+            if (next != step) self.layers.setGlobalStep(next);
+        }
+        self.kept_time = .{ .step = next, .time = t };
+        return next;
+    }
+
+    /// The user or playback went to `step`: a time kept for another step is no
+    /// longer the one chosen, also when the step comes back before a result does.
+    fn noteStepMoved(self: *StudioLoader, step: u32) void {
+        if (self.kept_time) |kept| if (kept.step != step) {
+            self.kept_time = null;
+        };
+    }
+
+    /// Gives the controller the total of the layers and the step for `time`
+    /// (`stepForTimeLocked`) when one of them changed, unless a scan has to find
+    /// them first (`totalWaitsForScanLocked`). A new total stops playback,
+    /// unless `keep_playing`. Caller holds `mutex`.
+    fn syncTimelineShapeLocked(self: *StudioLoader, ctrl: *StudioCtrl, time: ?f64, keep_playing: bool) void {
         if (self.layers.layerCount() == 0) return;
-        self.refreshTimelineLocked(ctrl.latestParams().time_axis_id);
+        const latest = ctrl.latestParams();
+        self.refreshTimelineLocked(latest.time_axis_id);
+        var params = latest;
+        params.step = self.stepForTimeLocked(time, latest.step);
         if (self.totalWaitsForScanLocked()) return;
         const total = self.layers.globalTotalSteps();
         const before = ctrl.playbackSnapshot();
-        if (before.total_steps == total) return;
-        defer if (keep_playing and before.is_playing) ctrl.setPlaying(true);
+        const same_total = before.total_steps == total;
+        if (same_total and params.step == latest.step) return;
+        defer if ((keep_playing or same_total) and before.is_playing) ctrl.setPlaying(true);
         _ = ctrl.resetDatasetShape(.{
             .total_steps = total,
             .scalar_field_count = self.shape_scalar_count,
             .time_axis_count = self.shape_time_count,
-        }, ctrl.latestParams());
+        }, params);
     }
 };
 
@@ -2646,6 +2753,9 @@ const StudioShapeSync = struct {
     /// With time sync, the total of the layers after the result (`027` FR-005):
     /// a time axis choice or a scan changes it without changing `shape`.
     total_steps: ?u32 = null,
+    /// The step for the time the user chose (`StudioLoader.stepForTimeLocked`),
+    /// or `null` to stay: a scan can put that time at another step.
+    step: ?u32 = null,
 };
 
 /// The Studio loop's shape check after `catalog.refreshLocked`: layer 0's
@@ -2674,21 +2784,34 @@ fn studioShapeSyncLocked(loader: *StudioLoader, catalog: *const StudioCatalog) S
     return out;
 }
 
+/// `studioShapeSyncLocked` with the step for the time the user chose. Caller
+/// holds `loader.mutex`.
+fn studioShapeAndStepSyncLocked(loader: *StudioLoader, ctrl: *StudioCtrl, catalog: *const StudioCatalog) StudioShapeSync {
+    var out = studioShapeSyncLocked(loader, catalog);
+    const shown = ctrl.latestParams().step;
+    out.step = loader.stepForTimeLocked(loader.chosenTimeLocked(shown), shown);
+    return out;
+}
+
 /// Resets the controller to `sync.shape`, keeping step / slice /
 /// representation / selections. Playback stops, unless `sync.keep_playing`
-/// and it was on. A new total alone (`sync.total_steps`) keeps playback.
+/// and it was on. A new total or step alone (`sync.total_steps`, `sync.step`)
+/// keeps playback.
 fn applyStudioShapeSync(ctrl: *StudioCtrl, sync: StudioShapeSync) void {
     const before = ctrl.playbackSnapshot();
+    const latest = ctrl.latestParams();
+    var params = latest;
+    params.step = sync.step orelse latest.step;
     const shape = sync.shape orelse shape: {
         const total = sync.total_steps orelse return;
-        if (total == before.total_steps) return;
+        if (total == before.total_steps and params.step == latest.step) return;
         break :shape StudioCtrl.DatasetShape{
             .total_steps = total,
             .scalar_field_count = before.scalar_field_count,
             .time_axis_count = before.time_axis_count,
         };
     };
-    _ = ctrl.resetDatasetShape(shape, ctrl.latestParams());
+    _ = ctrl.resetDatasetShape(shape, params);
     if ((sync.keep_playing or sync.shape == null) and before.is_playing) ctrl.setPlaying(true);
 }
 
@@ -2737,7 +2860,8 @@ const FolderReloadTarget = struct {
     /// The layer showed `global step` itself, not its clamped last step.
     in_range: bool,
     is_active: bool,
-    /// The file list was swapped, and the old one had the shown time axis.
+    /// The file list was swapped, and the old one had the shown time axis after
+    /// a scan of every file (or was waiting for that scan).
     replaced: bool = false,
     had_axis: bool = false,
     new_seq: ?dataset_sequence.DatasetSequence = null,
@@ -2763,9 +2887,10 @@ const FolderReloadTarget = struct {
 /// epoch) run inside it, so the worker never loads a step of the old list into
 /// the new one (`025` `playback_reload.qnt` `noStaleGenPendingInv`,
 /// `noStaleGenCacheInv`). The step shown is kept by file name
-/// (`reload.findStepByName`, `012` `reload.qnt` `reselectInv`); playback goes
-/// on. Layers held by the Undo stash are not in `loader.layers` and are left
-/// alone. Does nothing while an export runs or asks about its fallback (FR-025).
+/// (`reload.findStepByName`, `012` `reload.qnt` `reselectInv`), or by its time
+/// with time sync (`027` FR-012); playback goes on. Layers held by the Undo
+/// stash are not in `loader.layers` and are left alone. Does nothing while an
+/// export runs or asks about its fallback (FR-025).
 fn reloadFolderLayers(
     loader: *StudioLoader,
     ctrl: *StudioCtrl,
@@ -2844,6 +2969,7 @@ fn reloadFolderLayers(
         t.local = @intCast(reload.findStepByName(new_labels, t.shown));
     }
 
+    const time = loader.chosenTimeLocked(latest.step);
     var step: ?u32 = null;
     var step_from_active = false;
     var time_name: ?[]const u8 = null;
@@ -2878,7 +3004,10 @@ fn reloadFolderLayers(
         // The scalar field count is known only after a step is parsed: layer 0
         // follows the controller's shape, the others draw the default scalar
         // when their index is out of range.
-        if (loader.shownTimeAxisName()) |name| t.had_axis = lm.layers.items[idx].seq.findTimeAxis(name) != null;
+        if (loader.shownTimeAxisName()) |name| {
+            const old = &lm.layers.items[idx].seq;
+            t.had_axis = old.needs_time_scan or ((loader.time_scanned or old.whole_scanned) and old.findTimeAxis(name) != null);
+        }
         lm.replaceSeq(gpa, idx, t.new_seq.?, null) catch unreachable;
         t.new_seq = null;
         t.replaced = true;
@@ -2899,28 +3028,41 @@ fn reloadFolderLayers(
     if (out.replaced == 0) return out;
     loader.refreshTimelineLocked(latest.time_axis_id);
 
-    // With time sync, after a scan of every file: the shown axis may be one the
-    // heads do not give, and a new list has lost it until the next scan. The
-    // total is known only then: the old one stays (`027` FR-005).
+    // After a scan of every file: the shown axis may be one the heads do not
+    // give, and a new list has lost it until the next scan. With time sync the
+    // total and the step for `time` are known only then: the old ones stay
+    // (`027` FR-005, FR-012).
     var lost_axis = false;
-    if (loader.time_scanned and lm.comparison.time_sync == .time_value) if (loader.shownTimeAxisName()) |name| {
+    if (loader.shownTimeAxisName()) |name| {
+        // With step sync `refreshTimelineLocked` read no heads.
+        for (targets.items) |*t| if (t.replaced and t.had_axis) {
+            loader.scanLayerHeadsLocked();
+            break;
+        };
         for (targets.items) |*t| {
             if (!t.replaced or !t.had_axis) continue;
-            const layer = &lm.layers.items[lm.findIndexById(t.id) orelse continue];
-            if (layer.seq.findTimeAxis(name) != null) continue;
+            const seq = &lm.layers.items[lm.findIndexById(t.id) orelse continue].seq;
+            if (seq.findTimeAxis(name) != null) continue;
+            seq.needs_time_scan = true;
             lost_axis = true;
-            if (layer.visible) loader.total_after_scan = true;
         }
-    };
+    }
+    loader.requestLostTimesLocked();
 
     var params = latest;
-    params.step = step orelse latest.step;
+    if (loader.totalWaitsForScanLocked() or (time != null and loader.timelineHasShownAxisLocked())) {
+        params.step = loader.stepForTimeLocked(time, latest.step);
+    } else {
+        // Chosen by the file: no time to come back to.
+        loader.kept_time = null;
+        params.step = step orelse latest.step;
+    }
     if (out.primary_replaced) {
         // Time candidates hold one value per step (`TimeSourceOption.values`):
         // a scanned list is scanned again and its axis chosen by name after the
         // scan (`pending_time_var`); until then axis 0. An unscanned list keeps
         // its base candidates (`findTimeAxis` as at startup).
-        if (loader.time_scanned) {
+        if (loader.time_scanned or lost_axis) {
             loader.time_scanned = false;
             loader.scan_requested = true;
             loader.scan_quiet = true;
@@ -2930,15 +3072,11 @@ fn reloadFolderLayers(
             params.time_axis_id = if (time_name) |name| loader.timeAxisSpecIndexLocked(name) orelse 0 else 0;
             loader.shape_time_count = loader.timeAxisCandidateCountLocked();
         }
-    } else if (lost_axis) {
-        // Layer 0 keeps its candidates and the axis chosen.
-        loader.scan_requested = true;
-        loader.scan_quiet = true;
     }
     const before = ctrl.playbackSnapshot();
     // Always a new epoch, even with the same total (FR-026: same names, new content).
     _ = ctrl.resetDatasetShape(.{
-        .total_steps = if (loader.totalWaitsForScanLocked()) before.total_steps else lm.globalTotalSteps(),
+        .total_steps = loader.totalStepsLocked(ctrl),
         .scalar_field_count = loader.shape_scalar_count,
         .time_axis_count = loader.shape_time_count,
     }, params);
@@ -3117,9 +3255,11 @@ fn handleStudioUiAction(
         },
         .step_delta => |delta| {
             _ = ctrl.stepDelta(delta);
+            loader.noteStepMoved(ctrl.latestParams().step);
         },
         .set_step => |step| {
             _ = ctrl.setStep(step);
+            loader.noteStepMoved(ctrl.latestParams().step);
         },
         .toggle_loop => {
             _ = ctrl.toggleLoop();
@@ -3166,12 +3306,9 @@ fn handleStudioUiAction(
         },
         .set_time_axis => |id| {
             // Chosen by name; the worker gives it to every layer (`013` FR-032).
-            {
-                loader.mutex.lockUncancelable(io);
-                defer loader.mutex.unlock(io);
-                loader.chooseTimeAxisLocked(id);
-            }
-            _ = ctrl.setTimeAxis(id);
+            loader.mutex.lockUncancelable(io);
+            defer loader.mutex.unlock(io);
+            loader.setTimeAxisLocked(ctrl, id);
         },
         .scan_time_sources => {
             const has_seq = blk: {
@@ -3288,12 +3425,13 @@ fn handleStudioUiAction(
                 const lm = &loader.layers;
                 const index = lm.findIndexById(id) orelse break :blk null;
                 const visible = !lm.layers.items[index].visible;
+                const time = loader.chosenTimeLocked(ctrl.latestParams().step);
                 lm.setVisible(index, visible) catch {};
                 if (!visible) _ = loader.gpu_keys.remove(id);
                 if (index < vk.slotCount()) vk.setSlotVisible(index, visible) catch {};
                 syncLiveSlotAppearances(vk, lm);
                 // Only the visible layers are on the time timeline (`027` FR-005).
-                if (lm.comparison.time_sync == .time_value) loader.syncTimelineShapeLocked(ctrl, true);
+                if (lm.comparison.time_sync == .time_value) loader.syncTimelineShapeLocked(ctrl, time, true);
                 break :blk .{ .visible = visible, .time_axis_named = loader.shownTimeAxisName() != null };
             };
             const res = outcome orelse return;
@@ -10820,6 +10958,7 @@ pub fn runStudioWindow(
         if (host.hasUndo() and !host.undoToastShown(text.shown())) host.dropUndo(gpa);
 
         if (ctrl.tickPlaybackNs(dt_ns)) {
+            loader.noteStepMoved(ctrl.latestParams().step);
             needs_redraw = true;
         }
 
@@ -10866,7 +11005,7 @@ pub fn runStudioWindow(
                 loader.mutex.lockUncancelable(io);
                 defer loader.mutex.unlock(io);
                 catalog.refreshLocked(&loader, true);
-                shape_sync = studioShapeSyncLocked(&loader, &catalog);
+                shape_sync = studioShapeAndStepSyncLocked(&loader, &ctrl, &catalog);
                 scan_finished = loader.scan_done;
                 loader.scan_done = false;
                 if (scan_finished) {
@@ -11607,6 +11746,9 @@ const Test027Kind = enum {
     late_time,
     /// Point scalars 0, m / 2 and m with m = 100 (k + 1).
     scalar,
+    /// Points with the columns `t` (`k / 10`) and `u` (`10 k`), two time axes
+    /// the whole scan finds.
+    csv,
 };
 
 const Test027Data = struct {
@@ -11622,10 +11764,15 @@ const Test027Data = struct {
 fn test027WriteStep(io: std.Io, dir: std.Io.Dir, k: u32, kind: Test027Kind) !void {
     if (kind == .plain or kind == .timed) return test012WriteStep(io, dir, k, 0.0, kind == .timed);
     var name_buf: [32]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buf, "step_{d}.vtk", .{k});
+    const name = try std.fmt.bufPrint(&name_buf, "step_{d}.{s}", .{ k, if (kind == .csv) "csv" else "vtk" });
     const x0 = @as(f32, @floatFromInt(k)) * 10.0;
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
+    if (kind == .csv) {
+        try w.writeAll("x,y,z,t,u\n");
+        for (0..3) |i| try w.print("{d},0,0,{d},{d}\n", .{ x0 + @as(f32, @floatFromInt(i)), @as(f64, @floatFromInt(k)) / 10.0, 10 * k });
+        return dir.writeFile(io, .{ .sub_path = name, .data = w.buffered() });
+    }
     try w.writeAll("# vtk DataFile Version 3.0\ntri\nASCII\nDATASET POLYDATA\n");
     try w.print("POINTS 3 float\n{d} 0 0\n{d} 0 0\n{d} 1 0\nPOLYGONS 1 4\n3 0 1 2\n", .{ x0, x0 + 1.0, x0 + 0.5 });
     if (kind == .late_time) {
@@ -11762,7 +11909,7 @@ const Test027 = struct {
             env.loader.mutex.lockUncancelable(env.io);
             defer env.loader.mutex.unlock(env.io);
             self.catalog.refreshLocked(&env.loader, true);
-            shape_sync = studioShapeSyncLocked(&env.loader, &self.catalog);
+            shape_sync = studioShapeAndStepSyncLocked(&env.loader, &env.ctrl, &self.catalog);
             const scanned = env.loader.scan_done;
             env.loader.scan_done = false;
             if (scanned) {
@@ -11807,7 +11954,7 @@ const Test027 = struct {
 
     /// Moves to `step` and waits.
     fn show(self: *Test027, step: u32) !void {
-        _ = self.env.ctrl.setStep(step);
+        try self.do(.{ .set_step = step });
         try self.settle();
     }
 
@@ -11890,6 +12037,31 @@ const Test027 = struct {
         try self.expectTotal(total, playing);
         try self.settle();
         try self.expectTotal(total, playing);
+    }
+
+    /// Waits, and sets the time sync by `TimeValue`.
+    fn startTimeSync(self: *Test027, kind: Test027Kind) !void {
+        if (kind == .late_time) {
+            try self.do(.scan_time_sources);
+            try self.settle();
+            try self.chooseTimeAxis("TimeValue");
+            try self.settle();
+        }
+        try self.do(.{ .set_time_sync = .time_value });
+        try self.settle();
+    }
+
+    /// The controller (the time slider) is at `step`, which is `time`.
+    fn expectTime(self: *Test027, step: u32, time: f64) !void {
+        try std.testing.expectEqual(step, self.env.ctrl.latestParams().step);
+        try std.testing.expectEqual(@as(?f64, time), self.env.loader.layers.timelineTimeAt(step));
+    }
+
+    /// `expectTime` now and after settling: no wrong time in between.
+    fn expectTimeStays(self: *Test027, step: u32, time: f64) !void {
+        try self.expectTime(step, time);
+        try self.settle();
+        try self.expectTime(step, time);
     }
 
     fn hideTarget(self: *Test027) !void {
@@ -12188,6 +12360,36 @@ test "027 US3-3: the time sync switch makes the running request old before it re
     try std.testing.expect(t.env.ctrl.workerShouldAbort(running));
 }
 
+test "027 US3-6: a time axis choice and an added layer make the running request old before they release the lock" {
+    var t: Test027 = undefined;
+    try t.init(&.{test027_a});
+    defer t.deinit();
+    const loader = &t.env.loader;
+    const ctrl = &t.env.ctrl;
+    try t.write("b", 1, .timed);
+    const path = try t.pathAlloc(test027_b);
+    defer std.testing.allocator.free(path);
+    var new_seq = try dataset_sequence.DatasetSequence.open(t.env.io, t.env.gpa, path);
+
+    loader.mutex.lockUncancelable(t.env.io);
+    defer loader.mutex.unlock(t.env.io);
+    for (0..2) |i| {
+        errdefer std.debug.print("operation {d}\n", .{i});
+        const running = ctrl.debugState().latest_req.epoch;
+        try std.testing.expect(!ctrl.workerShouldAbort(running));
+        if (i == 0) {
+            const index = loader.appendLayerLocked(ctrl, new_seq, "b", path) catch |err| {
+                new_seq.deinit();
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 1), index);
+        } else {
+            loader.setTimeAxisLocked(ctrl, 0);
+        }
+        try std.testing.expect(ctrl.workerShouldAbort(running));
+    }
+}
+
 test "027 US3-4: a pass that is not old writes the layer information" {
     var t: Test027 = undefined;
     try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .timed }, .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .timed } });
@@ -12295,21 +12497,25 @@ test "027 US4: with a time axis in one layer only, the total does not change aft
     }
 }
 
-test "027 US4: hiding every layer and showing them again keeps the step and the total" {
+test "027 US4/US6-3: hiding every layer and showing them again keeps the step, its time and the total" {
     var t: Test027 = undefined;
     try t.init(&.{ test027_a, test027_b });
     defer t.deinit();
-    try t.do(.{ .set_time_sync = .time_value });
-    try t.show(2);
-    for ([_]usize{ 0, 1, 0, 1 }) |target| {
+    try t.startTimeSync(.timed);
+    try t.show(6);
+    try t.expectTime(6, 0.7);
+    // Without `a`: 0.7 of `b`. Nothing visible: no times, the step stays. `a`
+    // alone: its nearest time, 0.4.
+    for ([_]usize{ 0, 1, 0, 1 }, [_]u32{ 3, 3, 2, 6 }) |target, step| {
         t.target = target;
         try t.hideTarget();
         try t.settle();
-        try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+        try std.testing.expectEqual(step, t.env.ctrl.latestParams().step);
     }
+    try t.expectTime(6, 0.7);
     try t.expectTotal(7, false);
-    try t.expectDrawn(0, 1); // time 0.2
-    try t.expectDrawn(1, 0); // time 0.1
+    try t.expectDrawn(0, 2); // time 0.4
+    try t.expectDrawn(1, 3); // time 0.7
 }
 
 test "027 US4-3: with time sync, a reload shows the total of the new files" {
@@ -12458,4 +12664,300 @@ test "027 US4-5: with step sync, reloading only a later layer asks for no scan" 
     try std.testing.expect(!t.env.loader.scan_requested);
     try t.expectTotalStays(5, false);
     try std.testing.expect(!t.layer(1).time_axis_missing);
+}
+
+test "027 US4-7: with step sync, a reload finds again the time that only a whole scan gives" {
+    var t: Test027 = undefined;
+    try t.init(&.{
+        .{ .name = "a", .steps = &.{0}, .kind = .late_time, .as_file = true },
+        .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .late_time },
+    });
+    defer t.deinit();
+    try t.do(.scan_time_sources);
+    try t.settle();
+    try t.chooseTimeAxis("TimeValue");
+    try t.show(2);
+    try std.testing.expect(!t.layer(1).stats.step_time_missing);
+    t.env.ctrl.setPlaying(true);
+    try t.write("b", 9, .late_time);
+    try t.reload();
+    try t.expectTotalStays(5, true);
+    try std.testing.expect(!t.layer(1).time_axis_missing);
+    try std.testing.expect(!t.layer(1).stats.step_time_missing);
+    try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+    try std.testing.expectEqual(@as(f64, 0.5), t.layer(1).stats.step_time);
+}
+
+test "027 US4-7: the time is found again after layer 0 was removed or put back" {
+    const Case = struct { sync: layer_manager.TimeSyncMode, waiting: bool };
+    for ([_]Case{
+        .{ .sync = .step_index, .waiting = false },
+        .{ .sync = .time_value, .waiting = false },
+        .{ .sync = .step_index, .waiting = true },
+        .{ .sync = .time_value, .waiting = true },
+    }) |case| {
+        errdefer std.debug.print("{s}, waiting {}\n", .{ @tagName(case.sync), case.waiting });
+        var t: Test027 = undefined;
+        try t.init(&.{
+            .{ .name = "a", .steps = &.{0}, .kind = .late_time, .as_file = true },
+            .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .late_time },
+        });
+        defer t.deinit();
+        try t.startTimeSync(.late_time);
+        if (case.sync == .step_index) try t.do(.{ .set_time_sync = .step_index });
+        // Time 0.5.
+        try t.show(if (case.sync == .time_value) 3 else 2);
+        if (!case.waiting) {
+            try t.do(.{ .layer_remove = t.layer(0).id });
+            try t.settle();
+            try t.do(.undo_layer_change);
+            try t.settle();
+        }
+        try t.write("b", 2, .late_time);
+        try t.reload();
+        if (case.waiting) {
+            // Before the worker scans: `b` alone, and the scan still comes.
+            const total = t.env.ctrl.playbackSnapshot().total_steps;
+            try t.do(.{ .layer_remove = t.layer(0).id });
+            if (case.sync == .time_value) try t.expectTotal(total, false);
+        }
+        try t.settle();
+        const b = t.layer(if (case.waiting) 0 else 1);
+        try std.testing.expect(!b.time_axis_missing);
+        try std.testing.expectEqual(@as(f64, 0.5), b.stats.step_time);
+        try t.expectTotal(if (case.waiting or case.sync == .step_index) 5 else 6, false);
+    }
+}
+
+test "027 US4-7: a layer put back after the scan it needed is scanned" {
+    for ([_]layer_manager.TimeSyncMode{ .step_index, .time_value }) |sync| for ([_]usize{ 0, 1 }) |index| {
+        errdefer std.debug.print("{s}, layer {d}\n", .{ @tagName(sync), index });
+        const file: Test027Data = .{ .name = "a", .steps = &.{0}, .kind = .late_time, .as_file = true };
+        const folder: Test027Data = .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .late_time };
+        var t: Test027 = undefined;
+        try t.init(if (index == 0) &.{ folder, file } else &.{ file, folder });
+        defer t.deinit();
+        try t.startTimeSync(.late_time);
+        if (sync == .step_index) try t.do(.{ .set_time_sync = .step_index });
+        // Time 0.5.
+        try t.show(if (sync == .time_value) 3 else 2);
+        try t.reload();
+        try t.do(.{ .layer_remove = t.layer(index).id });
+        try t.settle();
+        try t.do(.undo_layer_change);
+        try t.settle();
+        try std.testing.expect(!t.layer(index).time_axis_missing);
+        if (sync == .time_value) try t.expectTime(3, 0.5);
+    };
+}
+
+test "027 US4-7: without a search for times, a reload that loses them asks for no scan" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{0}, .kind = .timed, .as_file = true }, test027_b });
+    defer t.deinit();
+    for (test027_b.steps) |k| try t.write("b", k, .plain);
+    try t.reload();
+    try std.testing.expect(!t.env.loader.scan_requested);
+    try t.settle();
+    try std.testing.expect(t.layer(1).time_axis_missing);
+}
+
+test "027 US6-1: with time sync, a reload keeps the time shown" {
+    for ([_]Test027Kind{ .timed, .late_time }) |kind| {
+        errdefer std.debug.print("{s}\n", .{@tagName(kind)});
+        var t: Test027 = undefined;
+        try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 5, 8 }, .kind = kind }, .{ .name = "b", .steps = &.{ 1, 6, 9 }, .kind = kind } });
+        defer t.deinit();
+        try t.startTimeSync(kind);
+        // The same files. The local step of the file shown is 0.
+        try t.show(1);
+        try t.reload();
+        try t.settle();
+        try t.expectTime(1, 0.1);
+        // A new file before the time shown.
+        try t.show(3);
+        try t.expectTime(3, 0.6);
+        try t.write("a", 2, kind);
+        try t.reload();
+        // Only the scan finds the times: the step stays until it is done.
+        if (kind == .late_time) try std.testing.expectEqual(@as(u32, 3), t.env.ctrl.latestParams().step) else try t.expectTime(4, 0.6);
+        try t.settle();
+        try t.expectTime(4, 0.6);
+        // The file shown is gone: the nearest time.
+        try t.tmp.dir.deleteFile(std.testing.io, "b/step_6.vtk");
+        try t.reload();
+        try t.settle();
+        try t.expectTime(3, 0.5);
+    }
+}
+
+test "027 US6-2/US6-3: with time sync, hiding or removing a layer keeps the nearest time, and it comes back" {
+    const Op = enum { hide, remove };
+    // `a` has 0, 0.4, 0.8 and `b` 0.1, 0.3, 0.7: the step before, and the step
+    // and time without `target`.
+    const Case = struct { target: usize, before: u32, time: f64, without: u32, nearest: f64 };
+    for ([_]Case{
+        .{ .target = 0, .before = 1, .time = 0.1, .without = 0, .nearest = 0.1 },
+        .{ .target = 0, .before = 0, .time = 0.0, .without = 0, .nearest = 0.1 },
+        .{ .target = 0, .before = 3, .time = 0.4, .without = 1, .nearest = 0.3 },
+        .{ .target = 1, .before = 1, .time = 0.1, .without = 0, .nearest = 0.0 },
+        .{ .target = 1, .before = 2, .time = 0.3, .without = 1, .nearest = 0.4 },
+        .{ .target = 1, .before = 3, .time = 0.4, .without = 1, .nearest = 0.4 },
+    }) |case| for ([_]Op{ .hide, .remove }) |op| {
+        errdefer std.debug.print("{s} layer {d} at step {d}\n", .{ @tagName(op), case.target, case.before });
+        var t: Test027 = undefined;
+        try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 4, 8 }, .kind = .timed }, .{ .name = "b", .steps = &.{ 1, 3, 7 }, .kind = .timed } });
+        defer t.deinit();
+        try t.startTimeSync(.timed);
+        try t.show(case.before);
+        try t.expectTimeStays(case.before, case.time);
+        t.target = case.target;
+        switch (op) {
+            .hide => try t.hideTarget(),
+            .remove => try t.do(.{ .layer_remove = t.layer(case.target).id }),
+        }
+        try t.expectTimeStays(case.without, case.nearest);
+        switch (op) {
+            .hide => try t.hideTarget(),
+            .remove => try t.do(.undo_layer_change),
+        }
+        try t.expectTimeStays(case.before, case.time);
+        for (0..2) |i| {
+            const l = t.layer(i);
+            if (!l.pre_start_hidden) try t.expectDrawn(i, t.env.loader.layers.localStep(i, case.before));
+        }
+    };
+}
+
+test "027 US6-3: a step the user chose after a layer was hidden is kept instead" {
+    var t: Test027 = undefined;
+    try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 4 }, .kind = .timed }, .{ .name = "b", .steps = &.{1}, .kind = .timed } });
+    defer t.deinit();
+    try t.startTimeSync(.timed);
+    try t.show(1);
+    t.target = 1;
+    try t.hideTarget();
+    try t.expectTimeStays(0, 0.0);
+    // Away and back to the same step: 0 is now the user's choice, also when no
+    // result came in between.
+    try t.show(1);
+    try t.show(0);
+    try t.hideTarget();
+    try t.expectTimeStays(0, 0.0);
+    try t.show(1);
+    try t.hideTarget();
+    try t.expectTimeStays(0, 0.0);
+    for ([_]i32{ 1, -1 }) |delta| try t.do(.{ .step_delta = delta });
+    try t.hideTarget();
+    try t.expectTimeStays(0, 0.0);
+    // A move that goes nowhere is no choice.
+    try t.show(1);
+    try t.hideTarget();
+    try t.do(.{ .step_delta = -1 });
+    try t.hideTarget();
+    try t.expectTimeStays(1, 0.1);
+}
+
+test "027 US6-3: the only layer removed and put back shows its time again" {
+    var t: Test027 = undefined;
+    try t.init(&.{test027_b});
+    defer t.deinit();
+    try t.startTimeSync(.timed);
+    try t.show(2);
+    try t.do(.{ .layer_remove = t.layer(0).id });
+    _ = try t.work();
+    try std.testing.expectEqual(@as(u32, 0), t.env.ctrl.latestParams().step);
+    try t.do(.undo_layer_change);
+    try t.expectTimeStays(2, 0.5);
+
+    // Other data opened instead: nothing of the removed layer is left.
+    try t.do(.{ .layer_remove = t.layer(0).id });
+    _ = try t.work();
+    for ([_]u32{ 0, 5 }) |k| try t.write("other", k, .timed);
+    const path = try t.pathAlloc(.{ .name = "other", .steps = &.{}, .kind = .timed });
+    defer std.testing.allocator.free(path);
+    try t.env.loader.loadDatasetPath(path, &t.env.ctrl, t.env.ctrl.debugState().latest_req.slice);
+    try t.settle();
+    try t.reload();
+    try t.expectTimeStays(0, 0.0);
+}
+
+test "027 US6-4: with time sync, an added layer does not move the time shown" {
+    var t: Test027 = undefined;
+    try t.init(&.{.{ .name = "a", .steps = &.{ 2, 4 }, .kind = .timed }});
+    defer t.deinit();
+    try t.startTimeSync(.timed);
+    try t.show(1);
+    const added: Test027Data = .{ .name = "c", .steps = &.{ 0, 1, 3 }, .kind = .timed };
+    for (added.steps) |k| try t.write(added.name, k, added.kind);
+    try t.addLayer(added);
+    try t.expectTotal(5, false);
+    try t.expectTimeStays(4, 0.4);
+}
+
+test "027 US6-5: the step stays where there is no time to keep" {
+    // Another time axis: its times mean something else.
+    {
+        var t: Test027 = undefined;
+        try t.init(&.{ test027_a, test027_b });
+        defer t.deinit();
+        try t.startTimeSync(.timed);
+        try t.show(2);
+        try t.chooseTimeAxis(dataset_sequence.sequence_index_name);
+        // Before the worker gives the layers the axis.
+        t.target = 1;
+        try t.hideTarget();
+        try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+        try t.settle();
+        try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+        try t.hideTarget();
+        try t.settle();
+        try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+    }
+    // From one named axis to another, before the worker gives it to the layers.
+    {
+        var t: Test027 = undefined;
+        try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 2, 4 }, .kind = .csv }, .{ .name = "b", .steps = &.{ 1, 3, 5, 7 }, .kind = .csv } });
+        defer t.deinit();
+        try t.do(.scan_time_sources);
+        try t.settle();
+        try t.chooseTimeAxis("t");
+        try t.settle();
+        try t.do(.{ .set_time_sync = .time_value });
+        try t.show(2);
+        try t.expectTime(2, 0.2);
+        try t.chooseTimeAxis("u");
+        t.target = 1;
+        try t.hideTarget();
+        try t.expectTimeStays(2, 40.0);
+    }
+    // The times are gone, and back without the file shown: by name both times.
+    {
+        var t: Test027 = undefined;
+        try t.init(&.{.{ .name = "a", .steps = &.{ 1, 4, 9 }, .kind = .timed }});
+        defer t.deinit();
+        try t.startTimeSync(.timed);
+        try t.show(1);
+        for ([_]u32{ 1, 4, 9 }) |k| try t.write("a", k, .plain);
+        try t.reload();
+        try t.settle();
+        try std.testing.expectEqual(@as(u32, 1), t.env.ctrl.latestParams().step);
+        try t.tmp.dir.deleteFile(std.testing.io, "a/step_4.vtk");
+        for ([_]u32{ 1, 5, 9 }) |k| try t.write("a", k, .timed);
+        try t.reload();
+        try t.expectTimeStays(0, 0.1);
+    }
+    // No times, or none any more: a reload keeps the file (`012` FR-021).
+    for ([_]Test027Kind{ .plain, .timed }) |kind| {
+        errdefer std.debug.print("{s}\n", .{@tagName(kind)});
+        var t: Test027 = undefined;
+        try t.init(&.{.{ .name = "a", .steps = &.{ 1, 2, 3 }, .kind = kind }});
+        defer t.deinit();
+        try t.startTimeSync(kind);
+        try t.show(1);
+        for (0..4) |k| try t.write("a", @intCast(k), .plain);
+        try t.reload();
+        try t.settle();
+        try std.testing.expectEqual(@as(u32, 2), t.env.ctrl.latestParams().step);
+    }
 }

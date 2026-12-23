@@ -250,6 +250,11 @@ pub const DatasetSequence = struct {
     active_time_axis: u32 = 0,
     /// `scanHeadTimeSources` has run (`013` FR-034).
     head_scanned: bool = false,
+    /// `scanTimeSources` has run.
+    whole_scanned: bool = false,
+    /// A reload put this list in place of a scanned one, and the heads do not
+    /// give the time axis in use: `scanTimeSources` has to run again (`027` FR-005).
+    needs_time_scan: bool = false,
 
     /// Opens a single dataset file, a directory of sorted files, a `.pvd` collection,
     /// a `.zip` archive (mapped read-only with zero temporary files), a `.tar` /
@@ -486,6 +491,8 @@ pub const DatasetSequence = struct {
     pub fn scanTimeSources(self: *DatasetSequence, io: std.Io) !void {
         const gpa = self.gpa;
         const n = self.entries.len;
+        self.whole_scanned = true;
+        self.needs_time_scan = false;
 
         // Keep the state valid even if this scan fails part-way (the active axis may be dropped).
         const prev_active = self.active_time_axis;

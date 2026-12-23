@@ -25,18 +25,19 @@
 //     reload, layer removal, Undo of the removal, adding a layer.
 //
 // Code it follows (line numbers as of `027`)
-//   - `src/studio/studio_host.zig`: `setActiveSharedLocked` 264,
-//     `evictLayerCacheLocked` 275, `layerSharedRetainedLocked` 292..301,
-//     `addLayerFromPaths` 512..534, `removeLayerAt` 538..562, `restoreLayer`
-//     570..591, `studioWorkerMain` 830..835, `studioWorkerRun` 942..1283
-//     (lock 1: 959..1059, parse: 1061..1109, lock 2: 1112..1187, entries and
-//     commit: 1189..1283), `studioWorkerMaybePrefetch` 1289..1413,
-//     `studioWorkerCommit` 1418..1426, `removeStudioLayer` 2450..2508,
-//     `reloadFolderLayers` 2769..2955, `.layer_toggle_visible` 3283..3305,
-//     `.undo_layer_change` 3346..3378, `.set_time_sync` 3392..3397 with
-//     `setTimeSyncLocked` 628..636, `receiveStudioResult` 2551..2638, the
-//     event loop (Undo expiry 10820, playback tick 10822, taking the result
-//     10826..10830).
+//   - `src/studio/studio_host.zig`: `setActiveSharedLocked` 268,
+//     `evictLayerCacheLocked` 279, `layerSharedRetainedLocked` 296..305,
+//     `addLayerFromPaths` 527..541 with `appendLayerLocked` 546..559,
+//     `removeLayerAt` 563..590, `restoreLayer` 596..619,
+//     `studioWorkerMain` 937..942, `studioWorkerRun` 1049..1390
+//     (lock 1: 1066..1166, parse: 1168..1216, lock 2: 1219..1294, entries and
+//     commit: 1296..1390), `studioWorkerMaybePrefetch` 1396..1520,
+//     `studioWorkerCommit` 1525..1533, `removeStudioLayer` 2557..2615,
+//     `reloadFolderLayers` 2894..3093, `.layer_toggle_visible` 3420..3443,
+//     `.undo_layer_change` 3484..3516, `.set_time_sync` 3530..3535 with
+//     `setTimeSyncLocked` 660..669, `receiveStudioResult` 2658..2745, the
+//     event loop (Undo expiry 10958, playback tick 10960, taking the result
+//     10965..10969).
 //   - `src/mesh/playback_controller.zig`: `bumpLatestLocked` 222..234,
 //     `resetDatasetLocked` 262..280, `togglePlay` 380, `toggleLoop` 399,
 //     `tickPlaybackNs` 416..454, `tryStartLocked` 456..466,
@@ -44,8 +45,8 @@
 //     `workerAbortStale` 531, `takeRenderedResult` 542.
 //   - `src/mesh/step_lru_cache.zig`: `getRetained` 80, `latestForLayerRetained`
 //     92, `put` 106..134, `evictLayer` 138, `evictDownToBudget` 176..182.
-//   - `src/mesh/layer_manager.zig`: `replaceSeq` 863..884, `setVisible`
-//     942..953, `resolveLocalStep` 1232..1245, `invalidateAllUploads` 1270.
+//   - `src/mesh/layer_manager.zig`: `replaceSeq` 865..886, `setVisible`
+//     944..955, `resolveLocalStep` 1234..1247, `invalidateAllUploads` 1272.
 //
 // Sizes are replaced by small numbers (`research.md` R3)
 //   - Budget 4 instead of bytes (default 2 GiB). Layer 0's steps weigh 1, 2, 5
@@ -57,14 +58,15 @@
 //   `reload.qnt`), the union timeline and its rebuild when a layer is hidden
 //   (018's `time_sync.qnt`; here the local step of a layer is a fixed function
 //   of the sync mode and the global step, and the number of global steps does
-//   not change), the values of the statistics and the bounds (only which step
-//   they belong to: `info`), the position of the slice plane, the scalar and
-//   representation in the GPU key, parse or upload failures, removing layer 0.
+//   not change), the step chosen again by its time in the same operation (027
+//   `stepForTimeLocked`; here a `selectStep` right after it), the values of
+//   the statistics and the bounds (only which step they belong to: `info`),
+//   the position of the slice plane, the scalar and representation in the GPU
+//   key, parse or upload failures, removing layer 0.
 //   A UI action is one atomic step, also where the code publishes the new
-//   epoch after it has released `loader.mutex` (show / hide: 3303; changing
-//   the representation, the scalar or the time axis does the same and is not
-//   an action here); the worker running between the two halves is not
-//   represented.
+//   epoch after it has released `loader.mutex` (show / hide: 3441; changing
+//   the representation or the scalar does the same and is not an action here);
+//   the worker running between the two halves is not represented.
 //
 // Based on 015's `fast_playback.qnt`. Changed from it
 //   - Several layers with ids; a removed layer keeps its `seq_gen` and a new
@@ -240,10 +242,10 @@ module playback_reload {
   var sync: Sync
   var next_id: int
   // Chosen once: a time axis is found by name, so hiding a layer also
-  // publishes a new epoch (`studio_host.zig` 3303).
+  // publishes a new epoch (`studio_host.zig` 3441).
   var axis_named: bool
   // Chosen once: a slice is shown. Hiding a layer also publishes a new epoch
-  // (3303), and lock 1 never decides `already_on_gpu` (1032).
+  // (3441), and lock 1 never decides `already_on_gpu` (1139).
   var slice_on: bool
 
   var latest: Req
@@ -343,7 +345,7 @@ module playback_reload {
   }
 
   // `tickPlaybackNs` (`playback_controller.zig` 416..454), called before the
-  // result is taken (`studio_host.zig` 10822). Without loop, the step before
+  // result is taken (`studio_host.zig` 10960). Without loop, the step before
   // the last advances and stops; at the last step it stops without an epoch.
   action playbackTick: bool = all {
     is_playing,
@@ -377,8 +379,8 @@ module playback_reload {
     keepLayers, keepCache, keepGpu, keepThread, keepMon, stamp(AToggleLoop),
   }
 
-  // `.layer_toggle_visible` (`studio_host.zig` 3283..3305) with `setVisible`
-  // (`layer_manager.zig` 942..953). Hiding drops the upload record and the GPU
+  // `.layer_toggle_visible` (`studio_host.zig` 3420..3443) with `setVisible`
+  // (`layer_manager.zig` 944..955). Hiding drops the upload record and the GPU
   // key; the slot follows at once. A new epoch only when showing, or when a
   // time axis has a name (or the slice is on).
   action toggleVisible(l: int): bool = all {
@@ -397,8 +399,8 @@ module playback_reload {
     keepCache, keepThread, keepMon, stamp(AToggleVisible),
   }
 
-  // `.set_time_sync` -> `setTimeSyncLocked` (`studio_host.zig` 3392..3397,
-  // 628..636): `resetDatasetShape`, inside the lock, drops `pending`, stops
+  // `.set_time_sync` -> `setTimeSyncLocked` (`studio_host.zig` 3530..3535,
+  // 660..669): `resetDatasetShape`, inside the lock, drops `pending`, stops
   // playback and publishes the step chosen again by `setTimeSyncMode` (any
   // step here). GPU keys and upload records stay.
   action toggleSync(g: int): bool = all {
@@ -412,7 +414,7 @@ module playback_reload {
     keepCache, keepGpu, keepThread, keepMon, stamp(AToggleSync),
   }
 
-  // `reloadFolderLayers` (`studio_host.zig` 2769..2955): every layer in `sel`
+  // `reloadFolderLayers` (`studio_host.zig` 2894..3093): every layer in `sel`
   // (the folder layers whose folder opened; a failed one keeps its old list)
   // loses its GPU key, its cache entries and its current mesh, and gets the
   // next `seq_gen` (`replaceSeq` also drops the upload record). Then
@@ -443,11 +445,11 @@ module playback_reload {
     keepThread, stamp(AReload),
   }
 
-  // `removeStudioLayer` -> `removeLayerAt` (`studio_host.zig` 2450..2508,
-  // 538..562) for layer 1: GPU key, cache entries and current mesh dropped,
+  // `removeStudioLayer` -> `removeLayerAt` (`studio_host.zig` 2557..2615,
+  // 563..590) for layer 1: GPU key, cache entries and current mesh dropped,
   // the layer moved to the Undo stash (an older stash is released), its slot
   // removed, a new epoch. The global step count does not change in this model,
-  // so `syncTimelineShapeLocked` (657..670) returns early and `pending` stays
+  // so `syncTimelineShapeLocked` (760..777) returns early and `pending` stays
   // (with time sync the code may count another total and drop it).
   action removeLayer1: bool = all {
     layers.get(1).present,
@@ -467,9 +469,9 @@ module playback_reload {
     keepThread, keepMon, stamp(ARemoveLayer1),
   }
 
-  // `.undo_layer_change` -> `restoreLayer` (`studio_host.zig` 3346..3378,
-  // 570..591): the same id and `seq_gen` come back; EVERY GPU key and upload
-  // record is dropped (582..583); a new, empty slot; a new epoch.
+  // `.undo_layer_change` -> `restoreLayer` (`studio_host.zig` 3484..3516,
+  // 596..619): the same id and `seq_gen` come back; EVERY GPU key and upload
+  // record is dropped (609..610); a new, empty slot; a new epoch.
   action restoreLayer1: bool = all {
     stash.valid,
     not(layers.get(1).present),
@@ -487,9 +489,9 @@ module playback_reload {
     keepCache, keepThread, keepMon, stamp(ARestoreLayer1),
   }
 
-  // `addLayerPaths` -> `addLayerFromPaths` (`studio_host.zig` 2353..2390,
-  // 512..534): a new id, `seq_gen` 0, a new epoch. Its toast replaces the
-  // removal toast, so the Undo stash is released (10820).
+  // `addLayerPaths` -> `addLayerFromPaths` (`studio_host.zig` 2460..2497,
+  // 527..541, 546..559): a new id, `seq_gen` 0, a new epoch. Its toast replaces the
+  // removal toast, so the Undo stash is released (10958).
   action addLayer1: bool = all {
     not(layers.get(1).present),
     IDS.contains(next_id),
@@ -505,7 +507,7 @@ module playback_reload {
     keepCache, keepThread, keepMon, stamp(AAddLayer1),
   }
 
-  // The removal toast expires: the stashed layer is released (`studio_host.zig` 10820).
+  // The removal toast expires: the stashed layer is released (`studio_host.zig` 10958).
   action dropStash: bool = all {
     stash.valid,
     stash' = NO_STASH,
@@ -514,7 +516,7 @@ module playback_reload {
   }
 
   // `takeRenderedResult`, then `receiveStudioResult` (`studio_host.zig`
-  // 10826..10830, 2551..2638).
+  // 10965..10969, 2658..2745).
   // Entries are matched by layer id only: `seq_gen` is not checked here. A
   // mesh is uploaded and its key recorded. `already_on_gpu` writes the upload
   // record only when the GPU key still equals the entry's key; when it does
@@ -574,9 +576,9 @@ module playback_reload {
     keepLayers, keepCache, keepGpu, keepMon, stamp(AWorkerStart),
   }
 
-  // One layer of lock 1 (`studio_host.zig` 996..1055). `already_on_gpu` needs
+  // One layer of lock 1 (`studio_host.zig` 1103..1162). `already_on_gpu` needs
   // no slice, the upload record, a GPU key equal to this step, and statistics
-  // of this step (1012, 1028..1038); such a layer is not looked up in the cache.
+  // of this step (1119, 1135..1145); such a layer is not looked up in the cache.
   pure def snapItem(l: int, L: Layer, sy: Sync, g: int, gk: GKey, c: Cache, sl: bool): Item =
     if (not(L.present)) NO_ITEM
     else {
@@ -593,7 +595,7 @@ module playback_reload {
       }
     }
 
-  // Short lock 1 (`studio_host.zig` 959..1059). A cache hit becomes the most
+  // Short lock 1 (`studio_host.zig` 1066..1166). A cache hit becomes the most
   // recently used entry (`getRetained`).
   action workerSnapshot: bool = all {
     t_phase == TStarted,
@@ -615,7 +617,7 @@ module playback_reload {
     keepLayers, keepCtl, keepGpu, stamp(AWorkerSnapshot),
   }
 
-  // Parse outside the lock (`studio_host.zig` 1061..1104).
+  // Parse outside the lock (`studio_host.zig` 1168..1211).
   action workerParse: bool = all {
     t_phase == TSnap,
     t_phase' = TParsed,
@@ -624,8 +626,8 @@ module playback_reload {
   }
 
   // `workerShouldAbort` -> `workerAbortStale`, checked OUTSIDE the locks: at
-  // the start (946), while and after parsing (1065, 1106), after lock 2 and
-  // while building the entries (1189, 1209), and in `workerFinishCommit`.
+  // the start (1053), while and after parsing (1172, 1213), after lock 2 and
+  // while building the entries (1296, 1316), and in `workerFinishCommit`.
   // A check that passed just before the epoch moved lets the thread go on,
   // so the other worker actions do not look at the epoch, except `workerLock2`
   // (checked under the lock) and `workerCommit`.
@@ -641,7 +643,7 @@ module playback_reload {
     keepLayers, keepCache, keepGpu, keepMon, stamp(AWorkerAbortEpoch),
   }
 
-  // One layer of lock 2 (`studio_host.zig` 1128..1158). A layer that is gone
+  // One layer of lock 2 (`studio_host.zig` 1235..1265). A layer that is gone
   // or has another `seq_gen` stops the loop; what the layers before it wrote
   // (cache entry, current mesh) stays (#16).
   pure def lock2Item(a: Lock2, l: int, gk: int -> GKey): Lock2 = {
@@ -667,11 +669,11 @@ module playback_reload {
     }
   }
 
-  // Short lock 2 (`studio_host.zig` 1112..1187). The result is dropped when
+  // Short lock 2 (`studio_host.zig` 1219..1294). The result is dropped when
   // the request is stale (`workerShouldAbort`, checked under the lock) or a
   // layer is gone or has another `seq_gen`. The cache entries and the current
   // meshes are written either way; `info` (statistics and bounds) only when
-  // the result is kept. A dropped load ends (`workerAbortStale`, 1189..1192).
+  // the result is kept. A dropped load ends (`workerAbortStale`, 1296..1299).
   action workerLock2: bool = all {
     t_phase == TParsed,
     val a0: Lock2 = {
@@ -708,9 +710,9 @@ module playback_reload {
     keepGpu, stamp(AWorkerLock2),
   }
 
-  // One commit entry (`studio_host.zig` 1203..1242). A parsed layer whose key,
+  // One commit entry (`studio_host.zig` 1310..1349). A parsed layer whose key,
   // read again in lock 2, already equals the new one is also sent without a
-  // mesh (1235..1242). The entry's `key` is the request's own key, never the
+  // mesh (1342..1349). The entry's `key` is the request's own key, never the
   // one read again in lock 2 (which may be null).
   pure def mkEntry(it: Item): Entry =
     if (not(it.valid)) NO_ENTRY
@@ -726,7 +728,7 @@ module playback_reload {
     }
 
   // Entries, then `studioWorkerCommit` -> `workerFinishCommit`
-  // (`studio_host.zig` 1195..1283, 1418..1426; `playback_controller.zig`
+  // (`studio_host.zig` 1302..1390, 1525..1533; `playback_controller.zig`
   // 501..528): placed as `pending` (replacing one not taken yet) only when the
   // request is still the latest. A stale one ends in `workerAbortEpoch`.
   action workerCommit: bool = all {
@@ -748,14 +750,14 @@ module playback_reload {
 
   // ---- Worker thread: prefetch (`studioWorkerMaybePrefetch`), after every load ----
 
-  // The next global step from the step of the load just done (1295..1300);
+  // The next global step from the step of the load just done (1402..1407);
   // -1 = none (the last step without loop).
   def prefetchNext: int =
     if (w_req.step + 1 < GLOBAL_STEPS) w_req.step + 1
     else if (loop_on) 0
     else -1
 
-  // Returns before lock 1 (`studio_host.zig` 1290..1300): the epoch moved,
+  // Returns before lock 1 (`studio_host.zig` 1397..1407): the epoch moved,
   // not playing, or no next step. (`enable_prefetch` is taken as on.)
   action prefetchSkip: bool = all {
     t_phase == PReady,
@@ -764,7 +766,7 @@ module playback_reload {
     keepLayers, keepCtl, keepCache, keepGpu, keepMon, stamp(APrefetchSkip),
   }
 
-  // One layer of prefetch lock 1 (`studio_host.zig` 1332..1375): skipped when
+  // One layer of prefetch lock 1 (`studio_host.zig` 1439..1482): skipped when
   // hidden, not started at the next step, on the same local step, already in
   // the cache (`map.contains`: the LRU order is not touched), or when the
   // layer's previous mesh weighs more than half the budget.
@@ -779,9 +781,9 @@ module playback_reload {
     else { it: { ...NO_ITEM, valid: true, id: L.id, gen: L.gen, local: nxt }, pre: false, big: false }
   }
 
-  // Prefetch lock 1 (`studio_host.zig` 1327..1376), after the checks of
-  // 1290..1300 passed; nothing collected ends the prefetch. An epoch that
-  // moves between the check of line 1291 and this lock is not represented
+  // Prefetch lock 1 (`studio_host.zig` 1434..1483), after the checks of
+  // 1397..1407 passed; nothing collected ends the prefetch. An epoch that
+  // moves between the check of line 1398 and this lock is not represented
   // (the cache is not changed here, and the parse checks the epoch again).
   action prefetchCollect: bool = all {
     t_phase == PReady,
@@ -803,7 +805,7 @@ module playback_reload {
     keepLayers, keepCtl, keepCache, keepGpu, stamp(APrefetchCollect),
   }
 
-  // Prefetch parse outside the lock (`studio_host.zig` 1378..1391): stops
+  // Prefetch parse outside the lock (`studio_host.zig` 1485..1498): stops
   // when the epoch moved.
   action prefetchParse: bool = all {
     t_phase == PCollected,
@@ -817,14 +819,14 @@ module playback_reload {
     keepLayers, keepCtl, keepCache, keepGpu, stamp(APrefetchParse),
   }
 
-  // One layer of prefetch lock 2 (`studio_host.zig` 1399..1411): a layer that
+  // One layer of prefetch lock 2 (`studio_host.zig` 1506..1518): a layer that
   // is gone or has another `seq_gen` is skipped (the others go on); a mesh
   // over half the budget is not cached.
   pure def pfFits(it: Item, L: Layer): bool =
     it.valid and L.present and L.id == it.id and L.gen == it.gen
 
-  // Prefetch lock 2 (`studio_host.zig` 1393..1412): the epoch is checked
-  // inside the lock (1397). Only the cache changes.
+  // Prefetch lock 2 (`studio_host.zig` 1500..1519): the epoch is checked
+  // inside the lock (1504). Only the cache changes.
   action prefetchLock2: bool = all {
     t_phase == PParsed,
     val stale = latest.epoch > w_req.epoch

@@ -709,6 +709,18 @@ pub const LayerManager = struct {
         }
     }
 
+    /// The step of the time timeline nearest to `time`, the earlier one of two as
+    /// near; `null` when the timeline is empty (`018` FR-001).
+    pub fn nearestTimelineStep(self: *const LayerManager, time: f64) ?u32 {
+        const times = self.time_timeline.items;
+        if (times.len == 0) return null;
+        var best: usize = 0;
+        for (times, 0..) |cand, i| {
+            if (@abs(cand - time) < @abs(times[best] - time)) best = i;
+        }
+        return @intCast(best);
+    }
+
     /// Switches timeline synchronization mode and returns the nearest position
     /// matching the active layer's current time/step (`018` FR-001).
     pub fn setTimeSyncMode(self: *LayerManager, gpa: std.mem.Allocator, mode: TimeSyncMode) error{OutOfMemory}!u32 {
@@ -745,17 +757,7 @@ pub const LayerManager = struct {
         try self.rebuildTimeTimeline(gpa);
 
         const next_step: u32 = if (mode == .time_value and self.time_timeline.items.len > 0) blk: {
-            const t = anchor_time orelse break :blk 0;
-            var best_idx: usize = 0;
-            var best_dist: f64 = @abs(self.time_timeline.items[0] - t);
-            for (self.time_timeline.items[1..], 1..) |cand, gi| {
-                const dist = @abs(cand - t);
-                if (dist < best_dist) {
-                    best_dist = dist;
-                    best_idx = gi;
-                }
-            }
-            break :blk @intCast(best_idx);
+            break :blk self.nearestTimelineStep(anchor_time orelse break :blk 0) orelse 0;
         } else @min(anchor_local, self.globalTotalSteps() - 1);
 
         self.setGlobalStep(next_step);
@@ -2318,4 +2320,15 @@ test "027 US4: a time timeline that runs out of memory is empty, not cut short" 
     try std.testing.expectError(error.OutOfMemory, mgr.rebuildTimeTimeline(failing.allocator()));
     try std.testing.expectEqual(@as(usize, 0), mgr.time_timeline.items.len);
     try std.testing.expectEqual(@as(u32, 100), mgr.globalTotalSteps());
+}
+
+test "027 US6: the step nearest to a time is the earlier one of two as near" {
+    const gpa = std.testing.allocator;
+    var mgr: LayerManager = .{};
+    defer mgr.deinit(gpa);
+    try std.testing.expectEqual(null, mgr.nearestTimelineStep(0.0));
+    try mgr.time_timeline.appendSlice(gpa, &.{ 0.0, 1.0, 4.0 });
+    for ([_]f64{ -1.0, 0.0, 0.5, 0.75, 1.0, 2.5, 3.0, 9.0 }, [_]u32{ 0, 0, 0, 1, 1, 1, 2, 2 }) |time, step| {
+        try std.testing.expectEqual(@as(?u32, step), mgr.nearestTimelineStep(time));
+    }
 }

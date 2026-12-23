@@ -59,15 +59,44 @@
 | 削除（レイヤー 0 以外） | `syncTimelineShapeLocked` | 続ける（ステップ番号でそろえるときは、今と同じく止まる） |
 | 元に戻す・足す（レイヤー 0 以外） | `syncTimelineShapeLocked` | 止まる（今と同じ） |
 | レイヤー 0 の削除・元に戻す | `resetPrimaryShapeLocked` | 止まる（今と同じ） |
-| 再読み込み | 入れ替えのあと、`resetDatasetShape` の前。時刻の値でそろえていて、入れ替えで使っている時刻の軸を失ったレイヤーがあれば全体の走査を頼み直し、それが見えているときは、数え直さず、前に渡した数のまま（`StudioLoader.total_after_scan`。research.md R5 の 2 段目の例外） | 続ける（今と同じ） |
+| 再読み込み | 入れ替えのあと、`resetDatasetShape` の前。入れ替えで使っている時刻の軸を失ったレイヤーがあれば、全体の走査を頼み直す（どちらのそろえ方でも、頭を読んでから見る）。時刻の値でそろえていて、それが見えているときは、数え直さず、前に渡した数のまま（`StudioLoader.total_after_scan`。research.md R5 の 2 段目の例外） | 続ける（今と同じ） |
 | 結果の受け取り | `studioShapeSyncLocked`（`StudioShapeSync.total_steps`） | 続ける |
 
 - `StudioLoader.total_after_scan`: 再読み込みが立て、ワーカーが全体の走査を終えたとき（と、レイヤー 0 の削除・元に戻すで走査の印を消すとき）に下ろす。立っている間、時刻の値でそろえていれば、`syncTimelineShapeLocked` と再読み込みは数を渡し直さない。
 - `StudioShapeSync.total_steps`: 時刻の値でそろえるときだけ、受け取ったときに数えた数を入れる。`applyStudioShapeSync` が、画面に渡してある数と違うときだけ渡し直す。同じ数なら何もしないので、繰り返さない。
 
-## 5. 「時刻の同期」の切り替え（`StudioLoader.setTimeSyncLocked(ctrl, mode)`）
+### 選んでいる時刻（`StudioLoader.kept_time`: ステップと時刻の 1 組、または無し）
+
+| 関数 | すること |
+|---|---|
+| `chosenTimeLocked(step)` | 並びを変える前に、選んでいる時刻を返す。控えのステップが `step` と同じなら控えの時刻、違えば一覧の時刻。ステップ番号でそろえるとき、軸の時刻が無いとき、走査を待つ間に動かしたステップでは null |
+| `stepForTimeLocked(time, step)` | 一覧を作り直したあとに、`time` にいちばん近いステップを返し、控えを書き直す。`time` が null なら `step` のまま、控えは無し。走査を待つ間は、`step` のまま時刻だけ控える |
+| `noteStepMoved(step)` | 利用者か再生がステップを動かしたとき、控えのステップと違えば控えを捨てる |
+| `timelineHasShownAxisLocked()` | 一覧が、選んだ名前の軸で数えたものか。連番で代えているとき、ワーカーがまだ軸を当てていないとき、何も見えていないときは偽 |
+
+- 渡す所は、上の表と同じ。`syncTimelineShapeLocked` は、数が同じでもステップが変われば渡し直す（再生は続ける）。結果の受け取りでは、`StudioShapeSync.step` で渡す。
+- 控えを消すのは、データを開いたとき、「時刻の同期」か時刻の軸を切り替えたとき、再読み込みでファイルの名前からステップを選んだとき、ステップを動かしたとき。最後のレイヤーを消したときは、ステップ 0 と時刻の組にして残す（元に戻したときのため）。
+- 控えを使うのは画面のスレッドだけ。
+
+### 時刻の探し直し（`DatasetSequence`）
+
+| 印 | 意味 |
+|---|---|
+| `whole_scanned` | `scanTimeSources`（全体の走査）を済ませた |
+| `needs_time_scan` | 再読み込みで、走査を済ませた一覧と入れ替わり、使っている時刻の軸を失った。`scanTimeSources` が消す |
+
+- `requestLostTimesLocked` は、`needs_time_scan` のレイヤーがあれば走査を頼み、それが見えていて時刻の値でそろえていれば、数を待たせる（`total_after_scan`）。再読み込み・レイヤー 0 の削除・元に戻す、で呼ぶ。
+- 待つ間に画面へ渡す数は、前に渡した数（`totalStepsLocked`）。
+
+## 5. 番号をロックの中で進める操作
+
+### 「時刻の同期」の切り替え（`StudioLoader.setTimeSyncLocked(ctrl, mode)`）
 
 - `loader.mutex` を持って呼ぶ。そろえ方を変え、数え直し、`ctrl.resetDatasetShape` を呼ぶまでを、ロックを放さずに行う。渡す値（ステップ・数・スカラーの数・軸の数）は今と同じ。
+
+### 時刻の軸の切り替えとレイヤーの追加（`setTimeAxisLocked(ctrl, id)`・`appendLayerLocked(ctrl, new_seq, name, source_path)`）
+
+- どちらも `loader.mutex` を持って呼び、番号を進めるまでをロックを放さずに行う。ファイルを開くのは、今と同じくロックの外。
 
 ## 6. 割り込みの口（`StudioWorkerCtx.test_hook`）
 
@@ -86,4 +115,4 @@
   - `workerLock2`: 番号が古ければ捨てる。キャッシュと `act` は今と同じ。捨てないときだけ `info` を書く。`stale_epoch_cached` の数え方を合わせる。
   - `snapItem`: 「GPU に載っている」とする条件に、`info` が描くステップと同じことを足す（1 節）。`slice_on` のときは「GPU に載っている」としない。`toggleVisible`: `slice_on` のときも番号を進める。
 - 消すもの: `knownViolationConvergence`・`knownViolationNullGpuKey`・`unwrapsNull`・`null_key_unwrap`。
-- 範囲の外として冒頭に書くもの: 時刻の一覧とステップ数、統計と範囲の値（どのステップのものかだけを表す）、読み込みと転送の失敗、面の位置、番号をロックの外で進める操作（見せる・隠す、表示の形、スカラー、時刻の軸）の途中の隙間。
+- 範囲の外として冒頭に書くもの: 時刻の一覧とステップ数、統計と範囲の値（どのステップのものかだけを表す）、読み込みと転送の失敗、面の位置、番号をロックの外で進める操作（見せる・隠す、表示の形、スカラー）の途中の隙間、レイヤーの操作と一緒に選び直したステップ（R12）。
