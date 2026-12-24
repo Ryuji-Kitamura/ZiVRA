@@ -1,0 +1,109 @@
+diff --git a/src/studio/studio_host.zig b/src/studio/studio_host.zig
+index 1f6169a..1252a41 100644
+--- a/src/studio/studio_host.zig
++++ b/src/studio/studio_host.zig
+@@ -13242,3 +13242,104 @@ test "028 US7-6: with one layer, the playback bar shows a Float32 time as before
+         }
+     }
+ }
++
++test "029-measure cut lost: the cut is drawn at every position" {
++    const io = std.testing.io;
++    const gpa = std.testing.allocator;
++    for ([_]plane_slice.Axis{ .x, .y, .z }, 0..) |axis, ax| {
++        var t: Test027 = .{ .tmp = std.testing.tmpDir(.{}) };
++        defer t.tmp.cleanup();
++        var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
++        const root = root_buf[0..try t.tmp.dir.realPath(io, &root_buf)];
++        const p0 = try std.fs.path.join(gpa, &.{ root, "c0.vtk" });
++        defer gpa.free(p0);
++        try testWriteGuiCubeStep(io, gpa, p0, 0);
++        try t.env.init(io, gpa, &.{p0});
++        defer t.env.deinit();
++        defer t.host.dropUndo(gpa);
++        try t.settle();
++        var line: [40]u8 = undefined;
++        var lost: usize = 0;
++        var partial: usize = 0;
++        for (&line, 0..) |*ch, k| {
++            const pos = @as(f32, @floatFromInt(k + 1)) / 41.0;
++            _ = t.env.ctrl.updateSlice(.{ .enabled = true, .axis = axis, .normalized_pos = pos });
++            try t.settle();
++            const box = t.env.loader.layers.layers.items[0].raw_bbox;
++            const pl = plane_slice.Plane.fromAxisPos(axis, box.min[ax] + pos * (box.max[ax] - box.min[ax]));
++            try t.env.ctx.uploadUiOverlay(null, &.{});
++            var n: [2]usize = .{ 0, 0 };
++            const blank = try t.env.ctx.renderOffscreenFrame(gpa, .{ .skip_mesh = true });
++            defer gpa.free(blank);
++            for ([_]bool{ true, false }, 0..) |on, i| {
++                const f = try t.env.ctx.renderOffscreenFrame(gpa, .{ .orbit_camera = t.env.cam, .slice_plane = .{ pl.a, pl.b, pl.c, pl.d }, .slice_enabled = on });
++                defer gpa.free(f);
++                var j: usize = 0;
++                while (j < f.len) : (j += 4) {
++                    if (!std.mem.eql(u8, f[j..][0..3], blank[j..][0..3])) n[i] += 1;
++                }
++            }
++            if (k == 0) std.debug.print("[cut lost] cut box {any} slot verts {d}, px {any}\n", .{ t.env.ctx.layer_slots.items[0].mesh_bbox, t.env.ctx.layer_slots.items[0].vertex_count, n });
++            ch.* = if (n[1] == 0) '-' else if (n[0] == 0) '.' else if (n[0] < n[1]) 'p' else 'o';
++            if (ch.* == '.') lost += 1;
++            if (ch.* == 'p') partial += 1;
++        }
++        std.debug.print("[cut lost] {s} {s} lost {d} partial {d}\n", .{ @tagName(axis), line, lost, partial });
++    }
++}
++
++test "029-measure cut color: the cut on the screen, exported from the screen, and by zvr export" {
++    const io = std.testing.io;
++    const gpa = std.testing.allocator;
++    var t: Test027 = .{ .tmp = std.testing.tmpDir(.{}) };
++    defer t.tmp.cleanup();
++    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
++    const root = root_buf[0..try t.tmp.dir.realPath(io, &root_buf)];
++    const p0 = try std.fs.path.join(gpa, &.{ root, "c0.vtk" });
++    defer gpa.free(p0);
++    try t.tmp.dir.writeFile(io, .{ .sub_path = "c0.vtk", .data = "# vtk DataFile Version 3.0\nc\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 8 float\n0 0 0 1 0 0 1 1 0 0 1 0 0 0 1 1 0 1 1 1 1 0 1 1\nCELLS 1 9\n8 0 1 2 3 4 5 6 7\nCELL_TYPES 1\n12\nPOINT_DATA 8\nSCALARS v float 1\nLOOKUP_TABLE default\n0 1 2 3 4 5 6 7\n" });
++    try t.env.init(io, gpa, &.{p0});
++    defer t.env.deinit();
++    defer t.host.dropUndo(gpa);
++    try t.settle();
++    _ = t.env.ctrl.updateSlice(.{ .enabled = true, .axis = .z, .normalized_pos = 0.5 });
++    try t.settle();
++    const vk = &t.env.ctx;
++    // As the event loop does after each result and before each frame.
++    syncLiveSlotAppearances(vk, &t.env.loader.layers);
++    const show = struct {
++        fn f(name: []const u8, v: *VkContext) void {
++            const s = &v.layer_slots.items[0];
++            std.debug.print("[cut color] {s}: slot range {d}..{d}, effective {any}\n", .{ name, s.scalar_range.min, s.scalar_range.max, s.effective_scalar_range });
++        }
++    }.f;
++    const w: u32 = 160;
++    const h: u32 = 120;
++    try vk.ensureOffscreenExtent(w, h);
++    try vk.uploadUiOverlay(null, &.{});
++    show("screen", vk);
++    const screen = try vk.renderOffscreenFrame(gpa, .{ .orbit_camera = t.env.cam, .slice_plane = .{ 0, 0, 1, -0.5 }, .slice_enabled = true, .point_size = vk.display.point_size_px });
++    defer gpa.free(screen);
++    var fresh = try VkContext.init(gpa, .{ .enable_validation = true, .require_validation = true, .prefer_software = true, .width = w, .height = h });
++    defer fresh.deinit();
++    for ([_]*VkContext{ vk, &fresh }, [_][]const u8{ "screen_export", "zvr_export" }) |v, name| {
++        const out = try std.fmt.allocPrint(gpa, "{s}/{s}.ppm", .{ root, name });
++        defer gpa.free(out);
++        const cfg: video_exporter.ExportConfig = .{ .width = w, .height = h, .fps = 30, .frame_count = 1, .mode = .snapshot, .format = .ppm, .step = 0, .show_hud = false, .slice_enabled = true, .slice_axis = .z, .slice_pos = 0.5 };
++        var res = try video_exporter.exportMedia(io, gpa, t.env.loader.primarySeq().?, v, &t.env.overlay, out, cfg, t.env.cam);
++        defer res.deinit(gpa);
++        show(name, v);
++        const bytes = try t.tmp.dir.readFileAlloc(io, std.fs.path.basename(out), gpa, .limited(1 << 20));
++        defer gpa.free(bytes);
++        const px = bytes[bytes.len - w * h * 3 ..];
++        var diff: usize = 0;
++        var max: u32 = 0;
++        for (0..w * h) |i| {
++            var d: u32 = 0;
++            for (0..3) |k| d = @max(d, @abs(@as(i32, px[i * 3 + k]) - @as(i32, screen[i * 4 + k])));
++            if (d > 2) diff += 1;
++            max = @max(max, d);
++        }
++        std.debug.print("[cut color] {s} against the screen: {d} pixels differ, by up to {d}\n", .{ name, diff, max });
++    }
++}

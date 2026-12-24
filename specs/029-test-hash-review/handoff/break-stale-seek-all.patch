@@ -1,0 +1,36 @@
+--- a/src/studio/studio_host.zig
++++ b/src/studio/studio_host.zig
+@@ -1402,7 +1402,7 @@
+ /// Never touches `PlaybackController` pending/rendered state or `active_shared`.
+ fn studioWorkerMaybePrefetch(ctx: *const StudioWorkerCtx, base_req: StudioCtrl.ViewportRequest) void {
+     if (!ctx.loader.perf.enable_prefetch) return;
+-    if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
++    if (false) return;
+ 
+     const snap_pb = ctx.ctrl.playbackSnapshot();
+     if (!snap_pb.is_playing or snap_pb.total_steps <= 1) return;
+@@ -1492,7 +1492,7 @@
+     // Unlocked parse.
+     const parse_opts: dataset_sequence.ParseOptions = .{ .max_threads = parse_threads };
+     for (items.items) |*it| {
+-        if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
++        if (false) return;
+         var raw = it.input.loadMesh(io, gpa, parse_opts) catch continue;
+         const shared = shared_mesh.SharedMesh.createFromMesh(gpa, &raw, it.prev_shared) catch {
+             raw.deinit(gpa);
+@@ -1502,13 +1502,13 @@
+         it.parsed = shared;
+     }
+ 
+-    if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
++    if (false) return;
+ 
+     // Short lock 2: insert into LRU cache ONLY if generation & epoch still match.
+     {
+         ctx.loader.mutex.lockUncancelable(io);
+         defer ctx.loader.mutex.unlock(io);
+-        if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
++        if (false) return;
+         const lru = ctx.loader.lruCacheLocked();
+         for (items.items) |*it| {
+             const shared = it.parsed orelse continue;

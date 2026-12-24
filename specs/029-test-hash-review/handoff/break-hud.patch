@@ -1,0 +1,29 @@
+--- a/src/ui/studio_overlay.zig
++++ b/src/ui/studio_overlay.zig
+@@ -2008,7 +2008,7 @@
+         const baseline_shift = (lm.ascent + lm.descent) * 0.5;
+ 
+         for (tick_fracs, 0..) |frac, i| {
+-            const val = s_min + (s_max - s_min) * frac;
++            const val = s_min + (s_max - s_min) * (1.0 - frac);
+             var tick_buf: [32]u8 = undefined;
+             const tick_str = formatScalarTick(&tick_buf, val);
+             const t_y = bar_rect.y + (@as(f32, @floatFromInt(i)) / 4.0) * @max(0.0, bar_rect.h - 14.0) + 7.0;
+@@ -2024,7 +2024,7 @@
+ 
+         const projected = projectGizmoAxes(hud.gizmo_center, state.cam_basis);
+         for (projected) |item| {
+-            const color = axisColor(t, item.preset);
++            const color = t.accent_primary;
+             try self.emitOrientedLine(
+                 hud.gizmo_center[0],
+                 hud.gizmo_center[1],
+@@ -2055,7 +2055,7 @@
+         const label = if (state.has_dataset and state.dataset_label.len > 0) state.dataset_label else "ZiVRA";
+         const caption = if (state.has_dataset and state.total_steps > 1) blk: {
+             const total = state.total_steps;
+-            const cur = @min(state.step_index, total - 1) + 1;
++            const cur = @min(state.step_index, total - 1);
+             var t_buf: [40]u8 = undefined;
+             const t_str = stepTimeShown(&t_buf, state.step_time, state.step_time_float32, state.step_time_missing);
+             break :blk std.fmt.bufPrint(&buf, "{s}  [{d:0>3}/{d:0>3} t={s}]", .{ label, cur, total, t_str }) catch label;

@@ -1,0 +1,515 @@
+--- a/src/studio/studio_host.zig
++++ b/src/studio/studio_host.zig
+@@ -13242,3 +13242,380 @@
+         }
+     }
+ }
++
++// ---- #18 drafts (029): prefetch, reload with time sync, slice and offsets ----
++
++/// Parses in each of 3 laps over the 4 steps of `n` layers while playing, with a
++/// cache of `tenths` / 10 steps.
++fn s18LapParses(n: usize, tenths: usize, prefetch: bool) ![3]u64 {
++    const names = [_][]const u8{ "a", "b", "c", "d", "e" };
++    var data: [names.len]Test027Data = undefined;
++    for (data[0..n], names[0..n]) |*d, name| d.* = .{ .name = name, .steps = &.{ 0, 1, 2, 3 } };
++    var t: Test027 = undefined;
++    try t.init(data[0..n]);
++    defer t.deinit();
++    const lru = t.env.loader.lruCacheLocked();
++    // Only step 0 of every layer is in the cache here.
++    try std.testing.expectEqual(n, lru.entryCount());
++    const step_bytes = lru.used_bytes / n;
++    const budget = step_bytes * tenths / 10;
++    t.env.loader.perf.enable_prefetch = prefetch;
++    t.env.loader.perf.lru_budget_bytes = budget;
++    lru.budget_bytes = budget;
++    lru.clear();
++    t.env.ctrl.setPlaying(true);
++    try t.show(3);
++    try t.show(0);
++    var laps: [3]u64 = undefined;
++    for (&laps) |*lap| {
++        const before = t.workDone();
++        for ([_]u32{ 1, 2, 3, 0 }) |step| {
++            try t.show(step);
++            for (0..n) |i| try t.expectDrawn(i, step);
++        }
++        lap.* = t.workSince(before).parses;
++    }
++    std.debug.print("[s18-1] layers {d}, one step {d} bytes, budget {d} bytes ({d}.{d} steps), prefetch {}: parses per lap {any}\n", .{ n, step_bytes, budget, tenths / 10, tenths % 10, prefetch, laps });
++    return laps;
++}
++
++test "s18-1 prefetch: 3 layers in a cache of 3.0 steps parse no more than without it" {
++    try std.testing.expectEqual(try s18LapParses(3, 30, false), try s18LapParses(3, 30, true));
++}
++
++test "s18-1 prefetch: 3 layers in a cache of 2.0 steps parse no more than without it" {
++    try std.testing.expectEqual(try s18LapParses(3, 20, false), try s18LapParses(3, 20, true));
++}
++
++test "s18-2a prefetch: a seek after the pass, before the prefetch, parses nothing ahead" {
++    var t: Test027 = undefined;
++    try t.init(&.{.{ .name = "a", .steps = &.{ 0, 1, 2, 3 } }});
++    defer t.deinit();
++    const lru = t.env.loader.lruCacheLocked();
++    lru.clear();
++    t.env.ctrl.setPlaying(true);
++    _ = t.env.ctrl.setStep(1);
++    const req = t.env.ctrl.workerTryStart().?;
++    const ctx = StudioWorkerCtx{ .ctrl = &t.env.ctrl, .loader = &t.env.loader };
++    const before = lru.parse_count;
++    studioWorkerRun(&ctx, req);
++    try std.testing.expectEqual(before + 1, lru.parse_count);
++    _ = t.env.ctrl.setStep(3);
++    studioWorkerMaybePrefetch(&ctx, req);
++    // Step 2 was neither parsed nor kept.
++    try std.testing.expectEqual(before + 1, lru.parse_count);
++    try std.testing.expectEqual(@as(usize, 1), lru.entryCount());
++    try t.settle();
++    try t.expectDrawn(0, 3);
++}
++
++/// An allocator that seeks to step 3 at one allocation.
++const S18SeekAllocator = struct {
++    child: std.mem.Allocator,
++    ctrl: *StudioCtrl,
++    io: std.Io,
++    /// The loader's mutex, to tell a parse from the two locked parts.
++    mutex: ?*std.Io.Mutex = null,
++    /// Allocations to let pass before the seek; `null`: no seek.
++    left: ?usize = null,
++    fired: bool = false,
++    unlocked: bool = false,
++
++    fn allocator(self: *S18SeekAllocator) std.mem.Allocator {
++        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
++    }
++
++    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
++        const self: *S18SeekAllocator = @ptrCast(@alignCast(ptr));
++        if (self.left) |n| {
++            self.left = if (n > 0) n - 1 else null;
++            if (n == 0) {
++                self.fired = true;
++                if (self.mutex) |m| {
++                    self.unlocked = m.tryLock();
++                    if (self.unlocked) m.unlock(self.io);
++                }
++                _ = self.ctrl.setStep(3);
++            }
++        }
++        return self.child.rawAlloc(len, alignment, ret_addr);
++    }
++
++    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
++        const self: *S18SeekAllocator = @ptrCast(@alignCast(ptr));
++        return self.child.rawResize(memory, alignment, new_len, ret_addr);
++    }
++
++    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
++        const self: *S18SeekAllocator = @ptrCast(@alignCast(ptr));
++        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
++    }
++
++    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
++        const self: *S18SeekAllocator = @ptrCast(@alignCast(ptr));
++        self.child.rawFree(memory, alignment, ret_addr);
++    }
++};
++
++test "s18-2b prefetch: a seek while the next step is parsed drops it" {
++    const io = std.testing.io;
++    const gpa = std.testing.allocator;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    for (0..4) |k| try test012WriteStep(io, tmp.dir, @intCast(k), 0.0, false);
++    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
++    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
++
++    var while_parsing: usize = 0;
++    var at: usize = 0;
++    // A seek at every allocation of the prefetch in turn, until there are no more.
++    while (true) : (at += 1) {
++        errdefer std.debug.print("[s18-2b] seek at allocation {d}\n", .{at});
++        var ctrl = StudioCtrl.init(io, 1, StudioStepPayload.deinitFn);
++        defer ctrl.deinit();
++        var seek: S18SeekAllocator = .{ .child = gpa, .ctrl = &ctrl, .io = io };
++        var loader = StudioLoader{ .io = io, .gpa = seek.allocator(), .perf = .{ .parse_threads = 1 } };
++        defer loader.deinit();
++        try loader.loadDatasetPath(root, &ctrl, .{});
++        ctrl.setPlaying(true);
++        const ctx = StudioWorkerCtx{ .ctrl = &ctrl, .loader = &loader };
++        const req = ctrl.workerTryStart().?;
++        studioWorkerRun(&ctx, req);
++        if (ctrl.takeRenderedResult()) |res| {
++            var payload = res.payload;
++            payload.deinit();
++        }
++        const lru = loader.lruCacheLocked();
++        try std.testing.expectEqual(@as(u64, 1), lru.parse_count);
++
++        seek.mutex = &loader.mutex;
++        seek.left = at;
++        studioWorkerMaybePrefetch(&ctx, req);
++        seek.left = null;
++        if (!seek.fired) {
++            // Without a seek the next step is there.
++            try std.testing.expectEqual(@as(u64, 2), lru.parse_count);
++            break;
++        }
++        if (seek.unlocked) {
++            while_parsing += 1;
++            try std.testing.expectEqual(@as(u64, 1), lru.parse_count);
++            try std.testing.expectEqual(@as(usize, 1), lru.entryCount());
++        }
++        // The step drawn next is the one asked for.
++        const next = ctrl.workerTryStart().?;
++        studioWorkerRun(&ctx, next);
++        var res = ctrl.takeRenderedResult().?;
++        defer res.payload.deinit();
++        try std.testing.expectEqual(@as(u32, 3), res.payload.entries[0].local_step);
++        try std.testing.expect(res.payload.entries[0].has_mesh);
++    }
++    std.debug.print("[s18-2b] {d} allocations, {d} of them while parsing\n", .{ at, while_parsing });
++    try std.testing.expect(while_parsing > 0);
++}
++
++/// Layer `index` shows its file of `time` (`step_<10 time>.vtk`, whose x starts at
++/// 100 `time`) as its step `local_step`.
++fn s18ExpectFile(t: *Test027, index: usize, local_step: u32, time: f64) !void {
++    try t.expectDrawn(index, local_step);
++    const l = t.layer(index);
++    try std.testing.expect(!l.pre_start_hidden and !l.stats.step_time_missing);
++    try std.testing.expectEqual(local_step, l.stats.local_step);
++    try std.testing.expectEqual(time, l.stats.step_time);
++    try std.testing.expectEqual(@as(f32, @floatCast(100.0 * time)), l.raw_bbox.min[0]);
++    // What the GPU has is that file too.
++    try std.testing.expectEqual(@as(f32, @floatCast(100.0 * time)), t.env.ctx.layer_slots.items[index].mesh_bbox.min[0]);
++}
++
++/// Layer `index` is not drawn, because it has not started yet. The GPU may still
++/// hold a mesh of it: a reload whose times only the whole scan finds draws the
++/// step of the old number once, before the step of the time is chosen again.
++fn s18ExpectBeforeStart(t: *Test027, index: usize) !void {
++    try std.testing.expect(!t.env.ctx.layer_slots.items[index].visible);
++    const l = t.layer(index);
++    try std.testing.expect(l.visible and l.pre_start_hidden and l.stats.step_time_missing);
++}
++
++/// `settle`, telling what is drawn after every result.
++fn s18SettleTold(t: *Test027) !void {
++    for (0..50) |n| {
++        const worked = try t.work();
++        const received = t.receive();
++        if (!worked and !received) return;
++        const step = t.env.ctrl.latestParams().step;
++        std.debug.print("[s18-3]   result {d}: chosen step {d} (time {?d}), drawn:", .{ n + 1, step, t.env.loader.layers.timelineTimeAt(step) });
++        for (t.env.ctx.layer_slots.items, 0..) |*slot, i| {
++            const name = ([_][]const u8{ "a", "b" })[i];
++            if (slot.visible) std.debug.print(" {s} step_{d}.vtk", .{ name, slot.mesh_bbox.min[0] / 10.0 }) else std.debug.print(" {s} -", .{name});
++        }
++        std.debug.print("\n", .{});
++    }
++    return error.TestNeverSettles;
++}
++
++test "s18-3 reload with time sync: each layer shows the file of the time shown" {
++    const Case = enum { add_a2, delete_b1, add_b0 };
++    for ([_]Case{ .add_a2, .delete_b1, .add_b0 }) |case| for ([_]Test027Kind{ .timed, .late_time }) |kind| for ([_]bool{ false, true }) |playing| {
++        errdefer std.debug.print("[s18-3] {s}, {s}, playing {}: failed\n", .{ @tagName(case), @tagName(kind), playing });
++        // The time of `step_<k>.vtk` is k / 10: a has 0, 5, 8 and b 1, 6, 9.
++        var t: Test027 = undefined;
++        try t.init(&.{ .{ .name = "a", .steps = &.{ 0, 50, 80 }, .kind = kind }, .{ .name = "b", .steps = &.{ 10, 60, 90 }, .kind = kind } });
++        defer t.deinit();
++        try t.startTimeSync(kind);
++        t.env.ctrl.setPlaying(playing);
++        // The times 0, 1, 5, 6, 8, 9.
++        try t.show(if (case == .add_b0) 0 else 2);
++        try t.expectTotal(6, playing);
++        if (case == .add_b0) {
++            try t.expectTime(0, 0.0);
++            try s18ExpectFile(&t, 0, 0, 0.0);
++            try s18ExpectBeforeStart(&t, 1);
++        } else {
++            try t.expectTime(2, 5.0);
++            try s18ExpectFile(&t, 0, 1, 5.0);
++            try s18ExpectFile(&t, 1, 0, 1.0);
++        }
++        switch (case) {
++            .add_a2 => try t.write("a", 20, kind),
++            .delete_b1 => try t.tmp.dir.deleteFile(std.testing.io, "b/step_10.vtk"),
++            .add_b0 => try t.write("b", 0, kind),
++        }
++        try t.reload();
++        std.debug.print("[s18-3] {s}, {s}, playing {}\n", .{ @tagName(case), @tagName(kind), playing });
++        try s18SettleTold(&t);
++        try t.settle();
++        switch (case) {
++            .add_a2 => { // 0, 1, 2, 5, 6, 8, 9
++                try t.expectTotal(7, playing);
++                try t.expectTime(3, 5.0);
++                try s18ExpectFile(&t, 0, 2, 5.0);
++                try s18ExpectFile(&t, 1, 0, 1.0);
++            },
++            .delete_b1 => { // 0, 5, 6, 8, 9
++                try t.expectTotal(5, playing);
++                try t.expectTime(1, 5.0);
++                try s18ExpectFile(&t, 0, 1, 5.0);
++                try s18ExpectBeforeStart(&t, 1);
++            },
++            .add_b0 => { // 0, 1, 5, 6, 8, 9
++                try t.expectTotal(6, playing);
++                try t.expectTime(0, 0.0);
++                try s18ExpectFile(&t, 0, 0, 0.0);
++                try s18ExpectFile(&t, 1, 0, 0.0);
++            },
++        }
++        std.debug.print("[s18-3] {s}, {s}, playing {}: ok\n", .{ @tagName(case), @tagName(kind), playing });
++    };
++}
++
++const S18Pass = struct {
++    /// Layers of the result with a mesh cut again, and with the one on the GPU.
++    cut: usize = 0,
++    kept: usize = 0,
++};
++
++/// One worker pass and the receipt of its result.
++fn s18Pass(t: *Test027) !S18Pass {
++    try std.testing.expect(try t.work());
++    var res = t.env.ctrl.takeRenderedResult() orelse return error.TestNoResult;
++    defer res.payload.deinit();
++    var out: S18Pass = .{};
++    for (res.payload.entries) |*e| {
++        if (e.payload_kind == .owned_sliced) out.cut += 1;
++        if (e.already_on_gpu) out.kept += 1;
++    }
++    const env = &t.env;
++    _ = receiveStudioResult(&env.ctx, env.gpa, &env.loader, &env.ctrl, &t.host, env.text(), &res.payload, res.req.epoch);
++    return out;
++}
++
++test "s18-6 slice and offsets: the plane follows X, Y and Z, and the reset" {
++    const io = std.testing.io;
++    const gpa = std.testing.allocator;
++    for ([_]plane_slice.Axis{ .x, .y, .z }, 0..) |axis, ax| {
++        errdefer std.debug.print("[s18-6] slice {s}: failed\n", .{@tagName(axis)});
++        // Two cubes from -1 to 1.
++        var t: Test027 = .{ .tmp = std.testing.tmpDir(.{}) };
++        defer t.tmp.cleanup();
++        var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
++        const root = root_buf[0..try t.tmp.dir.realPath(io, &root_buf)];
++        const p0 = try std.fs.path.join(gpa, &.{ root, "c0.vtk" });
++        defer gpa.free(p0);
++        const p1 = try std.fs.path.join(gpa, &.{ root, "c1.vtk" });
++        defer gpa.free(p1);
++        try testWriteGuiCubeStep(io, gpa, p0, 0);
++        try testWriteGuiCubeStep(io, gpa, p1, 0);
++        try t.env.init(io, gpa, &.{p0});
++        defer t.env.deinit();
++        defer t.host.dropUndo(gpa);
++        _ = try t.env.loader.addLayerFromPaths(&.{p1}, &t.env.ctrl);
++        try t.settle();
++        try t.do(.layers_reset_offsets);
++        _ = t.env.ctrl.updateSlice(.{ .enabled = true, .axis = axis, .normalized_pos = 0.5 });
++        try t.settle();
++        const id = t.layer(1).id;
++        const slots = t.env.ctx.layer_slots.items;
++        const delta: f32 = @sqrt(12.0) * 0.25;
++
++        for ([_]usize{ 0, 1, 2 }) |nudge| {
++            const before = t.workDone();
++            const box_before = [2]soa.BoundingBox{ slots[0].mesh_bbox, slots[1].mesh_bbox };
++            const verts_before = [2]u32{ @intCast(slots[0].vertex_count), @intCast(slots[1].vertex_count) };
++            switch (nudge) {
++                0 => try t.do(.{ .layer_nudge_offset_x = .{ .id = id, .dir = 1 } }),
++                1 => try t.do(.{ .layer_nudge_offset_y = .{ .id = id, .dir = 1 } }),
++                else => try t.do(.{ .layer_nudge_offset_z = .{ .id = id, .dir = 1 } }),
++            }
++            // Asked for, whatever the direction.
++            const requests = t.workSince(before).epoch;
++            const pass = try s18Pass(&t);
++            try t.settle();
++            const off = t.layer(1).appearance.offset;
++            const local = [2]f32{ slots[0].mesh_bbox.min[ax], slots[1].mesh_bbox.min[ax] };
++            const world = [2]f32{
++                layer_manager.shiftedBoundingBox(slots[0].mesh_bbox, slots[0].appearance.offset).min[ax],
++                layer_manager.shiftedBoundingBox(slots[1].mesh_bbox, slots[1].appearance.offset).min[ax],
++            };
++            std.debug.print("[s18-6] slice {s}, nudge {s}: offset {d:.4} {d:.4} {d:.4} | requests {d}, cut again {d}, kept {d} | cut at, in the layer {d:.4} {d:.4}, in the world {d:.4} {d:.4}\n", .{
++                @tagName(axis), ([_][]const u8{ "x", "y", "z" })[nudge], off[0],   off[1],   off[2], requests, pass.cut, pass.kept,
++                local[0],       local[1],                                world[0], world[1],
++            });
++            try std.testing.expectEqual(@as(u64, 1), requests);
++            for (0..3) |k| try std.testing.expectApproxEqAbs(@as(f32, if (nudge >= k) delta else 0.0), off[k], 1e-5);
++            // The middle of the box around both layers: half of the offset.
++            for (0..2) |i| {
++                try std.testing.expectApproxEqAbs(off[ax] / 2.0, world[i], 1e-5);
++                try std.testing.expectApproxEqAbs(slots[i].mesh_bbox.min[ax], slots[i].mesh_bbox.max[ax], 1e-5);
++            }
++            try std.testing.expectApproxEqAbs(off[ax] / 2.0, local[0], 1e-5);
++            try std.testing.expectApproxEqAbs(-off[ax] / 2.0, local[1], 1e-5);
++            if (nudge == ax) {
++                try std.testing.expectEqual(S18Pass{ .cut = 2, .kept = 0 }, pass);
++            } else {
++                // The plane is the same in both layers: the cuts on the GPU stay.
++                try std.testing.expectEqual(S18Pass{ .cut = 0, .kept = 2 }, pass);
++                for (0..2) |i| {
++                    try std.testing.expectEqual(box_before[i], slots[i].mesh_bbox);
++                    try std.testing.expectEqual(verts_before[i], @as(u32, @intCast(slots[i].vertex_count)));
++                }
++            }
++        }
++
++        const before = t.workDone();
++        try t.do(.layers_reset_offsets);
++        const requests = t.workSince(before).epoch;
++        for (0..2) |i| {
++            try std.testing.expectEqual([3]f32{ 0, 0, 0 }, t.layer(i).appearance.offset);
++            try std.testing.expectEqual([3]f32{ 0, 0, 0 }, slots[i].appearance.offset);
++        }
++        const pass = try s18Pass(&t);
++        try t.settle();
++        std.debug.print("[s18-6] slice {s}, reset: requests {d}, cut again {d}, kept {d} | cut at, in the layer {d:.4} {d:.4}\n", .{ @tagName(axis), requests, pass.cut, pass.kept, slots[0].mesh_bbox.min[ax], slots[1].mesh_bbox.min[ax] });
++        try std.testing.expectEqual(@as(u64, 1), requests);
++        try std.testing.expectEqual(S18Pass{ .cut = 2, .kept = 0 }, pass);
++        for (0..2) |i| {
++            try std.testing.expectApproxEqAbs(@as(f32, 0.0), slots[i].mesh_bbox.min[ax], 1e-5);
++            try std.testing.expectApproxEqAbs(@as(f32, 0.0), slots[i].mesh_bbox.max[ax], 1e-5);
++        }
++    }
++}
+--- a/src/cli/commands.zig
++++ b/src/cli/commands.zig
+@@ -5220,3 +5220,129 @@
+     try t028ExpectSameFile("--auto-space-x, step", want_step, try fx.exportPng(&(stepped ++ [_][]const u8{"--auto-space-x"})));
+     try std.testing.expect(!std.mem.eql(u8, want.file, want_step.file));
+ }
++
++// ---- #18 drafts (029): a time series exported with time sync ----
++
++/// The PNG frames `zvr export --mode timeseries` writes for the layers
++/// `<side>/a` and `<side>/b`.
++fn s18Frames(fx: T028Fixture, side: []const u8, sync: []const u8, size: [2][]const u8, hud: []const []const u8) ![]const []const u8 {
++    const arena = fx.arena;
++    const out = try std.fmt.allocPrint(arena, "frames_{s}_{s}_{s}_{d}", .{ side, sync, size[0], hud.len });
++    fx.tmp.dir.deleteTree(fx.io, out) catch {};
++    const argv = try std.mem.concat(arena, []const u8, &.{
++        &.{ "zvr", "export", try fx.path(try std.fmt.allocPrint(arena, "{s}/a", .{side})), "--layer", try fx.path(try std.fmt.allocPrint(arena, "{s}/b", .{side})) },
++        &.{ "--time-var", "TimeValue", "--time-sync", sync, "--mode", "timeseries", "--format", "png-seq", "--software", "--width", size[0], "--height", size[1] },
++        hud,
++        &.{ "-o", try std.fmt.allocPrint(arena, "{s}/", .{try fx.path(out)}) },
++    });
++    const r = try fx.runZvr(argv, "nothing");
++    if (r.rc != 0 or std.mem.indexOf(u8, r.stdout, "validation_errors: 0\n") == null) {
++        std.debug.print("exit {d}\n{s}\n{s}\n", .{ r.rc, r.stdout, r.stderr });
++        return error.TestUnexpectedResult;
++    }
++    var dir = try fx.tmp.dir.openDir(fx.io, out, .{ .iterate = true });
++    defer dir.close(fx.io);
++    var names: std.ArrayList([]const u8) = .empty;
++    var it = dir.iterate();
++    while (try it.next(fx.io)) |e| try names.append(arena, try arena.dupe(u8, e.name));
++    std.mem.sort([]const u8, names.items, {}, struct {
++        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
++            return std.mem.lessThan(u8, x, y);
++        }
++    }.lessThan);
++    const frames = try arena.alloc([]const u8, names.items.len);
++    for (frames, names.items) |*f, name| f.* = try dir.readFileAlloc(fx.io, name, arena, .limited(16 * 1024 * 1024));
++    return frames;
++}
++
++fn s18WriteTimeSeries(fx: T028Fixture) !void {
++    // A at 0, 1, 2 and B at 0, 1.5.
++    const A = [_]T028Step{ .{ .time = 0, .dims = .{ 1, 1, 1 } }, .{ .time = 1, .dims = .{ 1, 1.5, 1 } }, .{ .time = 2, .dims = .{ 1, 2, 1.5 } } };
++    const B = [_]T028Step{ .{ .time = 0, .dims = .{ 3, 2, 1 }, .origin = .{ 2, 0, 3 } }, .{ .time = 1.5, .dims = .{ 3, 1, 2 }, .origin = .{ 2, 0, 3 } } };
++    try fx.writeSeries("timed/a", &A);
++    try fx.writeSeries("timed/b", &B);
++    // The files of the times 0, 1, 1.5 and 2, one per step.
++    try fx.writeSeries("steps/a", &.{ A[0], A[1], A[1], A[2] });
++    try fx.writeSeries("steps/b", &.{ B[0], B[0], B[1], B[1] });
++}
++
++fn s18ExpectSameFrames(hud: []const []const u8) !void {
++    const gpa = std.testing.allocator;
++    var arena_state = std.heap.ArenaAllocator.init(gpa);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    var fx = try T028Fixture.init(std.testing.io, gpa, arena);
++    defer fx.deinit();
++    try s18WriteTimeSeries(fx);
++    var differ: usize = 0;
++    for ([_][2][]const u8{ .{ "96", "64" }, .{ "320", "240" } }) |size| {
++        const got = try s18Frames(fx, "timed", "time", size, hud);
++        const want = try s18Frames(fx, "steps", "step", size, hud);
++        try std.testing.expectEqual(@as(usize, 4), got.len);
++        try std.testing.expectEqual(@as(usize, 4), want.len);
++        for (0..4) |k| for (0..k) |j| try std.testing.expect(!std.mem.eql(u8, got[k], got[j]));
++        for (got, want, 0..) |g, w, k| {
++            const same = std.mem.eql(u8, g, w);
++            std.debug.print("[s18-4] {s}x{s} flags {d} frame {d}: {s} ({d} and {d} bytes)\n", .{ size[0], size[1], hud.len, k, if (same) "same bytes" else "DIFFERENT", g.len, w.len });
++            if (same) continue;
++            differ += 1;
++            const Enc = std.base64.standard.Encoder;
++            for ([_][]const u8{ "time", "step" }, [_][]const u8{ g, w }) |name, png| {
++                std.debug.print("[s18-4png] {s} {s} {d} {s}\n", .{ size[0], name, k, Enc.encode(try arena.alloc(u8, Enc.calcSize(png.len)), png) });
++            }
++        }
++    }
++    try std.testing.expectEqual(@as(usize, 0), differ);
++}
++
++test "s18-4a time series with time sync, no HUD at all: the frames of the files of each time" {
++    try s18ExpectSameFrames(&.{ "--no-hud", "--no-compare-hud" });
++}
++
++test "s18-4b time series with time sync, --no-hud: the frames of the files of each time" {
++    try s18ExpectSameFrames(&.{"--no-hud"});
++}
++
++test "s18-4c time series with time sync, with the HUD: the frames of the files of each time" {
++    try s18ExpectSameFrames(&.{});
++}
++
++/// The frames of `timed/a` and `timed/b` against `--mode snapshot --step <k>`, HUD and all.
++fn s18ExpectSnapshots(fx: T028Fixture, name: []const u8) !void {
++    const arena = fx.arena;
++    const frames = try s18Frames(fx, "timed", "time", .{ "320", "240" }, &.{});
++    try std.testing.expectEqual(@as(usize, 4), frames.len);
++    for (0..4) |k| for (0..k) |j| try std.testing.expect(!std.mem.eql(u8, frames[k], frames[j]));
++    var differ: usize = 0;
++    for (frames, 0..) |frame, k| {
++        const step = try std.fmt.allocPrint(arena, "{d}", .{k});
++        const r = try fx.runZvr(&.{ "zvr", "export", try fx.path("timed/a"), "--layer", try fx.path("timed/b"), "--time-var", "TimeValue", "--time-sync", "time", "--mode", "snapshot", "--step", step, "--software", "--width", "320", "--height", "240", "-o", try fx.path("shot.png") }, "shot.png");
++        try std.testing.expectEqual(@as(u8, 0), r.rc);
++        const same = std.mem.eql(u8, frame, r.file);
++        std.debug.print("[s18-4] 320x240 snapshot, {s}, frame {d}: {s} ({d} and {d} bytes)\n", .{ name, k, if (same) "same bytes" else "DIFFERENT", frame.len, r.file.len });
++        if (!same) differ += 1;
++    }
++    try std.testing.expectEqual(@as(usize, 0), differ);
++}
++
++// A time series keeps the camera fitted to its first frame, a snapshot is fitted
++// to its own step: the pictures differ when the box around the layers changes.
++test "s18-4d time series with time sync, with the HUD: the frames are the snapshots of each step" {
++    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena_state.deinit();
++    var fx = try T028Fixture.init(std.testing.io, std.testing.allocator, arena_state.allocator());
++    defer fx.deinit();
++    try s18WriteTimeSeries(fx);
++    try s18ExpectSnapshots(fx, "box changes");
++}
++
++test "s18-4e time series with time sync, with the HUD: the same, in a box that does not change" {
++    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena_state.deinit();
++    var fx = try T028Fixture.init(std.testing.io, std.testing.allocator, arena_state.allocator());
++    defer fx.deinit();
++    try fx.writeSeries("timed/a", &.{ .{ .time = 0, .dims = .{ 1, 1, 1 } }, .{ .time = 1, .dims = .{ 1, 1.5, 1 } }, .{ .time = 2, .dims = .{ 1, 2, 1.5 } } });
++    // Both fill the box from 0 to 3.
++    try fx.writeSeries("timed/b", &.{ .{ .time = 0, .dims = .{ 3, 3, 3 } }, .{ .time = 1.5, .dims = .{ -3, -3, -3 }, .origin = .{ 3, 3, 3 } } });
++    try s18ExpectSnapshots(fx, "same box");
++}

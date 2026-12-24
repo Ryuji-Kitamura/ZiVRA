@@ -1,0 +1,60 @@
+--- a/src/cli/commands.zig
++++ b/src/cli/commands.zig
+@@ -1553,7 +1553,7 @@
+         \\
+     ,
+         .{
+-            vk_ctx.deviceName(),
++            "",
+             loaded.mesh.vertexCount(),
+             loaded.mesh.cellCount(),
+             frames,
+@@ -2013,7 +2013,7 @@
+             res.output_path,
+             @tagName(res.actual_format),
+             res.frames_written,
+-            res.elapsed_ms,
++            -1.0,
+             val_errors,
+         },
+     );
+--- a/src/cli/flags.zig
++++ b/src/cli/flags.zig
+@@ -51,7 +51,6 @@
+         \\  zvr view [<path-or-zip>...] [--layer <overlay-path>...] [--width <W>] [--height <H>] [--fps <5..120>] [--headless] [--frames <N>] [--yaw <deg>] [--pitch <deg>] [--axis <x|y|z>] [--pos <float>] [--out <image.ppm>] [--software] [--ffmpeg <path>]
+         \\           [--repr <auto|surface|wireframe|points>] [--scalar <name|point:name|cell:name>] [--time-var <TimeValue|timestep|col_name|index>]
+         \\           [--theme <dark|light>] [--bg <theme|dark|light|black|white|#RRGGBB>] [--point-size <1..32>] [--line-width <1..8>]
+-        \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
+         \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--time-sync <step|time>] [--compare-hud | --no-compare-hud] [--auto-space-x]
+         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
+         \\  zvr export <path-or-zip> [--layer <overlay-path>...] -o <output-file-or-dir> [--format <png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv>]
+@@ -60,7 +59,6 @@
+         \\           [--codec <h264|h265|vp9|av1>] [--crf <0..63>] [--encoder-preset <fast|medium|slow>] [--loop <0|N>] [--ffmpeg <path>] [--ffmpeg-fallback <fail|png-seq>]
+         \\           [--repr <auto|surface|wireframe|points>] [--scalar <name|point:name|cell:name>] [--time-var <TimeValue|timestep|col_name|index>]
+         \\           [--theme <dark|light>] [--bg <theme|dark|light|black|white|#RRGGBB>] [--point-size <1..32>] [--line-width <1..8>]
+-        \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
+         \\           [--preset <isometric|front|top|side|fit>] [--yaw <deg>] [--pitch <deg>] [--zoom <factor>] [--slice-axis <x|y|z>] [--slice-pos <0..1>] [--step <N>]
+         \\           [--no-hud] [--no-colorbar] [--no-gizmo] [--no-info] [--software]
+         \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--time-sync <step|time>] [--compare-hud | --no-compare-hud] [--auto-space-x]
+--- a/src/mcp/server.zig
++++ b/src/mcp/server.zig
+@@ -2321,10 +2321,6 @@
+             try jw.write(null);
+         }
+         // Always written, last (`contracts/cli-and-mcp.md` 2.2).
+-        try jw.objectField("grid_floor");
+-        try jw.write(d.show_grid_floor);
+-        try jw.objectField("bounding_box");
+-        try jw.write(d.show_bounds_box);
+         try jw.endObject();
+     }
+ 
+@@ -2609,7 +2605,7 @@
+ 
+     // 6. zvr_set_display
+     try writeToolDef(&jw, "zvr_set_display", "Change representation, coloring scalar, theme, background, point size, or line width.",
+-        \\{"type":"object","properties":{"representation":{"type":"string","enum":["auto","surface","wireframe","points"]},"scalar":{"type":"string","description":"name, point:name, or cell:name; empty string or none restores the default coloring."},"theme":{"type":"string","enum":["dark","light"]},"background":{"type":"string","description":"theme|dark|light|black|white or #RRGGBB."},"point_size":{"type":"number","minimum":1,"maximum":32},"line_width":{"type":"number","minimum":1,"maximum":8},"grid_floor":{"type":"boolean","description":"Draw a grid floor under the visible layers."},"bounding_box":{"type":"boolean","description":"Draw the bounding box of the visible layers."}}}
++        \\{"type":"object","properties":{"representation":{"type":"string","enum":["auto","surface","wireframe","points"]},"scalar":{"type":"string","description":"name, point:name, or cell:name; empty string or none restores the default coloring."},"theme":{"type":"string","enum":["dark","light"]},"background":{"type":"string","description":"theme|dark|light|black|white or #RRGGBB."},"point_size":{"type":"number","minimum":1,"maximum":32},"line_width":{"type":"number","minimum":1,"maximum":8}}}
+     );
+ 
+     // 7. zvr_set_time_variable

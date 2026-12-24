@@ -1,0 +1,42 @@
+--- a/src/cli/flags.zig
++++ b/src/cli/flags.zig
+@@ -44,7 +44,7 @@
+         \\zvr - High-speed VTK (.vtk/.vtu/.vtp/.vti/.vts/.vtr) / CSV / PVD / ZIP analyzer, slicer, 3D Studio & MCP server
+         \\
+         \\Usage:
+-        \\  zvr inspect <path-or-zip> [--step <N> | --all-steps] [--time-var <name|index>] [--json]
++        \\  zvr inspect <path-or-zip> [--step <N> | --all-steps] [--time-var <name|index>] [--time-sync <step|time>] [--json]
+         \\  zvr slice <path-or-zip> [--axis <x|y|z>] [--pos <float>] [--tol <float>] [-o|--out <file.csv|file.vtk|file.vtu>] [--step <N>] [--scalar <name|point:name|cell:name>]
+         \\  zvr convert <path-or-zip> [-o] <output.csv|output.vtk|output.vtu> [--step <N>]
+         \\  zvr [--ffmpeg <path>] [<path-or-zip>...]   (no subcommand: open in the Studio GUI; no arguments: welcome screen)
+@@ -52,7 +52,7 @@
+         \\           [--repr <auto|surface|wireframe|points>] [--scalar <name|point:name|cell:name>] [--time-var <TimeValue|timestep|col_name|index>]
+         \\           [--theme <dark|light>] [--bg <theme|dark|light|black|white|#RRGGBB>] [--point-size <1..32>] [--line-width <1..8>]
+         \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
+-        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--time-sync <step|time>] [--compare-hud | --no-compare-hud] [--auto-space-x]
++        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--compare-hud | --no-compare-hud] [--auto-space-x]
+         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
+         \\  zvr export <path-or-zip> [--layer <overlay-path>...] -o <output-file-or-dir> [--format <png|jpg|ppm|svg|apng|gif|animated-svg|png-seq|mp4|webm|mkv>]
+         \\           [--mode <snapshot|timeseries|turntable|slice-sweep>] [--width <W>] [--height <H>] [--fps <F>] [--frames <N>]
+@@ -63,7 +63,7 @@
+         \\           [--grid-floor|--no-grid-floor] [--bounding-box|--no-bounding-box]
+         \\           [--preset <isometric|front|top|side|fit>] [--yaw <deg>] [--pitch <deg>] [--zoom <factor>] [--slice-axis <x|y|z>] [--slice-pos <0..1>] [--step <N>]
+         \\           [--no-hud] [--no-colorbar] [--no-gizmo] [--no-info] [--software]
+-        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--time-sync <step|time>] [--compare-hud | --no-compare-hud] [--auto-space-x]
++        \\           [--layout <overlay|side-by-side>] [--color-scale <unified|per-layer>] [--compare-hud | --no-compare-hud] [--auto-space-x]
+         \\           [--layer-opacity <i>:<0.05..1.0>] [--layer-color-mode <i>:<scalar|tint>] [--layer-tint <i>:#RRGGBB] [--layer-offset <i>:<dx>,<dy>,<dz>]
+         \\  (several positional paths = one sequential layer; each --layer <path> = one more overlay layer)
+         \\  (layer index <i>: 0 = the positional path(s), 1.. = each --layer in order)
+--- a/src/mcp/server.zig
++++ b/src/mcp/server.zig
+@@ -2638,8 +2638,8 @@
+     );
+ 
+     // 12. zvr_configure_comparison
+-    try writeToolDef(&jw, "zvr_configure_comparison", "Configure multi-simulation comparison: overlay or synchronized side-by-side layout, unified or per-layer color scale, timeline synchronization mode (step_index or time_value), the comparison stats HUD, and automatic +X spacing or reset of layer offsets.",
+-        \\{"type":"object","properties":{"layout":{"type":"string","enum":["overlay","side-by-side"]},"color_scale":{"type":"string","enum":["unified","per-layer"]},"time_sync":{"type":"string","enum":["step_index","time_value","step","time"]},"show_compare_hud":{"type":"boolean"},"auto_space_x":{"type":"boolean"},"reset_offsets":{"type":"boolean"}}}
++    try writeToolDef(&jw, "zvr_configure_comparison", "Broken.",
++        \\{"type":"object","properties":{"layout":{"type":"string","enum":["overlay","side-by-side"]},"color_scale":{"type":"string","enum":["unified","per-layer"]},"show_compare_hud":{"type":"boolean"},"auto_space_x":{"type":"boolean"},"reset_offsets":{"type":"boolean"}}}
+     );
+ 
+     try jw.endArray();

@@ -1,0 +1,18 @@
+--- a/src/studio/studio_host.zig
++++ b/src/studio/studio_host.zig
+@@ -1502,13 +1502,13 @@
+         it.parsed = shared;
+     }
+ 
+-    if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
++    if (false) return;
+ 
+     // Short lock 2: insert into LRU cache ONLY if generation & epoch still match.
+     {
+         ctx.loader.mutex.lockUncancelable(io);
+         defer ctx.loader.mutex.unlock(io);
+-        if (ctx.ctrl.workerShouldAbort(base_req.epoch)) return;
++        if (false) return;
+         const lru = ctx.loader.lruCacheLocked();
+         for (items.items) |*it| {
+             const shared = it.parsed orelse continue;
